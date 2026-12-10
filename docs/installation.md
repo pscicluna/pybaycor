@@ -34,6 +34,29 @@ With no extras, `fit()` uses PyMC's own NUTS sampler, which works everywhere; if
 option for the models in pybaycor; `jax`/`numpyro` is a good choice if you already
 have a JAX installation (including GPU builds).
 
+## With conda, mamba or pixi
+
+pybaycor is on [conda-forge](https://anaconda.org/conda-forge/pybaycor):
+
+```bash
+conda install -c conda-forge pybaycor
+# or
+mamba install -c conda-forge pybaycor
+# or, in a pixi project
+pixi add pybaycor
+```
+
+conda packages have no extras. Install the optional back-ends by name instead:
+
+```bash
+conda install -c conda-forge nutpie        # Rust NUTS sampler
+conda install -c conda-forge numpyro       # NumPyro NUTS sampler (brings JAX)
+conda install -c conda-forge pymc-extras   # Pathfinder
+```
+
+conda-forge has no JAX build for Windows; there, install `jax` and `numpyro` with pip
+into the conda environment.
+
 ## With pixi (recommended for development)
 
 The repository ships a [pixi](https://pixi.sh) workspace (in `pyproject.toml`)
