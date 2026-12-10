@@ -135,9 +135,8 @@ No change to the model or to results.
   behaviour (all-missing rows, rows that are both censored and missing, initial values
   with `standardize=False`) stay open in the issue.
 * **Publishing** ([#11](https://github.com/pscicluna/pybaycor/issues/11)): trusted
-  publishing to PyPI, the Zenodo DOI and Read the Docs are in place (see
-  `RELEASING.md`). What remains is a conda-forge feedstock and the matching
-  installation instructions.
+  publishing to PyPI, the Zenodo DOI, Read the Docs and the conda-forge feedstock are
+  in place (see `RELEASING.md`), which completes the issue.
 
 ### 0.4.0: model checking and performance
 

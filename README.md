@@ -1,6 +1,7 @@
 # pybaycor
 
 [![PyPI](https://img.shields.io/pypi/v/pybaycor)](https://pypi.org/project/pybaycor/)
+[![conda-forge](https://img.shields.io/conda/vn/conda-forge/pybaycor)](https://anaconda.org/conda-forge/pybaycor)
 [![Documentation](https://readthedocs.org/projects/pybaycor/badge/?version=stable)](https://pybaycor.readthedocs.io/en/stable/)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23523929.svg)](https://doi.org/10.5281/zenodo.23523929)
 
@@ -39,6 +40,16 @@ pip install pybaycor[nutpie]    # fastest CPU sampler
 pip install pybaycor[jax]       # numpyro sampler; install a GPU jaxlib to use a GPU
 pip install pybaycor[all]
 ```
+
+or, from conda-forge, with conda, mamba or pixi:
+
+```
+conda install -c conda-forge pybaycor           # core
+conda install -c conda-forge pybaycor nutpie    # with an optional sampler (see below)
+```
+
+conda packages have no extras, so the optional back-ends are installed by name:
+`nutpie`, `numpyro` (which brings JAX), `pymc-extras` for Pathfinder.
 
 To develop, or to get a fully reproducible environment, use [pixi](https://pixi.sh):
 

@@ -18,6 +18,10 @@ Documentation and housekeeping; the model and its results are unchanged.
   the last item outstanding under the documentation issue
   ([#3](https://github.com/pscicluna/pybaycor/issues/3)).
 
+- Installation from conda-forge (`conda install -c conda-forge pybaycor`), documented
+  in the README and the installation page
+  ([#11](https://github.com/pscicluna/pybaycor/issues/11)).
+
 ### Changed
 
 - The example notebook and the documentation introduce the Bayes factor as a ratio of
