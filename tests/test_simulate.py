@@ -168,8 +168,10 @@ def test_invalid_scale_arguments(kwargs, match):
 @pytest.mark.parametrize("bad", [np.nan, np.inf])
 @pytest.mark.parametrize("which", ["mu", "stds", "cov"])
 def test_non_finite_parameters_are_rejected(which, bad):
-    # numpy.linalg.cholesky returns NaN for a NaN matrix instead of raising, so without
-    # the check the result would be a data set of NaN.
+    # Without the check the result would be a data set of NaN or inf: mu and stds enter
+    # by plain arithmetic, a NaN covariance comes back as NaN from the eigendecomposition
+    # that replaces a failed Cholesky factorisation, and an infinite variance passes the
+    # factorisation.
     d = mixed_data()
     mu = np.zeros(3)
     kwargs = {"cov": np.eye(3)} if which == "cov" else {"stds": np.ones(3)}
@@ -183,55 +185,100 @@ def test_non_finite_parameters_are_rejected(which, bad):
         simulate_values(d, mu, np.random.default_rng(0), **kwargs)
 
 
+@pytest.mark.parametrize("bad", [np.nan, np.inf, 0.0, -2.0, np.array([3.0, 4.0])])
+@pytest.mark.parametrize("scale", ["stds", "cov"])
+def test_invalid_nu_is_rejected(scale, bad):
+    # rng.chisquare(nan) returns NaN without an error and rng.chisquare(inf) returns
+    # inf, so the check has to come first; it must also leave the generator untouched.
+    d = mixed_data()
+    kwargs = {"cov": np.eye(3)} if scale == "cov" else {"stds": np.ones(3)}
+    rng = np.random.default_rng(0)
+    with pytest.raises(ValueError, match="nu must be a finite positive number"):
+        simulate_values(d, np.zeros(3), rng, nu=bad, **kwargs)
+    with pytest.raises(ValueError, match="nu must be a finite positive number"):
+        simulate_data(d, np.zeros(3), rng, nu=bad, **kwargs)
+    assert rng.integers(2**31) == np.random.default_rng(0).integers(2**31)
+
+
+@pytest.mark.parametrize("nu", [0.5, 3, np.float64(4.5), np.array(2.0)])
+def test_valid_nu_is_accepted(nu):
+    d = mixed_data()
+    sim = simulate_values(d, np.zeros(3), np.random.default_rng(0), stds=np.ones(3), nu=nu)
+    assert np.isfinite(sim).all()
+
+
 def test_invalid_mean_shape():
     d = mixed_data()
     with pytest.raises(ValueError, match="mu must have shape"):
         simulate_values(d, np.zeros(2), np.random.default_rng(0), stds=np.ones(3))
 
 
-def test_null_pvalue_simulates_from_the_null_posterior(monkeypatch):
+@pytest.mark.parametrize("robust", [True, False])
+def test_null_pvalue_simulates_from_the_null_posterior(monkeypatch, robust):
     """``null_pvalue`` passes the mean, scales and ``nu`` of one null draw to the simulator.
 
     The fits are replaced, so the test follows the random stream of the method: the
     seed of the null fit, then per simulation the index of the posterior draw, the data
     set and the seed of its fit. A swapped or dropped argument in the call of the
     simulator changes the simulated data.
+
+    Three different trees are involved, with different parameter values: the trace of
+    the fit, the null posterior returned by the first replaced fit, and the tree
+    returned by the fits of the simulated data sets. The simulated data have to come
+    from the second.
     """
     d = mixed_data()
-    bc = BayesianCorrelation(d, robust=True)
+    bc = BayesianCorrelation(d, robust=robust)
     n_chain, n_draw, k = 2, 3, d.n_dim
     sample = np.arange(n_chain * n_draw, dtype=float).reshape(n_chain, n_draw)
-    # Every posterior draw and every variable has its own mean and scale.
-    mu = 100.0 * sample[..., None] + 10.0 * np.arange(k)
-    sd = 1.0 + 0.1 * sample[..., None] + 0.01 * np.arange(k)
-    nu = 3.0 + sample
     dims = ("chain", "draw", "feature")
-    null_posterior = xr.DataTree.from_dict(
-        {"posterior": xr.Dataset({"mu": (dims, mu), "chol_stds": (dims, sd), "nu": (dims[:2], nu)})}
-    )
-    bc.trace = null_posterior  # only has to exist: the statistics are replaced below
+
+    def tree(offset):
+        # Every posterior draw and every variable has its own mean and scale.
+        mu = offset + 100.0 * sample[..., None] + 10.0 * np.arange(k)
+        sd = 1.0 + 0.0001 * abs(offset) + 0.1 * sample[..., None] + 0.01 * np.arange(k)
+        nu = 3.0 + 0.001 * abs(offset) + sample
+        variables = {"mu": (dims, mu), "chol_stds": (dims, sd)}
+        if robust:
+            variables["nu"] = (dims[:2], nu)
+        return xr.DataTree.from_dict({"posterior": xr.Dataset(variables)}), mu, sd, nu
+
+    fitted, *_ = tree(5000.0)
+    null_posterior, mu, sd, nu = tree(0.0)
+    refitted, *_ = tree(-7000.0)
+    bc.trace = fitted
 
     seeds: list[int] = []
+    fits: list[object] = []
     simulated: list[np.ndarray] = []
     built: list[dict] = []
+    statistics_of: list[object] = []
+    null_model, sim_model = object(), object()
 
     def fake_fit_model(model, **kwargs):
         seeds.append(kwargs["random_seed"])
-        return null_posterior, None
+        fits.append(model)
+        return (null_posterior if model is null_model else refitted), None
 
     def fake_build_model(data, **kwargs):
         built.append(kwargs)
-        if kwargs.get("mutable_values"):
-            simulated.append(data.values.copy())
-        return object(), bc.info
+        if kwargs.get("independent"):
+            return null_model, bc.info
+        simulated.append(data.values.copy())
+        return sim_model, bc.info
 
     def fake_set_model_values(model, info, data):
+        assert model is sim_model
         simulated.append(data.values.copy())
+
+    def fake_correlation_samples(idata, i, j):
+        statistics_of.append(idata)
+        return np.array([0.3 if idata is fitted else 0.5])
 
     monkeypatch.setattr(correlation_module, "fit_model", fake_fit_model)
     monkeypatch.setattr(correlation_module, "build_model", fake_build_model)
     monkeypatch.setattr(correlation_module, "set_model_values", fake_set_model_values)
-    monkeypatch.setattr(correlation_module, "correlation_samples", lambda *a: np.array([0.3]))
+    monkeypatch.setattr(correlation_module, "correlation_samples", fake_correlation_samples)
 
     n_sim = 4
     pvalue, stats = bc.null_pvalue(n_sim=n_sim, random_seed=11, return_null_distribution=True)
@@ -243,11 +290,32 @@ def test_null_pvalue_simulates_from_the_null_posterior(monkeypatch):
     for sim in simulated:
         idx = int(rng.integers(n_chain * n_draw))
         picked.append(idx)
-        expected = reference_null_simulation(d, mu_s[idx], sd_s[idx], nu_s[idx], rng)
+        expected = reference_null_simulation(
+            d, mu_s[idx], sd_s[idx], nu_s[idx] if robust else None, rng
+        )
         np.testing.assert_array_equal(sim, expected)
         expected_seeds.append(int(rng.integers(2**31)))
     assert len(simulated) == n_sim
     assert len(set(picked)) > 1  # more than one posterior draw was used
     assert seeds == expected_seeds
-    assert built[0].get("independent") is True  # the null model
-    assert pvalue == 1.0 and stats.shape == (n_sim,)
+    # One fit of the null model, then one fit per simulated data set of one model.
+    assert fits == [null_model] + [sim_model] * n_sim
+    # Two models are built: the null model with independent variables, and the model
+    # for the simulated data with a free correlation. Both follow the fitted model.
+    assert len(built) == 2
+    null_kwargs, sim_kwargs = built
+    assert null_kwargs["independent"] is True
+    assert not sim_kwargs.get("independent", False)
+    assert sim_kwargs["mutable_values"] is True
+    for kwargs in built:
+        assert kwargs["robust"] == robust
+        assert kwargs["transform"] is bc.info.transform
+        assert kwargs["standardize"] == bc.standardize
+        assert kwargs["error_scale"] == bc.error_scale
+    # The observed statistic comes from the trace, the simulated ones from the refits,
+    # and the null posterior is not used for a statistic.
+    assert statistics_of[0] is fitted
+    assert len(statistics_of) == n_sim + 1
+    assert all(t is refitted for t in statistics_of[1:])
+    np.testing.assert_array_equal(stats, 0.5)
+    assert pvalue == 1.0
