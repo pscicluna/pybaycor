@@ -1,7 +1,8 @@
 """Tests of ``BayesianCorrelation.sample_posterior_predictive``.
 
 The fits are MAP fits. Where a test needs known or extreme parameters, the posterior is
-written directly (:func:`posterior_tree`) and nothing is fitted.
+written directly (``conftest.posterior_tree``) and nothing is fitted. The method is
+exercised on NUTS fits in ``test_inference.py``.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import pytensor
 import pytest
 import xarray as xr
 
-from conftest import make_gaussian_data, make_gaussian_data_3d
+from conftest import make_gaussian_data, make_gaussian_data_3d, posterior_tree, unfitted
 from pybaycor import BayesianCorrelation
 
 N = 30
@@ -99,37 +100,6 @@ def with_repeated_draws(bc, n_chain=2, n_draw=3):
     post = post.assign_coords(chain=np.arange(n_chain), draw=np.arange(10, 10 + n_draw))
     out.trace = xr.DataTree.from_dict({"posterior": post})
     return out
-
-
-def posterior_tree(mu, cov, *, nu=None, error_scale=None, n_chain=1, n_draw=1):
-    """A posterior with the given population parameters repeated over chains and draws."""
-    mu = np.asarray(mu, dtype=float)
-    k = mu.size
-    shape = (n_chain, n_draw)
-    dims = ("chain", "draw")
-    variables = {
-        "mu": ((*dims, "feature"), np.broadcast_to(mu, (*shape, k)).copy()),
-        "cov": (
-            (*dims, "feature", "feature2"),
-            np.broadcast_to(np.asarray(cov, dtype=float), (*shape, k, k)).copy(),
-        ),
-    }
-    if nu is not None:
-        variables["nu"] = (dims, np.full(shape, float(nu)))
-    if error_scale is not None:
-        variables["error_scale"] = (
-            (*dims, "feature"),
-            np.broadcast_to(np.asarray(error_scale, dtype=float), (*shape, k)).copy(),
-        )
-    coords = {"chain": np.arange(n_chain), "draw": np.arange(n_draw)}
-    return xr.DataTree.from_dict({"posterior": xr.Dataset(variables, coords=coords)})
-
-
-def unfitted(data, trace, **kwargs):
-    """A ``BayesianCorrelation`` whose posterior is ``trace`` (no fit is run)."""
-    bc = BayesianCorrelation(data, **kwargs)
-    bc.trace = trace
-    return bc
 
 
 @pytest.mark.parametrize("case", ["observed", "latent", "augmented"])
