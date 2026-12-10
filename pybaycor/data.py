@@ -247,9 +247,11 @@ class CorrelationData:
         When ``n_points == n_dim`` a 1-D input is ambiguous and a 2-D
         array is required.
     sigma_lower, sigma_upper : array_like, optional
-        Asymmetric uncertainties below and above the value (two-piece Normal errors),
-        with the same shape rules as ``sigma``. Both must be given together and cannot
-        be combined with ``sigma``.
+        Asymmetric uncertainties below and above the value, as in a quoted
+        ``x (+sigma_upper, -sigma_lower)``: the true value is taken to lie about
+        ``sigma_lower`` below to ``sigma_upper`` above the measurement (two-piece
+        Normal errors). Same shape rules as ``sigma``. Both must be given together and
+        cannot be combined with ``sigma``.
     censoring : array_like, optional
         Per-entry censoring flags with the same shape as ``data`` (or a scalar applied
         to everything). Each flag is one of ``0``/``"observed"``; ``-1``/``"upper"``

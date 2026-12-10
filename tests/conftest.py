@@ -64,9 +64,15 @@ def add_heteroscedastic_noise(
 def add_twopiece_noise(
     data: np.ndarray, rng: np.random.Generator, s_lo: float, s_hi: float
 ) -> np.ndarray:
-    """Add two-piece Normal noise (scale ``s_lo`` below the truth, ``s_hi`` above)."""
-    eps = rng.normal(size=data.shape)
-    return data + np.where(eps < 0, s_lo, s_hi) * eps
+    """Add the model's two-piece Normal noise for quoted uncertainties ``-s_lo``/``+s_hi``.
+
+    The measurement falls below the truth with probability ``s_hi / (s_lo + s_hi)`` and
+    scale ``s_hi``, and above it with scale ``s_lo`` (so that, seen from the measurement,
+    the truth lies up to about ``s_hi`` above and ``s_lo`` below).
+    """
+    below = rng.uniform(size=data.shape) < s_hi / (s_lo + s_hi)
+    eps = np.abs(rng.normal(size=data.shape))
+    return data + np.where(below, -s_hi, s_lo) * eps
 
 
 def censor_column(

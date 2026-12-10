@@ -37,6 +37,21 @@ All notable changes to pybaycor are documented here. The format follows
 - `pybaycor.model.impute_missing()`, which fills the integrated-out entries of `vals`
   in a posterior, and `ModelInfo.marginalise_missing` / `ModelInfo.n_marginalised`.
 
+## [0.3.2] - unreleased
+
+### Fixed
+
+- **Asymmetric uncertainties were applied to the wrong sides**
+  ([#35](https://github.com/pscicluna/pybaycor/issues/35)). For a quoted
+  `x (+sigma_upper, -sigma_lower)` the model allowed the true value to lie about
+  `sigma_lower` above and `sigma_upper` below the measurement, the mirror image of what
+  was quoted. The true value now lies about `sigma_lower` below to `sigma_upper` above
+  it. **Results change for every fit with `sigma_lower != sigma_upper`** (including
+  censored entries with asymmetric uncertainties, and `null_pvalue()` for such fits);
+  fits made with 0.3.0 or 0.3.1 and asymmetric uncertainties should be repeated. Fits
+  with symmetric uncertainties, or none, are unchanged. The convention is now stated
+  in the documentation.
+
 ## [0.3.1] - 2026-12-10
 
 Documentation and housekeeping; the model and the results of default fits are unchanged.
