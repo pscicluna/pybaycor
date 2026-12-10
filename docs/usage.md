@@ -102,7 +102,9 @@ data sets in the units of the data:
 ```python
 ppc = bc.sample_posterior_predictive(draws=200, random_seed=1)
 ppc["posterior_predictive"]["obs"]  # dims: chain, draw, point, feature
-ppc["observed_data"]["obs"]  # the input values; dims: point, feature
+ppc["observed_data"][
+    "obs"
+]  # the input as recorded (a limit for a one-sided limit); dims: point, feature
 ```
 
 Without `draws` there is one replicated data set per posterior draw, which for a

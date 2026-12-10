@@ -93,8 +93,10 @@ def simulate_values(
     ------
     ValueError
         If not exactly one of ``stds`` and ``cov`` is given; if ``mu``, ``stds`` or
-        ``cov`` has the wrong shape or a non-finite entry; or if ``nu`` is not a finite
-        positive number. The parameters are checked before any random number is drawn.
+        ``cov`` has the wrong shape or a non-finite entry; if ``nu`` is not a finite
+        positive number; or if ``error_scale`` has the wrong shape or an entry that is
+        not finite and positive. The parameters are checked before any random number
+        is drawn.
 
     Notes
     -----
@@ -124,11 +126,20 @@ def simulate_values(
     # set of NaN or inf without any error. mu and stds enter by plain arithmetic. For
     # a covariance matrix with NaN the Cholesky factorisation fails and the
     # eigendecomposition that _cholesky() falls back to returns NaN; an infinite
-    # variance passes the factorisation. rng.chisquare(nan) returns NaN.
+    # variance passes the factorisation. rng.chisquare(nan) returns NaN. A negative
+    # error-scale factor would flip the sides of the measurement noise.
     if not np.isfinite(mu).all():
         raise ValueError("mu must be finite")
     if nu is not None and not (np.ndim(nu) == 0 and np.isfinite(nu) and nu > 0):
         raise ValueError(f"nu must be a finite positive number; got {nu!r}")
+    s_lo, s_hi = data.sigma_lower, data.sigma_upper
+    if error_scale is not None:
+        factor = np.asarray(error_scale, dtype=float)
+        if factor.shape != (k,):
+            raise ValueError(f"error_scale must have shape ({k},); got {factor.shape}")
+        if not (np.isfinite(factor) & (factor > 0)).all():
+            raise ValueError("error_scale must be finite and positive")
+        s_lo, s_hi = s_lo * factor, s_hi * factor
     if stds is not None:
         stds = np.asarray(stds, dtype=float)
         if stds.shape != (k,):
@@ -148,12 +159,6 @@ def simulate_values(
         # per point, by sqrt(nu / chi2_nu).
         w = np.sqrt(nu / rng.chisquare(nu, size=(n, 1)))
         true = mu + (true - mu) * w
-    s_lo, s_hi = data.sigma_lower, data.sigma_upper
-    if error_scale is not None:
-        factor = np.asarray(error_scale, dtype=float)
-        if factor.shape != (k,):
-            raise ValueError(f"error_scale must have shape ({k},); got {factor.shape}")
-        s_lo, s_hi = s_lo * factor, s_hi * factor
     # Two-piece Normal measurement noise (reduces to Normal for symmetric errors).
     # As in the model, the measurement scatters below the true value with the
     # scale sigma_upper and above it with sigma_lower.

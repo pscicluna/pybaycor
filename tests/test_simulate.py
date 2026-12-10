@@ -340,6 +340,21 @@ def test_error_scale_multiplies_the_noise():
     assert np.std(scaled[:, 0]) == pytest.approx(1.5, rel=0.03)
 
 
+@pytest.mark.parametrize("bad", [np.nan, np.inf, 0.0, -1.0])
+def test_invalid_error_scale_is_rejected(bad):
+    # A negative factor would flip the sides of the noise, and NaN would spread to
+    # every uncertain entry. The check comes before any random number is drawn.
+    d = mixed_data()
+    factor = np.ones(3)
+    factor[1] = bad
+    rng = np.random.default_rng(0)
+    with pytest.raises(ValueError, match="error_scale must be finite and positive"):
+        simulate_values(d, np.zeros(3), rng, stds=np.ones(3), error_scale=factor)
+    with pytest.raises(ValueError, match="error_scale must have shape"):
+        simulate_values(d, np.zeros(3), rng, stds=np.ones(3), error_scale=np.ones(2))
+    assert rng.integers(2**31) == np.random.default_rng(0).integers(2**31)
+
+
 def test_apply_pattern_recensors_against_the_limits():
     d = mixed_data()
     sim = simulate_values(d, np.zeros(3), np.random.default_rng(13), stds=np.ones(3))

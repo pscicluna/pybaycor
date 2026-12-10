@@ -247,9 +247,16 @@ def test_replicates_resemble_exact_data(fit_observed, xy):
     sd = post["chol_stds"].values[0, 0]
     rho = post["chol_corr"].values[0, 0, 0, 1]
     pooled = rep.reshape(-1, 2)
-    np.testing.assert_allclose(pooled.mean(axis=0), mu, atol=0.1 * sd.max())
-    np.testing.assert_allclose(pooled.std(axis=0), sd, rtol=0.05)
-    assert np.corrcoef(pooled.T)[0, 1] == pytest.approx(rho, abs=0.03)
+    n_values = pooled.shape[0]
+    assert n_values == 400 * N
+    # Five standard errors each, per variable: sd / sqrt(n) for a mean, a relative
+    # 1 / sqrt(2 n) for a standard deviation and (1 - rho^2) / sqrt(n) for a
+    # correlation coefficient. With n = 12000 these are 0.046 sd, 3.2% and about 0.03.
+    np.testing.assert_allclose((pooled.mean(axis=0) - mu) / sd, 0.0, atol=5 / np.sqrt(n_values))
+    np.testing.assert_allclose(pooled.std(axis=0) / sd, 1.0, atol=5 / np.sqrt(2 * n_values))
+    assert np.corrcoef(pooled.T)[0, 1] == pytest.approx(
+        rho, abs=5 * (1 - rho**2) / np.sqrt(n_values)
+    )
     # The data themselves are a plausible replicate: their mean is inside the spread of
     # the replicated means.
     rep_means = rep.mean(axis=1)
@@ -287,15 +294,34 @@ def test_draws_with_replacement_only_when_needed(fit_observed):
     assert rep.shape == (1, 20, N, 2)
 
 
-@pytest.mark.parametrize("draws", [0, -3, 1.9, 2.0, True, "5"])
+@pytest.mark.parametrize(
+    "draws",
+    [
+        0,
+        -3,
+        1.9,
+        2.0,
+        True,
+        "5",
+        np.float64(2.0),
+        np.bool_(True),
+        np.array(2.0),
+        np.array(True),
+        np.array(0),
+        [3],
+    ],
+)
 def test_invalid_draws(fit_observed, draws):
     with pytest.raises(ValueError, match="draws must be a positive integer"):
         fit_observed.sample_posterior_predictive(draws=draws)
 
 
-def test_numpy_integer_draws(fit_observed):
-    ppc = fit_observed.sample_posterior_predictive(draws=np.int64(3), random_seed=1)
+@pytest.mark.parametrize("draws", [3, np.int64(3), np.uint8(3), np.array(3)])
+def test_integer_like_draws(fit_observed, draws):
+    # Anything operator.index accepts, including a zero-dimensional integer array.
+    ppc = fit_observed.sample_posterior_predictive(draws=draws, random_seed=1)
     assert ppc["posterior_predictive"]["obs"].shape == (1, 3, N, 2)
+    assert ppc["posterior_predictive"]["draw"].dtype.kind == "i"
 
 
 # ------------------------------------------------------- posteriors written directly
@@ -369,14 +395,25 @@ def test_three_variables_in_data_units(standardize):
     mu = post["mu"].values[0, 0]
     cov = post["cov"].values[0, 0]
     sd = np.sqrt(np.diag(cov))
-    # The MAP estimate is in data units and close to the sample moments...
-    np.testing.assert_allclose(mu, data.mean(axis=0), atol=0.5 * data.std(axis=0).max())
-    np.testing.assert_allclose(sd, data.std(axis=0), rtol=0.3)
-    # ...and the replicates are draws from it.
-    pooled = rep.values.reshape(-1, 3)
-    np.testing.assert_allclose(pooled.mean(axis=0), mu, atol=0.05 * sd.max())
+    # The MAP estimate is in data units and close to the sample moments. The
+    # variables have very different scales (0.2 to 5), so each is compared in units of
+    # its own standard deviation: the mean within one standard error of the mean of
+    # 60 points, which the prior on mu cannot move it by (it would shift the widest
+    # variable by about 0.03 standard deviations if applied in data units).
     np.testing.assert_allclose(
-        np.cov(pooled.T) / np.outer(sd, sd), cov / np.outer(sd, sd), atol=0.05
+        (mu - data.mean(axis=0)) / data.std(axis=0), 0.0, atol=1 / np.sqrt(60)
+    )
+    np.testing.assert_allclose(sd, data.std(axis=0), rtol=0.3)
+    # ...and the replicates are draws from it: per variable, the mean within five
+    # standard errors, sd / sqrt(n) with n = 18000 values, and the covariance matrix in
+    # units of the standard deviations within five times sqrt(2 / n), the standard
+    # error of a variance (the largest of its elements).
+    pooled = rep.values.reshape(-1, 3)
+    n_values = pooled.shape[0]
+    assert n_values == 300 * 60
+    np.testing.assert_allclose((pooled.mean(axis=0) - mu) / sd, 0.0, atol=5 / np.sqrt(n_values))
+    np.testing.assert_allclose(
+        np.cov(pooled.T) / np.outer(sd, sd), cov / np.outer(sd, sd), atol=5 * np.sqrt(2 / n_values)
     )
 
 
