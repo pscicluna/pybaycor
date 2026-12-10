@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pymc as pm
 import pytensor
@@ -144,15 +146,23 @@ class TestCases:
         assert info.case == "marginal" and info.n_marginalised == 2
         shapes = {rv.name: tuple(rv.shape.eval()) for rv in model.observed_RVs}
         assert shapes == {"obs_marginal_11": (N - 1, 2)}
-        # With uncertainties everywhere else, the other rows keep their latent values
-        # and the empty row no longer adds parameters.
-        model, info = build_model(CorrelationData(values, sigma=0.3))
+        # In a mixed model the empty row adds no parameters either.
+        sig = np.zeros(values.shape)
+        sig[:, 0] = 0.3
+        model, info = build_model(CorrelationData(values, sigma=sig))
         assert info.case == "augmented" and info.n_marginalised == 2
-        assert model["theta_free"].type.shape == (2 * (N - 1),)
+        assert model["theta_free"].type.shape == (N - 1,)
         assert not any(rv.name.startswith("obs_marginal_") for rv in model.observed_RVs)
         _finite_logps(model)
-        model, info = build_model(CorrelationData(values, sigma=0.3), marginalise_missing=False)
-        assert info.case == "latent"
+        # With uncertainties on every entry the model keeps the classic hierarchical
+        # structure, in which the empty row is sampled like any other.
+        for marginalise in (True, False):
+            model, info = build_model(
+                CorrelationData(values, sigma=0.3), marginalise_missing=marginalise
+            )
+            assert info.case == "latent" and info.n_marginalised == 0
+            assert tuple(model["theta_z"].shape.eval()) == (N, 2)
+            _finite_logps(model)
 
     def test_missing_uncertain_entry_skips_normal_likelihood(self, xdata):
         values = xdata.copy()
@@ -908,6 +918,238 @@ class TestImputeMissing:
             results.append(idata["posterior"]["vals"].to_numpy())
         np.testing.assert_array_equal(results[0], results[1])
         assert not np.array_equal(results[0], results[2])
+
+    def test_near_singular_conditional_covariance(self):
+        # A posterior draw in which a missing variable is (numerically) a linear
+        # function of the observed ones: the conditional covariance is zero up to
+        # rounding, a Cholesky factorisation of it fails, and the draw is the mean.
+        values = _missing_3d()
+        cd = CorrelationData(values)
+        _, info = build_model(cd)
+        sd = np.array([1.0, 2.0, 0.5])
+        cov = np.outer(sd, sd) * (1.0 - 1e-17)  # every correlation is 1 in floating point
+        cov[np.diag_indices(3)] = sd**2
+        mu = np.array([1.0, 2.0, 3.0])
+        mis = [0, 2]  # row 2 observes the second variable only
+        cond_cov = cov[np.ix_(mis, mis)] - np.outer(cov[mis, 1], cov[1, mis]) / cov[1, 1]
+        with pytest.raises(np.linalg.LinAlgError):
+            np.linalg.cholesky(cond_cov)
+        idata = _fake_posterior(mu, cov, np.nan_to_num(values), 4)
+        impute_missing(idata, cd, info, random_seed=2)
+        got = idata["posterior"]["vals"].to_numpy()
+        assert np.isfinite(got).all()
+        # The other two variables of row 2 follow the observed one exactly.
+        expected = mu[mis] + sd[mis] / sd[1] * (values[2, 1] - mu[1])
+        np.testing.assert_allclose(got[:, :, 2][..., mis], np.broadcast_to(expected, (2, 4, 2)))
+        # Only some of the draws are degenerate: the others are drawn as usual.
+        stack = np.broadcast_to(cov, (2, 4, 3, 3)).copy()
+        stack[0, :2] = np.diag(sd**2)
+        post = idata["posterior"].to_dataset()
+        post["cov"] = (("chain", "draw", "feature", "feature2"), stack)
+        post["vals"] = post["vals"].copy(data=np.broadcast_to(np.nan_to_num(values), (2, 4, 14, 3)))
+        mixed = xr.DataTree.from_dict({"posterior": post})
+        impute_missing(mixed, cd, info, random_seed=2)
+        got = mixed["posterior"]["vals"].to_numpy()
+        assert np.isfinite(got).all()
+        assert got[0, 0, 2, 0] != got[0, 1, 2, 0]
+        np.testing.assert_allclose(got[1][:, 2][:, mis], np.broadcast_to(expected, (4, 2)))
+
+    def test_missing_posterior_variables_are_reported(self):
+        values, cd, info, mu, cov, vals, nu = self._setup(robust=True)
+        post = _fake_posterior(mu, cov, vals, 2, nu)["posterior"].to_dataset()
+        idata = xr.DataTree.from_dict({"posterior": post.drop_vars(["cov", "nu"])})
+        with pytest.raises(ValueError, match=r"the trace lacks \['cov', 'nu'\]"):
+            impute_missing(idata, cd, info)
+        # Without "vals" there is nothing to fill.
+        idata = xr.DataTree.from_dict({"posterior": post.drop_vars("vals")})
+        assert impute_missing(idata, cd, info) is idata
+        with pytest.raises(ValueError, match="built from data of shape"):
+            impute_missing(
+                _fake_posterior(mu, cov, vals, 2, nu), CorrelationData(values[:-2]), info
+            )
+
+    @pytest.mark.parametrize("robust", [False, True])
+    def test_parameters_and_values_of_a_draw_stay_paired(self, robust):
+        # Every posterior draw has its own parameters, on scales that differ by orders
+        # of magnitude, and the dimensions of the trace are in an unusual order (and not
+        # the same order for every variable). Each draw of the missing values must
+        # follow the conditional distribution of the parameters of the same draw.
+        values = _missing_3d()
+        cd = CorrelationData(values)
+        _, info = build_model(cd, robust=robust)
+        rng = np.random.default_rng(21)
+        n_chain, n_draw = 3, 7
+        size = 10.0 ** rng.uniform(-3, 3, size=(n_chain, n_draw))
+        mu = rng.normal(size=(n_chain, n_draw, 3)) * 5.0
+        a = rng.normal(size=(n_chain, n_draw, 3, 3))
+        cov = (a @ np.swapaxes(a, -1, -2) + np.eye(3)) * size[..., None, None] ** 2
+        nu = rng.uniform(3.0, 30.0, size=(n_chain, n_draw))
+        filler = np.where(np.isnan(values), -99.0, values)
+        post = xr.Dataset(
+            {
+                "mu": (("draw", "feature", "chain"), mu.transpose(1, 2, 0)),
+                "cov": (("feature2", "chain", "feature", "draw"), cov.transpose(3, 0, 2, 1)),
+                "vals": (
+                    ("feature", "draw", "point", "chain"),
+                    np.broadcast_to(filler.T[:, None, :, None], (3, n_draw, 14, n_chain)).copy(),
+                ),
+            }
+        )
+        if robust:
+            post["nu"] = (("chain", "draw"), nu)
+
+        def impute(draw, seed=0):
+            idata = xr.DataTree.from_dict({"posterior": post.copy(deep=True)})
+            impute_missing(idata, cd, info, random_seed=seed, draw=draw)
+            out = idata["posterior"]["vals"]
+            assert out.dims == ("feature", "draw", "point", "chain")  # as in the trace
+            return out.transpose("chain", "draw", "point", "feature").to_numpy()
+
+        means = impute(draw=False)
+        draws = np.stack([impute(draw=True, seed=seed) for seed in range(40)])
+        present = ~np.isnan(values)
+        zscores = []
+        for c in range(n_chain):
+            for k in range(n_draw):
+                np.testing.assert_allclose(means[c, k][present], values[present])
+                np.testing.assert_allclose(draws[:, c, k][:, present] - values[present], 0.0)
+                for i, row in enumerate(values):
+                    mis = np.isnan(row)
+                    if not mis.any():
+                        continue
+                    # An independent computation, one row and one draw at a time.
+                    mean, cond_cov, delta = _conditional(row, mu[c, k], cov[c, k])
+                    np.testing.assert_allclose(means[c, k, i, mis], mean, rtol=1e-8)
+                    scale = np.sqrt(np.diag(cond_cov))
+                    if robust:
+                        n_obs = int((~mis).sum())
+                        scale = scale * np.sqrt((nu[c, k] + delta) / (nu[c, k] + n_obs))
+                    zscores.append((draws[:, c, k, i, mis] - mean) / scale)
+        z = np.concatenate([zs.ravel() for zs in zscores])
+        # Standardised with the parameters of their own draw, the values are standard
+        # Normal (or Student-t with at least 3 degrees of freedom) variates. Pairing
+        # them with the parameters of another draw would be off by orders of magnitude.
+        assert z.size == 40 * n_chain * n_draw * 8
+        assert np.abs(z).max() < 200.0
+        assert np.median(np.abs(z)) == pytest.approx(0.69, abs=0.06)
+        assert abs(z.mean()) < 0.1
+
+    def test_result_is_marked_and_the_mark_survives(self, tmp_path):
+        from pybaycor.model import IMPUTATION_ATTR, _needs_imputation
+
+        _, cd, info, mu, cov, vals, _ = self._setup(robust=False)
+        idata = _fake_posterior(mu, cov, vals, 3)
+        assert IMPUTATION_ATTR not in idata["posterior"]["vals"].attrs
+        assert _needs_imputation(idata["posterior"], info)  # unmarked: conditional means
+        impute_missing(idata, cd, info, draw=False)
+        assert idata["posterior"]["vals"].attrs[IMPUTATION_ATTR] == "conditional_mean"
+        assert _needs_imputation(idata["posterior"], info)
+        impute_missing(idata, cd, info, random_seed=1)
+        vals_da = idata["posterior"]["vals"]
+        assert vals_da.attrs[IMPUTATION_ATTR] == "conditional_draw"
+        assert not _needs_imputation(idata["posterior"], info)
+        # Indexing, stacking and transposing keep the mark; so does a file.
+        stacked = vals_da.stack(sample=("chain", "draw")).isel(sample=slice(0, 2))
+        assert stacked.transpose().attrs[IMPUTATION_ATTR] == "conditional_draw"
+        path = tmp_path / "posterior.nc"
+        idata["posterior"].to_dataset().to_netcdf(path, engine="scipy")
+        with xr.open_dataset(path, engine="scipy") as back:
+            assert back["vals"].attrs[IMPUTATION_ATTR] == "conditional_draw"
+            assert not _needs_imputation(back, info)
+        # A point estimate has no spread to understate.
+        single = _fake_posterior(mu, cov, vals, 1).isel(chain=[0])
+        assert not _needs_imputation(single["posterior"], info)
+        # Nothing integrated out: nothing to mark.
+        _, latent_info = build_model(cd, marginalise_missing=False)
+        assert not _needs_imputation(_fake_posterior(mu, cov, vals, 3)["posterior"], latent_info)
+
+    def test_reading_conditional_means_draws_them_and_warns(self):
+        from pybaycor.model import IMPUTATION_ATTR, _reported_vals
+
+        values, cd, info, mu, cov, vals, _ = self._setup(robust=False)
+        idata = _fake_posterior(mu, cov, vals, 2000)
+        before = idata["posterior"]["vals"].to_numpy().copy()
+        with pytest.warns(UserWarning, match="holds conditional means, not posterior draws"):
+            drawn = _reported_vals(idata["posterior"], cd, info)
+        np.testing.assert_array_equal(idata["posterior"]["vals"].to_numpy(), before)  # untouched
+        assert drawn.attrs[IMPUTATION_ATTR] == "conditional_draw"
+        miss = np.isnan(values)
+        sd = drawn.std(("chain", "draw")).to_numpy()
+        assert np.all(sd[miss] > 0) and np.all(sd[~miss] < 1e-12)
+        _, cond_cov, _ = _conditional(values[3], mu, cov)
+        assert sd[3, 2] == pytest.approx(np.sqrt(cond_cov[0, 0]), rel=0.05)
+        with pytest.warns(UserWarning, match="conditional means"):
+            again = _reported_vals(idata["posterior"], cd, info)
+        np.testing.assert_array_equal(drawn.to_numpy(), again.to_numpy())  # seeded
+        # If they cannot be drawn, the means are returned with a different warning.
+        without = idata["posterior"].to_dataset().drop_vars("cov")
+        with pytest.warns(UserWarning, match="could not be drawn here"):
+            kept = _reported_vals(without, cd, info)
+        np.testing.assert_array_equal(kept.to_numpy(), before)
+        # Draws are passed through silently.
+        idata = _fake_posterior(mu, cov, vals, 3)
+        impute_missing(idata, cd, info, random_seed=1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = _reported_vals(idata["posterior"], cd, info)
+        np.testing.assert_array_equal(out.to_numpy(), idata["posterior"]["vals"].to_numpy())
+
+
+@pytest.mark.filterwarnings("ignore:.*every variable missing:UserWarning")
+class TestPatternGroupCoordinates:
+    """Each ``obs_marginal_*`` variable knows which rows and variables it holds."""
+
+    @pytest.mark.parametrize("mutable", [False, True])
+    def test_marginal_case(self, mutable):
+        values = _missing_3d()
+        cd = CorrelationData(values, names=["a", "b", "c"])
+        model, info = build_model(cd, mutable_values=mutable)
+        assert info.case == "marginal"
+        present = ~np.isnan(values)
+        seen = []
+        for rv in model.observed_RVs:
+            pattern = rv.name.removeprefix("obs_marginal_")
+            dims = tuple(model.named_vars_to_dims[rv.name])
+            assert dims == (f"point_{pattern}", f"feature_{pattern}")
+            rows = np.asarray(model.coords[dims[0]])
+            names = list(model.coords[dims[1]])
+            mask = np.array([c == "1" for c in pattern])
+            assert names == [n for n, keep in zip("abc", mask, strict=True) if keep]
+            np.testing.assert_array_equal(rows, np.nonzero((present == mask).all(axis=1))[0])
+            # The observed values are those rows and columns of the standardised data.
+            observed = model.rvs_to_values[rv].eval()
+            z = cd.standardised(info.transform).values
+            np.testing.assert_allclose(observed, z[np.ix_(rows, mask)])
+            seen.extend(rows)
+        # Every row with an observation is in exactly one group.
+        assert sorted(seen) == [i for i in range(14) if present[i].any()]
+        assert tuple(model.named_vars_to_dims["vals"]) == ("point", "feature")
+
+    def test_mixed_case(self):
+        values = _missing_3d()
+        sig = np.zeros(values.shape)
+        sig[[0, 6, 7], 0] = 0.3
+        model, info = build_model(CorrelationData(values, sigma=sig))
+        assert info.case == "augmented"
+        coords = {k: list(np.asarray(v)) for k, v in model.coords.items() if k.startswith("point_")}
+        assert coords == {"point_010": [2], "point_101": [1], "point_110": [3]}
+        assert list(model.coords["feature_101"]) == ["x0", "x2"]
+
+    def test_all_uncertain_data_keep_the_latent_structure(self):
+        # No entry is exact: the classic hierarchical model, in which an empty row is
+        # sampled like the others (as in pybaycor 0.3), whatever marginalise_missing is.
+        values = _missing_3d()
+        cd = CorrelationData(values, sigma=0.3)
+        for marginalise in (True, False):
+            model, info = build_model(cd, marginalise_missing=marginalise)
+            assert info.case == "latent" and info.n_marginalised == 0
+            assert free_rv_names(model) == {"mu_z", "chol_z", "theta_z"}
+            assert tuple(model.named_vars_to_dims["theta_z"]) == ("point", "feature")
+        idata = _fake_posterior(np.zeros(3), np.eye(3), np.nan_to_num(values), 2)
+        before = idata["posterior"]["vals"].to_numpy().copy()
+        _, info = build_model(cd)
+        impute_missing(idata, cd, info, random_seed=1)
+        np.testing.assert_array_equal(idata["posterior"]["vals"].to_numpy(), before)
 
 
 # ----------------------------------------------------------- two-piece Normal

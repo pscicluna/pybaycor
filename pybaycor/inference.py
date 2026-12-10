@@ -25,6 +25,14 @@ Available methods
     Pathfinder variational inference from ``pymc-extras`` (optional dependency).
 ``"map"``
     Maximum a posteriori point estimate (returned as a one-draw posterior).
+
+Missing values that were integrated out
+---------------------------------------
+For a model from :func:`~pybaycor.model.build_model` in which missing entries are
+integrated out, :func:`fit_model` finishes by drawing those entries from their
+conditional distribution, so that ``vals`` in the returned posterior holds posterior
+draws of every true value whichever method ran (see
+:func:`~pybaycor.model.impute_missing`).
 """
 
 from __future__ import annotations
@@ -38,6 +46,8 @@ from typing import Any, Literal
 import numpy as np
 import pymc as pm
 import xarray as xr
+
+from .model import _BUILT, _PACKAGE_DIR, _mark_conditional_means, impute_missing
 
 __all__ = ["METHODS", "NUTS_SAMPLERS", "available_nuts_samplers", "fit_model"]
 
@@ -124,6 +134,67 @@ def _map_to_datatree(point: dict[str, np.ndarray], model: pm.Model) -> xr.DataTr
     return az.from_dict({"posterior": data}, coords=coords, dims=dims)
 
 
+#: Mixed into an integer seed to give the conditional draws of the integrated-out
+#: values a random stream of their own (the digits spell nothing; any constant works).
+_IMPUTATION_STREAM = 0x696D70757465
+
+
+def _imputation_rng(random_seed: Any) -> np.random.Generator:
+    """Random generator for the conditional draws that follow a fit seeded ``random_seed``.
+
+    The sampler has consumed ``random_seed`` itself, so an integer (or a sequence of
+    integers) must not seed the draws directly: they get the independent stream of the
+    same seed with :data:`_IMPUTATION_STREAM` appended, which is reproducible. A
+    :class:`numpy.random.Generator` was advanced by the sampler and is used as it is.
+    """
+    if random_seed is None or isinstance(random_seed, np.random.Generator):
+        return np.random.default_rng(random_seed)
+    if isinstance(random_seed, np.random.RandomState):
+        return np.random.default_rng(random_seed.randint(2**31, size=4))
+    if isinstance(random_seed, np.random.SeedSequence):
+        return np.random.default_rng(random_seed.spawn(1)[0])
+    if isinstance(random_seed, np.random.BitGenerator):
+        return np.random.default_rng(random_seed)
+    seeds = [int(v) for v in np.atleast_1d(np.asarray(random_seed)).ravel()]
+    return np.random.default_rng([*seeds, _IMPUTATION_STREAM])
+
+
+def _impute_after_fit(
+    model: pm.Model, idata: xr.DataTree, *, impute: bool, draw: bool, random_seed: Any
+) -> None:
+    """Draw the integrated-out missing values of a model built by ``build_model``.
+
+    A failure must not cost the user the fit: it is reported as a warning, and ``vals``
+    is marked as holding conditional means.
+    """
+    built = _BUILT.get(model)
+    if built is None:
+        return
+    data, info = built
+    try:
+        has_vals = "vals" in idata["posterior"]
+    except (KeyError, TypeError):
+        has_vals = False
+    if not info.n_marginalised or not has_vals:
+        return
+    if impute:
+        try:
+            impute_missing(idata, data, info, random_seed=_imputation_rng(random_seed), draw=draw)
+            return
+        except Exception as err:
+            warnings.warn(
+                f"The fit succeeded, but the {info.n_marginalised} missing values that were "
+                f"integrated out could not be drawn afterwards ({type(err).__name__}: {err}). "
+                "'vals' holds their conditional means instead, whose posterior standard "
+                "deviation understates the uncertainty of the missing values; the other "
+                "variables are unaffected. Once the cause is removed, "
+                "pybaycor.impute_missing(idata, data, info) stores the draws.",
+                UserWarning,
+                skip_file_prefixes=(_PACKAGE_DIR,),
+            )
+    _mark_conditional_means(idata, info)
+
+
 def fit_model(
     model: pm.Model,
     *,
@@ -136,9 +207,20 @@ def fit_model(
     random_seed: int | np.random.Generator | None = None,
     progressbar: bool = True,
     vi_iterations: int = 30_000,
+    impute: bool = True,
     **kwargs: Any,
 ) -> tuple[xr.DataTree, Any]:
     """Run inference on ``model``.
+
+    If ``model`` integrates missing entries out (see
+    :func:`~pybaycor.model.build_model`), their values are drawn from the conditional
+    distribution after the fit and stored in ``vals``, so that ``vals`` holds posterior
+    draws of every true value, as it does when the missing entries are sampled. The
+    data needed for this are remembered by :func:`~pybaycor.model.build_model`; nothing
+    has to be passed here. A point estimate (``method="map"``) gets the conditional
+    mean. If the draws fail, for example because ``var_names`` excluded ``mu`` or
+    ``cov`` from the trace, the fit is still returned, with a warning, and
+    ``vals.attrs["integrated_out_values"]`` is ``"conditional_mean"``.
 
     Parameters
     ----------
@@ -162,6 +244,10 @@ def fit_model(
         Show progress bars.
     vi_iterations : int
         Optimisation steps for the variational methods.
+    impute : bool, default True
+        Draw the integrated-out missing values after the fit. With ``False`` the
+        posterior keeps their conditional means in ``vals`` (marked as such), which is
+        enough when only the population parameters are of interest.
     **kwargs
         Passed through to the underlying PyMC function (:func:`pymc.sample`,
         :func:`pymc.fit`, :func:`pymc.sample_smc`, ...).
@@ -169,14 +255,48 @@ def fit_model(
     Returns
     -------
     idata : xarray.DataTree
-        The posterior (and sample statistics where available).
+        The posterior (and sample statistics where available). For models with
+        integrated-out missing entries, ``idata["posterior"]["vals"]`` carries the
+        attribute ``integrated_out_values``: ``"conditional_draw"`` or
+        ``"conditional_mean"``.
     extra : object or None
         Algorithm-specific object: the :class:`pymc.Approximation` for variational
         methods, the raw point for ``"map"``, ``None`` otherwise.
     """
     if method not in METHODS:
         raise ValueError(f"method must be one of {METHODS}; got {method!r}")
+    idata, extra = _run(
+        model,
+        method=method,
+        draws=draws,
+        tune=tune,
+        chains=chains,
+        nuts_sampler=nuts_sampler,
+        target_accept=target_accept,
+        random_seed=random_seed,
+        progressbar=progressbar,
+        vi_iterations=vi_iterations,
+        **kwargs,
+    )
+    _impute_after_fit(model, idata, impute=impute, draw=method != "map", random_seed=random_seed)
+    return idata, extra
 
+
+def _run(
+    model: pm.Model,
+    *,
+    method: str,
+    draws: int,
+    tune: int,
+    chains: int,
+    nuts_sampler: str | None,
+    target_accept: float,
+    random_seed: Any,
+    progressbar: bool,
+    vi_iterations: int,
+    **kwargs: Any,
+) -> tuple[xr.DataTree, Any]:
+    """Run the chosen algorithm; see :func:`fit_model`."""
     if method == "nuts":
         if nuts_sampler is None:
             nuts_sampler = "nutpie" if _importable("nutpie") else "pymc"
@@ -222,7 +342,7 @@ def fit_model(
                 "Mean-field ADVI under-estimates posterior correlations; prefer "
                 "method='fullrank_advi' or NUTS for final results.",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
         with model:
             approx = pm.fit(

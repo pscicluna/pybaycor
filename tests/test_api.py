@@ -371,7 +371,10 @@ class TestMapFit:
         bc.fit(method="map", progressbar=False)
         vals = bc.trace["posterior"]["vals"]
         assert vals.dims == ("chain", "draw", "point", "feature")
-        mean, sd = bc.inferred_values()
+        assert vals.attrs["integrated_out_values"] == "conditional_mean"
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)  # a point estimate: no warning
+            mean, sd = bc.inferred_values()
         assert mean.shape == data.shape and np.isfinite(mean).all()
         np.testing.assert_allclose(mean[~miss], data[~miss])
         np.testing.assert_array_equal(sd, 0.0)  # a point estimate
@@ -485,6 +488,180 @@ class TestMapFit:
 
 
 # -------------------------------------------------------------- fit arguments
+def _missing_xy():
+    rng = np.random.default_rng(37)
+    data = rng.multivariate_normal([1.0, -2.0], [[1.0, 0.7], [0.7, 2.0]], size=25)
+    data[[2, 7, 19], 1] = np.nan
+    data[11, 0] = np.nan
+    return data
+
+
+def _fake_trace(values, names, *, n_chain=2, n_draw=60, seed=0, drop=()):
+    """A posterior with distinct parameters per draw and zeros for the missing values."""
+    rng = np.random.default_rng(seed)
+    n, d = values.shape
+    a = rng.normal(size=(n_chain, n_draw, d, d))
+    post = xr.Dataset(
+        {
+            "mu": (("chain", "draw", "feature"), rng.normal(size=(n_chain, n_draw, d))),
+            "cov": (
+                ("chain", "draw", "feature", "feature2"),
+                a @ np.swapaxes(a, -1, -2) + np.eye(d),
+            ),
+            "vals": (
+                ("chain", "draw", "point", "feature"),
+                np.broadcast_to(np.nan_to_num(values), (n_chain, n_draw, n, d)).copy(),
+            ),
+        },
+        coords={"feature": names, "feature2": names, "point": np.arange(n)},
+    )
+    return xr.DataTree.from_dict({"posterior": post.drop_vars(list(drop))})
+
+
+class TestImputationAfterFit:
+    """fit_model draws the integrated-out values; a failure never costs the fit."""
+
+    NAMES = ["a", "b"]
+
+    def _patch_run(self, monkeypatch, values, **kwargs):
+        calls = []
+
+        def fake_run(model, **options):
+            calls.append(options)
+            return _fake_trace(values, self.NAMES, **kwargs), None
+
+        monkeypatch.setattr(pbc.inference, "_run", fake_run)
+        return calls
+
+    def test_fit_model_draws_the_values(self, monkeypatch):
+        values = _missing_xy()
+        miss = np.isnan(values)
+        data = CorrelationData(values, names=self.NAMES)
+        model, info = pbc.build_model(data)
+        self._patch_run(monkeypatch, values)
+        results = {}
+        for key, seed in (("a", 4), ("b", 4), ("c", 5)):
+            idata, extra = pbc.fit_model(model, random_seed=seed)
+            assert extra is None
+            vals = idata["posterior"]["vals"]
+            assert vals.attrs["integrated_out_values"] == "conditional_draw"
+            sd = vals.std(("chain", "draw")).to_numpy()
+            assert np.all(sd[miss] > 0) and np.all(sd[~miss] < 1e-12)
+            results[key] = vals.to_numpy()
+        np.testing.assert_array_equal(results["a"], results["b"])  # reproducible
+        assert not np.array_equal(results["a"], results["c"])
+        # The draws do not reuse the random stream of the sampler's seed.
+        direct = _fake_trace(values, self.NAMES)
+        pbc.impute_missing(direct, data, info, random_seed=4)
+        assert not np.array_equal(direct["posterior"]["vals"].to_numpy(), results["a"])
+        # impute=False leaves the conditional means, and says so in the trace.
+        idata, _ = pbc.fit_model(model, random_seed=4, impute=False)
+        vals = idata["posterior"]["vals"]
+        assert vals.attrs["integrated_out_values"] == "conditional_mean"
+        np.testing.assert_array_equal(vals.to_numpy()[..., miss], 0.0)
+        # A point estimate gets the conditional mean.
+        idata, _ = pbc.fit_model(model, method="map")
+        assert idata["posterior"]["vals"].attrs["integrated_out_values"] == "conditional_mean"
+
+    def test_imputation_seeds(self):
+        from pybaycor.inference import _imputation_rng
+
+        def first(seed):
+            return _imputation_rng(seed).normal(size=3)
+
+        np.testing.assert_array_equal(first(7), first(7))
+        np.testing.assert_array_equal(first([1, 2]), first(np.array([1, 2])))
+        assert not np.array_equal(first(7), np.random.default_rng(7).normal(size=3))
+        assert not np.array_equal(first(7), first(8))
+        assert not np.array_equal(first([1, 2]), first([2, 1]))
+        generator = np.random.default_rng(3)
+        assert _imputation_rng(generator) is generator
+        assert np.isfinite(first(None)).all()
+        assert np.isfinite(first(np.random.RandomState(1))).all()
+        assert np.isfinite(first(np.random.SeedSequence(1))).all()
+
+    def test_models_from_elsewhere_are_left_alone(self, monkeypatch):
+        import pymc as pm
+
+        values = _missing_xy()
+        self._patch_run(monkeypatch, values)
+        with pm.Model() as other:
+            pm.Normal("x")
+        idata, _ = pbc.fit_model(other, random_seed=1)
+        assert "integrated_out_values" not in idata["posterior"]["vals"].attrs
+        np.testing.assert_array_equal(idata["posterior"]["vals"].to_numpy()[..., 2, 1], 0.0)
+
+    def test_replaced_values_are_used(self, monkeypatch):
+        # null_pvalue() swaps data sets into one model: the draws follow the swap.
+        values = _missing_xy()
+        data = CorrelationData(values, names=self.NAMES)
+        model, info = pbc.build_model(data, mutable_values=True)
+        moved = CorrelationData(values + 100.0, names=self.NAMES)
+        pbc.model.set_model_values(model, info, moved)
+        self._patch_run(monkeypatch, values + 100.0)
+        idata, _ = pbc.fit_model(model, random_seed=2)
+        expected = _fake_trace(values + 100.0, self.NAMES)
+        pbc.impute_missing(expected, moved, info, random_seed=pbc.inference._imputation_rng(2))
+        np.testing.assert_array_equal(
+            idata["posterior"]["vals"].to_numpy(), expected["posterior"]["vals"].to_numpy()
+        )
+
+    def test_fit_keeps_the_trace_when_variables_are_missing(self, monkeypatch):
+        # fit(var_names=[...]) without mu or cov: the values cannot be drawn. The fit
+        # is kept and the trace says what "vals" holds.
+        values = _missing_xy()
+        bc = BayesianCorrelation(values, names=self.NAMES)
+        calls = self._patch_run(monkeypatch, values, drop=("cov",))
+        with pytest.warns(UserWarning, match=r"could not be drawn afterwards.*lacks \['cov'\]"):
+            out = bc.fit(var_names=["mu", "vals"], random_seed=1)
+        assert calls[0]["var_names"] == ["mu", "vals"]
+        assert out is bc.trace and bc.fitted and bc._require_fit() is out
+        assert out["posterior"]["vals"].attrs["integrated_out_values"] == "conditional_mean"
+        assert bc.fit_kwargs["draws"] == 1000
+        with pytest.warns(UserWarning, match="could not be drawn here"):
+            mean, _ = bc.inferred_values()
+        assert np.isfinite(mean).all()
+        # Without "vals" in the trace there is nothing to draw and nothing to say.
+        self._patch_run(monkeypatch, values, drop=("cov", "vals"))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            bc.fit(var_names=["mu"], random_seed=1)
+        assert bc.fitted
+
+    def test_fit_survives_a_failing_imputation(self, monkeypatch):
+        values = _missing_xy()
+        miss = np.isnan(values)
+        bc = BayesianCorrelation(values, names=self.NAMES)
+        self._patch_run(monkeypatch, values)
+
+        def failing(*args, **kwargs):
+            raise np.linalg.LinAlgError("Matrix is not positive definite")
+
+        monkeypatch.setattr(pbc.inference, "impute_missing", failing)
+        with pytest.warns(UserWarning, match="LinAlgError: Matrix is not positive definite"):
+            out = bc.fit(random_seed=1)
+        assert out is bc.trace and bc.fitted
+        assert "fitted" in repr(bc) and "not fitted" not in repr(bc)
+        vals = out["posterior"]["vals"]
+        assert vals.attrs["integrated_out_values"] == "conditional_mean"
+        np.testing.assert_array_equal(vals.to_numpy()[..., miss], 0.0)
+        # The readers of "vals" draw the values on the fly, and say so.
+        with pytest.warns(UserWarning, match="holds conditional means, not posterior draws"):
+            mean, sd = bc.inferred_values()
+        assert np.all(sd[miss] > 0.3) and np.all(sd[~miss] < 1e-12)
+        np.testing.assert_allclose(mean[~miss], values[~miss])
+        with pytest.warns(UserWarning, match="holds conditional means, not posterior draws"):
+            summary = bc.data_summary(printout=False)
+        assert len(summary) == values.size
+        assert summary.loc["vals[2, b]", "sd"] > 0.3
+        import matplotlib.pyplot as plt
+
+        with pytest.warns(UserWarning, match="holds conditional means, not posterior draws"):
+            fig = bc.plot_data()
+        plt.close(fig)
+        np.testing.assert_array_equal(vals.to_numpy()[..., miss], 0.0)  # the trace is untouched
+
+
 class TestSummaryDefaults:
     def test_correlation_summary_follows_arviz_rcparams(self, map_latent):
         import arviz as az

@@ -422,8 +422,9 @@ class CorrelationData:
         if n_empty:
             warnings.warn(
                 f"{n_empty} data point(s) have every variable missing; they carry no "
-                "information and only add parameters to the model, so consider removing "
-                "them",
+                "information, so consider removing them (their values are sampled, which "
+                "adds parameters to the model, only with marginalise_missing=False or "
+                "when no entry of the data is exact)",
                 UserWarning,
                 skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
             )
@@ -521,7 +522,15 @@ class CorrelationData:
 
     @property
     def n_latent(self) -> int:
-        """Number of latent true values the model must sample."""
+        """Number of entries whose true value is not fixed by the data.
+
+        These are the uncertain, censored and missing entries (:attr:`is_latent`). It is
+        an upper bound on the number of latent values the model samples: by default the
+        missing entries of rows whose other entries are all exact and uncensored are
+        integrated out instead (``ModelInfo.n_marginalised`` of them, see
+        :func:`~pybaycor.model.build_model`), and
+        :meth:`pybaycor.BayesianCorrelation.describe` reports the number that is sampled.
+        """
         return int(self.is_latent.sum())
 
     @property

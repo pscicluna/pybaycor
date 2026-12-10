@@ -15,7 +15,7 @@ from .correlation import (
 )
 from .data import CorrelationData, Standardisation
 from .inference import available_nuts_samplers, fit_model
-from .model import DEFAULT_PRIORS, build_model
+from .model import DEFAULT_PRIORS, build_model, impute_missing
 from .stats import bayes_factor, correlation_summary
 
 try:  # written by the build from the git tags (hatch-vcs)
@@ -52,4 +52,5 @@ __all__ = [
     "build_model",
     "correlation_summary",
     "fit_model",
+    "impute_missing",
 ]

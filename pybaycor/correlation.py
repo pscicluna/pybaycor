@@ -16,7 +16,13 @@ from numpy.typing import ArrayLike
 
 from .data import CorrelationData, Standardisation
 from .inference import Method, NutsSampler, fit_model
-from .model import ModelInfo, build_model, impute_missing, set_model_values
+from .model import (
+    ModelInfo,
+    _needs_imputation,
+    _reported_vals,
+    build_model,
+    set_model_values,
+)
 from .stats import bayes_factor, correlation_samples, correlation_summary
 
 __all__ = [
@@ -80,7 +86,7 @@ class BayesianCorrelation:
         and uncensored, instead of sampling one latent value for each. The posterior is
         the same; the imputed values in ``vals`` are then drawn after the fit (see
         :func:`~pybaycor.model.impute_missing`). ``False`` gives the latent
-        formulation of pybaycor 0.3.
+        formulation of pybaycor 0.3. Data without any exact entry are not affected.
     ndim : int, optional
         Deprecated; the number of variables is taken from the data.
     mu_prior, sigma_prior : optional
@@ -330,7 +336,8 @@ class BayesianCorrelation:
         Parameters
         ----------
         draws : int, default 1000
-            Posterior draws per chain.
+            Posterior draws per chain. Missing values that the model integrates out are
+            drawn after the fit, one per posterior draw, and stored in ``vals``.
         tune : int, default 1000
             Warm-up iterations per chain (NUTS).
         chains : int, default 4
@@ -343,7 +350,9 @@ class BayesianCorrelation:
         target_accept : float, default 0.9
             NUTS acceptance target.
         random_seed : int or Generator, optional
-            Seed.
+            Seed. The same integer gives the same posterior, including the values drawn
+            for integrated-out missing entries, which use a random stream of their own
+            derived from the seed.
         progressbar : bool, default True
             Show progress.
         summarise : bool, default False
@@ -360,7 +369,11 @@ class BayesianCorrelation:
         if steps is not None:
             warnings.warn("steps= is deprecated, use draws=", DeprecationWarning, stacklevel=2)
             draws = int(steps)
-        self.trace, self.approx = fit_model(
+        # fit_model also draws the missing values that were integrated out (the
+        # conditional mean for a point estimate). If that fails it warns and returns
+        # the fit, so the state below is only assigned for a complete result and a
+        # sampling run is never lost to the imputation.
+        trace, approx = fit_model(
             self.model,
             method=method,
             draws=draws,
@@ -372,6 +385,7 @@ class BayesianCorrelation:
             progressbar=progressbar,
             **kwargs,
         )
+        self.trace, self.approx = trace, approx
         self.fit_kwargs = {
             "draws": draws,
             "tune": tune,
@@ -380,11 +394,6 @@ class BayesianCorrelation:
             "nuts_sampler": nuts_sampler,
             "target_accept": target_accept,
         }
-        # Missing entries that were integrated out are not in the trace: draw them from
-        # their conditional distribution (the conditional mean for a point estimate).
-        impute_missing(
-            self.trace, self.data, self.info, random_seed=random_seed, draw=method != "map"
-        )
         self.fitted = True
         self.summary = None
         if summarise:
@@ -446,6 +455,11 @@ class BayesianCorrelation:
         idata = self._require_fit()
         if not self.info.has_latent:
             raise ValueError("This model has no latent values: every entry is exact and observed")
+        if _needs_imputation(idata["posterior"], self.info):
+            # A trace with conditional means for the integrated-out values (see
+            # _reported_vals): summarise draws of them instead.
+            vals = _reported_vals(idata["posterior"], self.data, self.info)
+            idata = xr.DataTree.from_dict({"posterior": vals.to_dataset(name="vals")})
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             summary = az.summary(idata, var_names=["vals"], **kwargs)
@@ -488,7 +502,7 @@ class BayesianCorrelation:
         idata = self._require_fit()
         if not self.info.has_latent:
             return self.data.values.copy(), np.zeros(self.data.shape)
-        vals = idata["posterior"]["vals"]
+        vals = _reported_vals(idata["posterior"], self.data, self.info)
         dims = [dd for dd in ("chain", "draw") if dd in vals.dims]
         return vals.mean(dims).to_numpy(), vals.std(dims).to_numpy()
 
@@ -563,6 +577,7 @@ class BayesianCorrelation:
             nuts_sampler=nuts_sampler,
             random_seed=int(rng.integers(2**31)),
             progressbar=progressbar,
+            impute=False,  # only the population parameters are used
         )
         post = null_idata["posterior"]
         sample_dims = [dd for dd in ("chain", "draw") if dd in post["mu"].dims]
@@ -631,6 +646,7 @@ class BayesianCorrelation:
                 nuts_sampler=nuts_sampler,
                 random_seed=int(rng.integers(2**31)),
                 progressbar=progressbar,
+                impute=False,
             )
             stats[s] = stat_fn(np.abs(correlation_samples(sim_idata, i, j)))
         pvalue = float((np.sum(stats >= observed) + 1) / (n_sim + 1))
