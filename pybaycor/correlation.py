@@ -16,7 +16,7 @@ from numpy.typing import ArrayLike
 
 from .data import CorrelationData, Standardisation
 from .inference import Method, NutsSampler, fit_model
-from .model import ModelInfo, build_model, set_model_values
+from .model import ModelInfo, build_model, impute_missing, set_model_values
 from .stats import bayes_factor, correlation_samples, correlation_summary
 
 __all__ = [
@@ -73,6 +73,12 @@ class BayesianCorrelation:
         Infer a per-variable multiplicative correction to the quoted uncertainties.
     standardize : bool, default True
         Fit in standardised coordinates (recommended).
+    marginalise_missing : bool, default True
+        Integrate out the missing entries of rows whose other entries are all exact
+        and uncensored, instead of sampling one latent value for each. The posterior is
+        the same; the imputed values in ``vals`` are then drawn after the fit (see
+        :func:`~pybaycor.model.impute_missing`). ``False`` gives the latent
+        formulation of pybaycor 0.3.
     ndim : int, optional
         Deprecated; the number of variables is taken from the data.
     mu_prior, sigma_prior : optional
@@ -133,6 +139,7 @@ class BayesianCorrelation:
         priors: dict[str, Any] | None = None,
         error_scale: bool = False,
         standardize: bool = True,
+        marginalise_missing: bool = True,
         ndim: int | None = None,
         mu_prior: ArrayLike | None = None,
         sigma_prior: float | ArrayLike | None = None,
@@ -230,6 +237,7 @@ class BayesianCorrelation:
         self.robust = bool(robust)
         self.error_scale = bool(error_scale)
         self.standardize = bool(standardize)
+        self.marginalise_missing = bool(marginalise_missing)
         self.priors = priors
         self.model, self.info = build_model(
             cdata,
@@ -237,6 +245,7 @@ class BayesianCorrelation:
             priors=priors,
             error_scale=self.error_scale,
             standardize=self.standardize,
+            marginalise_missing=self.marginalise_missing,
         )
         # build_model drops the error-scale factors when there are no uncertainties.
         self.error_scale = self.info.error_scale
@@ -289,9 +298,12 @@ class BayesianCorrelation:
             extras.append("error-scale factors")
         if self.standardize:
             extras.append("standardised")
+        n_marginalised = self.info.n_marginalised
+        if n_marginalised:
+            extras.insert(0, f"{n_marginalised} missing values integrated out")
         return (
             self.data.describe()
-            + f"\nModel: {self.info.case}, {self.data.n_latent} latent values"
+            + f"\nModel: {self.info.case}, {self.data.n_latent - n_marginalised} latent values"
             + (", " + ", ".join(extras) if extras else "")
         )
 
@@ -366,6 +378,11 @@ class BayesianCorrelation:
             "nuts_sampler": nuts_sampler,
             "target_accept": target_accept,
         }
+        # Missing entries that were integrated out are not in the trace: draw them from
+        # their conditional distribution (the conditional mean for a point estimate).
+        impute_missing(
+            self.trace, self.data, self.info, random_seed=random_seed, draw=method != "map"
+        )
         self.fitted = True
         self.summary = None
         if summarise:
@@ -533,6 +550,7 @@ class BayesianCorrelation:
             standardize=self.standardize,
             transform=self.info.transform,
             independent=True,
+            marginalise_missing=self.marginalise_missing,
         )
         null_idata, _ = fit_model(
             null_model,
@@ -596,6 +614,7 @@ class BayesianCorrelation:
                     standardize=self.standardize,
                     transform=self.info.transform,
                     mutable_values=True,
+                    marginalise_missing=self.marginalise_missing,
                 )
             else:
                 set_model_values(sim_model, sim_info, sim_data)

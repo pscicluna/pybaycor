@@ -15,7 +15,9 @@ data, squares are known inputs, and dashed parts exist only when the named optio
 switched on. Everything inside the box is repeated for each data point $i$, and each
 quantity there has one entry per variable. The distributions shown are the default
 priors, in standardised units. An entry that is exact and not censored has
-$\theta_{ij} = x_{ij}$, so it adds no parameter.
+$\theta_{ij} = x_{ij}$, so it adds no parameter. Neither does a missing entry of a
+data point whose other entries are all exact and not censored: it is integrated out
+(see [below](#missing-data-and-non-detections)).
 :::
 
 The sections below describe each part of the graph.
@@ -43,7 +45,8 @@ independently per entry from the inputs `sigma`, `sigma_lower`/`sigma_upper`,
 
 | Entry type | Input | Treatment |
 | --- | --- | --- |
-| missing (at random) | `NaN` in the data without censoring bounds | latent true value inferred from the joint model; non-detections must instead be marked as censored |
+| missing (at random), other entries of the row exact and not censored | `NaN` in the data without censoring bounds | integrated out analytically (no latent parameter): the row contributes the marginal density of its observed entries, and the missing value is drawn from its conditional distribution after the fit |
+| missing (at random), any other row | `NaN` in the data without censoring bounds | latent true value inferred from the joint model |
 | exact, observed | `sigma == 0` or `NaN`, not censored | $\theta_{ij} = x_{ij}$ fixed (no latent parameter) |
 | uncertain, observed | `sigma_ij > 0` | $x_{ij} \sim \mathcal N(\theta_{ij}, \sigma_{ij})$ |
 | uncertain, asymmetric | `sigma_lower=`, `sigma_upper=` | two-piece Normal with scales $\sigma^-_{ij}, \sigma^+_{ij}$ |
@@ -59,8 +62,8 @@ point and every variable.
 Exact and uncensored entries are compiled into the model as constants. The classical
 case without uncertainties therefore has no per-point parameters, and the case where
 every entry is uncertain reproduces the hierarchical model of Matzke et al. (2017).
-Where some entries of a row are fixed and others are latent, the joint density is
-evaluated through a `pm.Potential`; the latent parameters carry a proper pseudo-prior
+Where some entries of a row are fixed and others are latent (uncertain or censored),
+the joint density is evaluated through a `pm.Potential`; the latent parameters carry a proper pseudo-prior
 that the potential cancels exactly, so prior-predictive sampling and SMC still work.
 
 ### Missing data and non-detections
@@ -70,6 +73,51 @@ is missing must not depend on its unobserved value. Its true value is then infer
 from the other variables of the same point through the joint model. A non-detection
 is not missing at random, because it is missing *because* the value is small. Give it
 an upper limit instead; leaving it as `NaN` can bias the correlation.
+
+**Rows that are otherwise exact.** Split the true values of data point $i$ into the
+observed entries $O$ and the missing entries $M$. If every observed entry is exact and
+not censored, the missing entries can be integrated out of the model in closed form,
+because the marginal distribution of a sub-vector of a multivariate Normal is the
+multivariate Normal of the corresponding sub-vector of $\boldsymbol\mu$ and sub-matrix
+of $\boldsymbol\Sigma$:
+
+$$\boldsymbol x_{i,O} \sim \mathcal{MVN}(\boldsymbol\mu_O, \boldsymbol\Sigma_{OO}).$$
+
+The same holds for the multivariate Student-t of `robust=True`, with the same $\nu$.
+pybaycor therefore samples no parameter for these missing entries. The rows are
+grouped by their pattern of missing entries, and each group is one observed variable
+`obs_marginal_<pattern>` of the PyMC model (`1` for an observed variable, `0` for a
+missing one; with three variables, `obs_marginal_101` holds the rows in which only the
+second is missing). A row in which every variable is missing contributes nothing.
+
+The missing values are still reported in `vals` and by `inferred_values()`. After the
+fit, each posterior draw of $(\boldsymbol\mu, \boldsymbol\Sigma, \nu)$ is completed
+by one draw of $\boldsymbol x_{i,M}$ from its conditional distribution given
+$\boldsymbol x_{i,O}$. With
+
+$$\boldsymbol m = \boldsymbol\mu_M + \boldsymbol\Sigma_{MO} \boldsymbol\Sigma_{OO}^{-1}
+(\boldsymbol x_{i,O} - \boldsymbol\mu_O), \qquad
+\mathbf C = \boldsymbol\Sigma_{MM} - \boldsymbol\Sigma_{MO} \boldsymbol\Sigma_{OO}^{-1}
+\boldsymbol\Sigma_{OM},$$
+
+that distribution is $\mathcal{MVN}(\boldsymbol m, \mathbf C)$ for the Normal model.
+For the Student-t model it is a multivariate Student-t with $\nu + |O|$ degrees of
+freedom, location $\boldsymbol m$ and scale matrix
+$\mathbf C\,(\nu + \delta)/(\nu + |O|)$, where
+$\delta = (\boldsymbol x_{i,O} - \boldsymbol\mu_O)^{\mathsf T} \boldsymbol\Sigma_{OO}^{-1}
+(\boldsymbol x_{i,O} - \boldsymbol\mu_O)$ is the squared Mahalanobis distance of the
+observed entries: the missing part of an outlying row is more uncertain. These draws
+have exactly the posterior distribution that sampling the missing values as
+parameters gives, so the mean and standard deviation of `vals` keep their meaning.
+The variable `vals` of the PyMC model itself (used when a model from `build_model` is
+sampled directly) holds the conditional mean $\boldsymbol m$ only;
+`pybaycor.model.impute_missing` replaces it by the draws.
+
+**Other rows.** If a row also contains an uncertain or censored entry, its true values
+are latent parameters anyway, and its missing entries are sampled with them.
+`marginalise_missing=False` samples every missing entry as a latent value, as pybaycor
+0.3 did. The posterior is the same either way; integrating out leaves fewer parameters
+to sample.
 
 ### Measurement uncertainties
 

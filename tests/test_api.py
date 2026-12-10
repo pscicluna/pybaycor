@@ -240,6 +240,16 @@ class TestStrings:
         assert "Model: observed, 0 latent values" in plain
         assert "standardised" not in plain
 
+    def test_describe_missing_entries(self, xy):
+        data = xy.copy()
+        data[[1, 4, 8], 1] = np.nan
+        bc = BayesianCorrelation(data)
+        assert "marginal model" in repr(bc)
+        assert "Model: marginal, 0 latent values, 3 missing values integrated out" in bc.describe()
+        sampled = BayesianCorrelation(data, marginalise_missing=False)
+        assert "augmented model" in repr(sampled)
+        assert "Model: augmented, 3 latent values, standardised" in sampled.describe()
+
 
 # ----------------------------------------------------------------- before fit
 class TestRequireFit:
@@ -323,6 +333,59 @@ class TestMapFit:
 
         assert len(simulated_masks) == 1
         np.testing.assert_array_equal(simulated_masks[0], bc.data.is_missing)
+
+    @pytest.mark.parametrize("marginalise", [True, False])
+    def test_null_pvalue_keeps_the_missing_data_formulation(self, monkeypatch, marginalise):
+        rng = np.random.default_rng(17)
+        data = rng.normal(size=(12, 2))
+        data[[1, 4, 8], 1] = np.nan
+        bc = BayesianCorrelation(data, marginalise_missing=marginalise)
+        assert bc.info.case == ("marginal" if marginalise else "augmented")
+        bc.fit(method="map", progressbar=False)
+
+        original_build_model = correlation_module.build_model
+        built = []
+
+        def recording_build_model(input_data, **kwargs):
+            model, info = original_build_model(input_data, **kwargs)
+            built.append((kwargs, info, {rv.name for rv in model.free_RVs}))
+            return model, info
+
+        monkeypatch.setattr(correlation_module, "build_model", recording_build_model)
+        pvalue = bc.null_pvalue(n_sim=2, method="map", progressbar=False, random_seed=3)
+        assert 0.0 < pvalue <= 1.0
+        assert len(built) == 2  # the null model and one model for all simulated data sets
+        for _, info, free in built:
+            assert info.n_marginalised == (3 if marginalise else 0)
+            assert ("theta_free" in free) is not marginalise
+        assert built[1][0]["mutable_values"]
+
+    def test_missing_entries_are_imputed_after_the_fit(self):
+        rng = np.random.default_rng(29)
+        data = rng.multivariate_normal([1.0, -2.0], [[1.0, 0.7], [0.7, 1.0]], size=25)
+        data[[2, 7, 19], 1] = np.nan
+        data[11, 0] = np.nan
+        miss = np.isnan(data)
+        bc = BayesianCorrelation(data)
+        assert bc.info.case == "marginal"
+        bc.fit(method="map", progressbar=False)
+        vals = bc.trace["posterior"]["vals"]
+        assert vals.dims == ("chain", "draw", "point", "feature")
+        mean, sd = bc.inferred_values()
+        assert mean.shape == data.shape and np.isfinite(mean).all()
+        np.testing.assert_allclose(mean[~miss], data[~miss])
+        np.testing.assert_array_equal(sd, 0.0)  # a point estimate
+        # At a point estimate the imputed value is the conditional expectation.
+        post = bc.trace["posterior"]
+        mu = post["mu"].to_numpy().reshape(2)
+        cov = post["cov"].to_numpy().reshape(2, 2)
+        expected = mu[1] + cov[0, 1] / cov[0, 0] * (data[[2, 7, 19], 0] - mu[0])
+        np.testing.assert_allclose(mean[[2, 7, 19], 1], expected, rtol=1e-6)
+        expected = mu[0] + cov[0, 1] / cov[1, 1] * (data[11, 1] - mu[1])
+        np.testing.assert_allclose(mean[11, 0], expected, rtol=1e-6)
+        import matplotlib.pyplot as plt
+
+        plt.close(bc.plot_data(n_ellipses=0))
 
     def test_null_pvalue_does_not_repeat_identifiability_warning(self):
         rng = np.random.default_rng(23)

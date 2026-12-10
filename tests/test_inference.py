@@ -378,6 +378,131 @@ def test_missing_at_random_recovery():
     np.testing.assert_allclose(mean_vals[~miss], observed[~miss])
 
 
+def _missing_at_random(robust):
+    """80 points, 20 of them with one of the two variables missing at random."""
+    rng = np.random.default_rng(41)
+    truth = make_gaussian_data(80, 0.65, seed=43, mean=(3.0, -1.0), scales=(2.0, 0.5))
+    if robust:  # heavy tails: a multivariate Student-t with 4 degrees of freedom
+        centre = np.array([3.0, -1.0])
+        truth = centre + (truth - centre) * np.sqrt(4.0 / rng.chisquare(4.0, size=(80, 1)))
+    observed = truth.copy()
+    rows = rng.choice(80, size=20, replace=False)
+    observed[rows[:14], 1] = np.nan
+    observed[rows[14:], 0] = np.nan
+    return truth, observed
+
+
+def _imputed_quantiles(bc, miss):
+    """16%, 50% and 84% posterior quantiles of the inferred values of the ``miss`` entries."""
+    vals = bc.trace["posterior"]["vals"].stack(sample=("chain", "draw"))
+    draws = vals.transpose("sample", "point", "feature").to_numpy()[:, miss]
+    return np.quantile(draws, [0.16, 0.5, 0.84], axis=0)
+
+
+@slow
+@pytest.mark.parametrize("robust", [False, True])
+def test_marginalised_missing_agrees_with_latent_formulation(robust):
+    # Integrating the missing entries out must not change the posterior. Both fits have
+    # 4000 draws; the tolerances are several Monte Carlo standard errors (posterior sd
+    # divided by the square root of an effective sample size of a few hundred at worst).
+    truth, observed = _missing_at_random(robust)
+    fits = {}
+    for marginalise in (True, False):
+        bc = BayesianCorrelation(observed, robust=robust, marginalise_missing=marginalise)
+        fits[marginalise] = fit_nuts(bc, seed=47 + marginalise, draws=1000, tune=1000, chains=4)
+    new, old = fits[True], fits[False]
+    assert new.info.case == "marginal" and new.info.n_marginalised == 20
+    assert old.info.case == "augmented" and old.info.n_marginalised == 0
+    assert "theta_free" not in new.trace["posterior"]
+    assert old.trace["posterior"]["theta_free"].sizes["theta_free_dim_0"] == 20
+
+    # The correlation coefficient: mean, spread and tails.
+    rho_new, rho_old = new.correlation(), old.correlation()
+    sd = rho_old.std()
+    assert abs(rho_new.mean() - rho_old.mean()) < 0.25 * sd
+    assert rho_new.std() == pytest.approx(sd, rel=0.15)
+    q_new = np.quantile(rho_new, [0.05, 0.5, 0.95])
+    q_old = np.quantile(rho_old, [0.05, 0.5, 0.95])
+    np.testing.assert_allclose(q_new, q_old, atol=0.4 * sd)
+    # The other population parameters.
+    for name in ("mu", "chol_stds"):
+        a = new.trace["posterior"][name]
+        b = old.trace["posterior"][name]
+        spread = b.std(("chain", "draw")).to_numpy()
+        diff = (a.mean(("chain", "draw")) - b.mean(("chain", "draw"))).to_numpy()
+        assert np.all(np.abs(diff) < 0.25 * spread), name
+    if robust:
+        log_nu_new = np.log(new.trace["posterior"]["nu"].to_numpy())
+        log_nu_old = np.log(old.trace["posterior"]["nu"].to_numpy())
+        assert abs(np.median(log_nu_new) - np.median(log_nu_old)) < 0.3 * log_nu_old.std()
+        assert np.median(old.trace["posterior"]["nu"]) < 30  # the data are heavy-tailed
+
+    # The imputed values: the same posterior for every missing entry, although one
+    # formulation samples them and the other draws them after the fit. Quantiles are
+    # compared because the Student-t posterior of a missing value is heavy-tailed.
+    miss = new.data.is_missing
+    assert miss.sum() == 20
+    mean_new, sd_new = new.inferred_values()
+    np.testing.assert_allclose(mean_new[~miss], observed[~miss])
+    np.testing.assert_allclose(sd_new[~miss], 0.0, atol=1e-12)
+    assert np.all(sd_new[miss] > 0)
+    q_new = _imputed_quantiles(new, miss)
+    q_old = _imputed_quantiles(old, miss)
+    width = 0.5 * (q_old[2] - q_old[0])
+    assert np.all(np.abs(q_new[1] - q_old[1]) < 0.3 * width)
+    np.testing.assert_allclose(0.5 * (q_new[2] - q_new[0]), width, rtol=0.25)
+    if not robust:
+        mean_old, sd_old = old.inferred_values()
+        assert np.all(np.abs(mean_new[miss] - mean_old[miss]) < 0.3 * sd_old[miss])
+        np.testing.assert_allclose(sd_new[miss], sd_old[miss], rtol=0.2)
+    # They are sensible. Their posterior mean is the posterior mean of the conditional
+    # expectation E[x_M | x_O, mu, Sigma] (one draw per posterior sample, so the Monte
+    # Carlo error is sd / sqrt(4000)), and they are consistent with the removed values.
+    post = new.trace["posterior"]
+    mu = post["mu"].to_numpy().reshape(-1, 2)
+    cov = post["cov"].to_numpy().reshape(-1, 2, 2)
+    for i, j in zip(*np.nonzero(miss), strict=True):
+        k = 1 - j
+        expected = mu[:, j] + cov[:, j, k] / cov[:, k, k] * (observed[i, k] - mu[:, k])
+        assert abs(mean_new[i, j] - expected.mean()) < 0.1 * sd_new[i, j], (i, j)
+    zscore = np.abs(mean_new[miss] - truth[miss]) / sd_new[miss]
+    assert np.mean(zscore < 2) >= 0.75
+
+
+@slow
+def test_marginalised_missing_with_latent_rows_agrees_with_latent_formulation():
+    # Mixed data: uncertain rows keep their latent values, exact rows with a missing
+    # entry are integrated out. Three variables, so the patterns differ in size.
+    rng = np.random.default_rng(53)
+    truth, _ = make_gaussian_data_3d(90, seed=59)
+    sigma = np.zeros(truth.shape)
+    sigma[:30, 0] = 0.4
+    observed = truth + rng.normal(size=truth.shape) * sigma
+    observed[25:45, 1] = np.nan  # rows 25 to 29 are uncertain: their entry is sampled
+    observed[40:55, 2] = np.nan  # rows 40 to 44 miss two variables
+    fits = {}
+    for marginalise in (True, False):
+        bc = BayesianCorrelation(observed, sigma=sigma, marginalise_missing=marginalise)
+        fits[marginalise] = fit_nuts(bc, seed=61 + marginalise, draws=1000, tune=1000, chains=4)
+    new, old = fits[True], fits[False]
+    assert new.info.case == old.info.case == "augmented"
+    assert new.info.n_marginalised == 30
+    assert new.trace["posterior"]["theta_free"].sizes["theta_free_dim_0"] == 35
+    assert old.trace["posterior"]["theta_free"].sizes["theta_free_dim_0"] == 65
+    corr_new = new.trace["posterior"]["chol_corr"]
+    corr_old = old.trace["posterior"]["chol_corr"]
+    off = ~np.eye(3, dtype=bool)
+    spread = corr_old.std(("chain", "draw")).to_numpy()[off]
+    diff = (corr_new.mean(("chain", "draw")) - corr_old.mean(("chain", "draw"))).to_numpy()[off]
+    assert np.all(np.abs(diff) < 0.25 * spread)
+    np.testing.assert_allclose(corr_new.std(("chain", "draw")).to_numpy()[off], spread, rtol=0.15)
+    miss = new.data.is_missing
+    mean_new, sd_new = new.inferred_values()
+    mean_old, sd_old = old.inferred_values()
+    assert np.all(np.abs(mean_new[miss] - mean_old[miss]) < 0.3 * sd_old[miss])
+    np.testing.assert_allclose(sd_new[miss], sd_old[miss], rtol=0.2)
+
+
 # ------------------------------------------------------ (m) other NUTS samplers
 @slow
 @pytest.mark.nutpie

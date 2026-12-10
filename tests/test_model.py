@@ -6,11 +6,20 @@ import numpy as np
 import pymc as pm
 import pytensor
 import pytest
+import xarray as xr
+from scipy import integrate
 from scipy import stats as sps
 
 from conftest import eval_at_point, free_rv_names, make_gaussian_data
 from pybaycor import DEFAULT_PRIORS, CorrelationData, Standardisation, build_model
-from pybaycor.model import ModelInfo, twopiece_logcdf, twopiece_logp, twopiece_logsf
+from pybaycor.model import (
+    ModelInfo,
+    impute_missing,
+    set_model_values,
+    twopiece_logcdf,
+    twopiece_logp,
+    twopiece_logsf,
+)
 
 N = 20
 
@@ -75,13 +84,75 @@ class TestCases:
     def test_missing_entries_are_latent_without_observation(self, xdata):
         values = xdata.copy()
         values[0, 1] = np.nan
-        model, info = build_model(CorrelationData(values))
+        model, info = build_model(CorrelationData(values), marginalise_missing=False)
         assert info.case == "augmented"
+        assert not info.marginalise_missing and info.n_marginalised == 0
         assert "theta_free" in free_rv_names(model)
         assert model["theta_free"].type.shape == (1,)
         assert not model.observed_RVs
         assert {p.name for p in model.potentials} == {"latent_logp"}
         _finite_logps(model)
+
+    def test_missing_entries_of_exact_rows_are_integrated_out(self, xdata):
+        values = xdata.copy()
+        values[0, 1] = np.nan
+        values[[3, 5], 0] = np.nan
+        model, info = build_model(CorrelationData(values))
+        assert info.case == "marginal"
+        assert info.has_latent  # ``vals`` holds the imputed entries
+        assert info.marginalise_missing and info.n_marginalised == 3
+        assert free_rv_names(model) == {"mu_z", "chol_z"}
+        assert not model.potentials
+        shapes = {rv.name: tuple(rv.shape.eval()) for rv in model.observed_RVs}
+        assert shapes == {
+            "obs_marginal_01": (2, 1),
+            "obs_marginal_10": (1, 1),
+            "obs_marginal_11": (N - 3, 2),
+        }
+        assert model.named_vars_to_dims["vals"] == ("point", "feature")
+        _finite_logps(model)
+
+    def test_only_rows_without_latent_entries_are_integrated_out(self, xdata):
+        values = xdata.copy()
+        values[0, 1] = np.nan  # the rest of the row is exact: integrated out
+        values[1, 1] = np.nan  # the rest of the row is uncertain: sampled
+        values[2, 1] = np.nan  # the rest of the row is censored: sampled
+        sig = np.zeros(values.shape)
+        sig[1, 0] = 0.3
+        cens = np.zeros(values.shape, dtype=int)
+        cens[2, 0] = -1
+        model, info = build_model(CorrelationData(values, sigma=sig, censoring=cens))
+        assert info.case == "augmented"
+        assert info.n_marginalised == 1
+        assert model["theta_free"].type.shape == (3,)  # both entries of row 1, one of row 2
+        assert model["theta_upper_raw"].type.shape == (1,)
+        assert {rv.name for rv in model.observed_RVs} == {"obs_marginal_10", "obs_z"}
+        assert {p.name for p in model.potentials} == {"latent_logp"}
+        _finite_logps(model)
+        # The old formulation samples all three.
+        model, info = build_model(
+            CorrelationData(values, sigma=sig, censoring=cens), marginalise_missing=False
+        )
+        assert info.n_marginalised == 0
+        assert model["theta_free"].type.shape == (4,)
+
+    @pytest.mark.filterwarnings("ignore:.*every variable missing:UserWarning")
+    def test_row_with_nothing_observed_drops_out(self, xdata):
+        values = xdata.copy()
+        values[4] = np.nan
+        model, info = build_model(CorrelationData(values))
+        assert info.case == "marginal" and info.n_marginalised == 2
+        shapes = {rv.name: tuple(rv.shape.eval()) for rv in model.observed_RVs}
+        assert shapes == {"obs_marginal_11": (N - 1, 2)}
+        # With uncertainties everywhere else, the other rows keep their latent values
+        # and the empty row no longer adds parameters.
+        model, info = build_model(CorrelationData(values, sigma=0.3))
+        assert info.case == "augmented" and info.n_marginalised == 2
+        assert model["theta_free"].type.shape == (2 * (N - 1),)
+        assert not any(rv.name.startswith("obs_marginal_") for rv in model.observed_RVs)
+        _finite_logps(model)
+        model, info = build_model(CorrelationData(values, sigma=0.3), marginalise_missing=False)
+        assert info.case == "latent"
 
     def test_missing_uncertain_entry_skips_normal_likelihood(self, xdata):
         values = xdata.copy()
@@ -385,12 +456,16 @@ class TestFiniteLogp:
         data = xdata.copy()
         data[[1, 4], 0] = np.nan
         data[2, 1] = np.nan
-        model, info = build_model(CorrelationData(data), robust=True)
-        assert info.case == "augmented" and info.robust
-        assert {"theta_free", "nu_minus_one"} <= set(free_rv_names(model))
-        ip = model.initial_point()
-        assert np.isfinite(model.compile_logp()(ip))
-        assert np.isfinite(model.compile_dlogp()(ip)).all()
+        for marginalise, case in ((False, "augmented"), (True, "marginal")):
+            model, info = build_model(
+                CorrelationData(data), robust=True, marginalise_missing=marginalise
+            )
+            assert info.case == case and info.robust
+            assert "nu_minus_one" in free_rv_names(model)
+            assert ("theta_free" in free_rv_names(model)) is not marginalise
+            ip = model.initial_point()
+            assert np.isfinite(model.compile_logp()(ip))
+            assert np.isfinite(model.compile_dlogp()(ip)).all()
 
     @pytest.mark.parametrize("independent", [False, True])
     def test_raw_units_start_near_the_data(self, independent):
@@ -528,6 +603,311 @@ class TestAugmentedDensity:
         got = float(logps["latent_logp"]) + float(logps["theta_free"])
         expected = sps.multivariate_normal(mu_z, cov).logpdf(vals).sum()
         assert got == pytest.approx(expected, rel=1e-8)
+
+
+# ------------------------------------------------- integrated-out missing entries
+CHOL = "chol_z_cholesky-cov-packed__"
+
+
+def _missing_3d():
+    """Exact 3-D data with several missingness patterns and one empty row."""
+    rng = np.random.default_rng(11)
+    cov = np.array([[1.0, 0.5, 0.2], [0.5, 2.0, -0.3], [0.2, -0.3, 1.5]])
+    values = rng.multivariate_normal([1.0, 2.0, 3.0], cov, size=14)
+    values[[0, 1], 1] = np.nan
+    values[2, [0, 2]] = np.nan
+    values[3, 2] = np.nan
+    values[4, :] = np.nan
+    return values
+
+
+def _perturbed_point(model, seed=5):
+    """A point away from the initial one, with non-zero correlations."""
+    rng = np.random.default_rng(seed)
+    point = model.initial_point()
+    point["mu_z"] = point["mu_z"] + rng.normal(scale=0.3, size=point["mu_z"].shape)
+    point[CHOL] = point[CHOL] + rng.normal(scale=0.3, size=point[CHOL].shape)
+    return point
+
+
+def _population(model, point):
+    """``mu``, ``cov`` and ``vals`` of the model at ``point``, in data units."""
+    out = eval_at_point(model, ["mu", "cov", "vals"], point)
+    return out["mu"], out["cov"], out["vals"]
+
+
+def _nu(point):
+    return 1.0 + float(np.exp(point["nu_minus_one_log__"]))
+
+
+def _marginal_logpdf(row, mu, cov, nu=None):
+    """Log-density of the observed entries of ``row``; zero if nothing is observed."""
+    obs = np.nonzero(~np.isnan(row))[0]
+    if obs.size == 0:
+        return 0.0
+    sub = cov[np.ix_(obs, obs)]
+    if nu is None:
+        return sps.multivariate_normal(mu[obs], sub).logpdf(row[obs])
+    return sps.multivariate_t(mu[obs], sub, df=nu).logpdf(row[obs])
+
+
+def _conditional(row, mu, cov):
+    """Conditional mean and covariance of the missing entries of ``row``.
+
+    Also returns the Mahalanobis distance of the observed entries.
+    """
+    obs = np.nonzero(~np.isnan(row))[0]
+    mis = np.nonzero(np.isnan(row))[0]
+    if obs.size == 0:
+        return mu[mis], cov[np.ix_(mis, mis)], 0.0
+    gain = np.linalg.solve(cov[np.ix_(obs, obs)], cov[np.ix_(obs, mis)])
+    resid = row[obs] - mu[obs]
+    mean = mu[mis] + resid @ gain
+    cond_cov = cov[np.ix_(mis, mis)] - cov[np.ix_(mis, obs)] @ gain
+    delta = resid @ np.linalg.solve(cov[np.ix_(obs, obs)], resid)
+    return mean, cond_cov, delta
+
+
+def _fake_posterior(mu, cov, vals, n_draws, nu=None):
+    """A two-chain posterior in which every draw has the same population parameters."""
+    n, d = vals.shape
+    post = xr.Dataset(
+        {
+            "mu": (("chain", "draw", "feature"), np.broadcast_to(mu, (2, n_draws, d)).copy()),
+            "cov": (
+                ("chain", "draw", "feature", "feature2"),
+                np.broadcast_to(cov, (2, n_draws, d, d)).copy(),
+            ),
+            "vals": (
+                ("chain", "draw", "point", "feature"),
+                np.broadcast_to(vals, (2, n_draws, n, d)).copy(),
+            ),
+        }
+    )
+    if nu is not None:
+        post["nu"] = (("chain", "draw"), np.full((2, n_draws), nu))
+    return xr.DataTree.from_dict({"posterior": post})
+
+
+@pytest.mark.filterwarnings("ignore:.*every variable missing:UserWarning")
+class TestMarginalisedMissing:
+    """Missing entries of exact rows are integrated out analytically."""
+
+    @pytest.mark.parametrize("robust", [False, True])
+    def test_density_is_the_marginal_of_the_observed_entries(self, robust):
+        values = _missing_3d()
+        model, info = build_model(CorrelationData(values), standardize=False, robust=robust)
+        assert info.case == "marginal" and info.n_marginalised == 8
+        point = _perturbed_point(model)
+        mu, cov, _ = _population(model, point)
+        assert abs(cov[0, 1]) > 1e-3  # a point with correlations
+        nu = _nu(point) if robust else None
+        logps = model.point_logps(point, round_vals=12)
+        terms = {k: float(v) for k, v in logps.items() if k.startswith("obs_marginal_")}
+        assert set(terms) == {
+            "obs_marginal_010",
+            "obs_marginal_101",
+            "obs_marginal_110",
+            "obs_marginal_111",
+        }
+        for name, got in terms.items():
+            pattern = np.array([c == "1" for c in name.removeprefix("obs_marginal_")])
+            rows = values[(~np.isnan(values) == pattern).all(axis=1)]
+            expected = sum(_marginal_logpdf(row, mu, cov, nu) for row in rows)
+            assert got == pytest.approx(expected, rel=1e-8), name
+        # Nothing else depends on the data: the row without observations drops out.
+        assert set(logps) - set(terms) == free_rv_names(model)
+
+    @pytest.mark.parametrize("robust", [False, True])
+    def test_equals_the_latent_formulation_integrated_over_the_missing_entry(self, robust, xdata):
+        # One missing entry: integrating the joint density of the latent formulation
+        # over that entry numerically must give the density of the new formulation.
+        values = xdata[:8].copy()
+        values[2, 1] = np.nan
+        cd = CorrelationData(values)
+        marginal, _ = build_model(cd, robust=robust)
+        latent, _ = build_model(cd, robust=robust, marginalise_missing=False)
+        point = marginal.initial_point()
+        point["mu_z"] = np.array([0.2, -0.1])
+        point[CHOL] = np.array([0.1, 0.5, -0.2])
+        expected = float(marginal.compile_logp()(point))
+        latent_logp = latent.compile_logp()
+
+        def joint(value):
+            return np.exp(float(latent_logp({**point, "theta_free": np.array([value])})))
+
+        integral, _ = integrate.quad(joint, -np.inf, np.inf, epsabs=0.0, epsrel=1e-10)
+        assert np.log(integral) == pytest.approx(expected, rel=1e-7)
+
+    @pytest.mark.parametrize("robust", [False, True])
+    def test_mixed_rows(self, robust, rng):
+        # Rows with an uncertain entry keep their latent values, also the missing ones.
+        values = _missing_3d()
+        sig = np.zeros(values.shape)
+        sig[[0, 6, 7], 0] = 0.3
+        cd = CorrelationData(values, sigma=sig)
+        model, info = build_model(cd, standardize=False, robust=robust)
+        assert info.case == "augmented"
+        assert info.n_marginalised == 7  # rows 1 to 4; row 0 has an uncertain entry
+        assert model["theta_free"].type.shape == (4,)
+        point = _perturbed_point(model)
+        point["theta_free"] = point["theta_free"] + rng.normal(scale=0.3, size=4)
+        mu, cov, vals = _population(model, point)
+        nu = _nu(point) if robust else None
+        logps = model.point_logps(point, round_vals=12)
+        integrated = np.array([False, True, True, True, True] + [False] * 9)
+        got = sum(float(v) for k, v in logps.items() if k.startswith("obs_marginal_"))
+        expected = sum(_marginal_logpdf(row, mu, cov, nu) for row in values[integrated])
+        assert got == pytest.approx(expected, rel=1e-8)
+        # The other rows: the full density of their assembled true values.
+        got = float(logps["latent_logp"]) + float(logps["theta_free"])
+        expected = sum(_marginal_logpdf(row, mu, cov, nu) for row in vals[~integrated])
+        assert got == pytest.approx(expected, rel=1e-8)
+        np.testing.assert_allclose(vals[0, [0, 1]], point["theta_free"][:2])
+
+    @pytest.mark.parametrize("robust", [False, True])
+    @pytest.mark.parametrize("standardize", [True, False])
+    def test_vals_hold_the_conditional_mean(self, robust, standardize):
+        values = _missing_3d()
+        model, _ = build_model(CorrelationData(values), standardize=standardize, robust=robust)
+        mu, cov, vals = _population(model, _perturbed_point(model))
+        present = ~np.isnan(values)
+        np.testing.assert_allclose(vals[present], values[present], rtol=1e-10, atol=1e-10)
+        for row, got in zip(values, vals, strict=True):
+            if np.isnan(row).any():
+                mean, _, _ = _conditional(row, mu, cov)
+                np.testing.assert_allclose(got[np.isnan(row)], mean, rtol=1e-8)
+        np.testing.assert_allclose(vals[4], mu)  # nothing observed: the population mean
+
+    def test_mutable_values(self):
+        values = _missing_3d()
+        cd = CorrelationData(values)
+        model, info = build_model(cd, mutable_values=True)
+        assert info.case == "marginal"
+        assert "fixed_values_z" in model.named_vars
+        logp = model.compile_logp()
+        point = _perturbed_point(model)
+        before = float(logp(point))
+        moved = CorrelationData(values * 1.3 + 0.2)
+        set_model_values(model, info, moved)
+        after = float(logp(point))
+        rebuilt, _ = build_model(moved, transform=info.transform)
+        assert after != before
+        assert after == pytest.approx(float(rebuilt.compile_logp()(point)), rel=1e-10)
+        other = values.copy()
+        other[5, 0] = np.nan
+        with pytest.raises(ValueError, match="is_missing differs"):
+            set_model_values(model, info, CorrelationData(other))
+
+    def test_mutable_values_mixed_rows(self):
+        values = _missing_3d()
+        sig = np.zeros(values.shape)
+        sig[[0, 6, 7], 0] = 0.3
+        model, info = build_model(CorrelationData(values, sigma=sig), mutable_values=True)
+        logp = model.compile_logp()
+        point = _perturbed_point(model)
+        moved = CorrelationData(values * 1.3 + 0.2, sigma=sig)
+        set_model_values(model, info, moved)
+        rebuilt, _ = build_model(moved, transform=info.transform)
+        # The starting values of the latent entries follow the data, the density at a
+        # given point does not depend on them.
+        assert set(point) == set(rebuilt.initial_point())
+        assert float(logp(point)) == pytest.approx(float(rebuilt.compile_logp()(point)), rel=1e-10)
+
+
+@pytest.mark.filterwarnings("ignore:.*every variable missing:UserWarning")
+class TestImputeMissing:
+    """Drawing the integrated-out entries from their conditional distribution."""
+
+    N_DRAWS = 20_000  # per chain, two chains
+
+    def _setup(self, robust):
+        values = _missing_3d()
+        cd = CorrelationData(values)
+        model, info = build_model(cd, robust=robust)
+        point = _perturbed_point(model)
+        if robust:
+            point["nu_minus_one_log__"] = np.log(4.0)  # nu = 5: clearly not Normal
+        mu, cov, vals = _population(model, point)
+        return values, cd, info, mu, cov, vals, (_nu(point) if robust else None)
+
+    @pytest.mark.parametrize("robust", [False, True])
+    def test_conditional_mean_matches_the_model(self, robust):
+        values, cd, info, mu, cov, vals, nu = self._setup(robust)
+        blank = np.where(np.isnan(values), -99.0, vals)
+        idata = _fake_posterior(mu, cov, blank, 3, nu)
+        out = impute_missing(idata, cd, info, draw=False)
+        assert out is idata
+        got = idata["posterior"]["vals"]
+        assert got.dims == ("chain", "draw", "point", "feature")
+        np.testing.assert_allclose(got.to_numpy(), np.broadcast_to(vals, got.shape), rtol=1e-8)
+
+    @pytest.mark.parametrize("robust", [False, True])
+    def test_draws_follow_the_conditional_distribution(self, robust):
+        values, cd, info, mu, cov, vals, nu = self._setup(robust)
+        idata = _fake_posterior(mu, cov, vals, self.N_DRAWS, nu)
+        impute_missing(idata, cd, info, random_seed=8)
+        draws = idata["posterior"]["vals"].to_numpy().reshape(-1, *values.shape)
+        n = draws.shape[0]
+        present = ~np.isnan(values)
+        expected = np.broadcast_to(values[present], (n, present.sum()))
+        np.testing.assert_allclose(draws[:, present], expected)
+        for i, row in enumerate(values):
+            mis = np.isnan(row)
+            if not mis.any():
+                continue
+            mean, cond_cov, delta = _conditional(row, mu, cov)
+            n_obs = int((~mis).sum())
+            if nu is not None:
+                # Student-t with nu + |O| degrees of freedom and a scale matrix that
+                # grows with the Mahalanobis distance of the observed entries.
+                dof = nu + n_obs
+                cond_cov = cond_cov * (nu + delta) / dof * dof / (dof - 2.0)
+            sd = np.sqrt(np.diag(cond_cov))
+            sample = draws[:, i, mis]
+            # Five standard errors for the mean. The variance of a Student-t sample
+            # variance is larger than the Normal one, hence the wider tolerance.
+            np.testing.assert_allclose(sample.mean(axis=0), mean, atol=5 * sd.max() / np.sqrt(n))
+            np.testing.assert_allclose(sample.std(axis=0), sd, rtol=0.03 if nu is None else 0.1)
+            if mis.sum() > 1:
+                corr = np.corrcoef(sample.T)[0, 1]
+                expected_corr = cond_cov[0, 1] / (sd[0] * sd[1])
+                assert corr == pytest.approx(expected_corr, abs=0.03)
+
+    def test_student_t_draws_have_the_right_tails(self):
+        values, cd, info, mu, cov, vals, nu = self._setup(robust=True)
+        idata = _fake_posterior(mu, cov, vals, self.N_DRAWS, nu)
+        impute_missing(idata, cd, info, random_seed=9)
+        draws = idata["posterior"]["vals"].to_numpy().reshape(-1, *values.shape)
+        # Row 4 has nothing observed: its draws follow the population Student-t.
+        sample = (draws[:, 4, 0] - mu[0]) / np.sqrt(cov[0, 0])
+        assert sps.kstest(sample, sps.t(df=nu).cdf).pvalue > 1e-3
+        assert sps.kstest(sample, sps.norm.cdf).pvalue < 1e-6
+        # Row 3 observes two entries: Student-t with nu + 2 degrees of freedom.
+        mean, cond_cov, delta = _conditional(values[3], mu, cov)
+        scale = np.sqrt(cond_cov[0, 0] * (nu + delta) / (nu + 2.0))
+        sample = (draws[:, 3, 2] - mean[0]) / scale
+        assert sps.kstest(sample, sps.t(df=nu + 2.0).cdf).pvalue > 1e-3
+
+    def test_no_op_when_nothing_was_integrated_out(self):
+        values = _missing_3d()
+        cd = CorrelationData(values)
+        _, info = build_model(cd, marginalise_missing=False)
+        vals = np.nan_to_num(values)
+        idata = _fake_posterior(np.zeros(3), np.eye(3), vals, 2)
+        impute_missing(idata, cd, info, random_seed=1)
+        got = idata["posterior"]["vals"].to_numpy()
+        np.testing.assert_array_equal(got, np.broadcast_to(vals, got.shape))
+
+    def test_reproducible(self):
+        _, cd, info, mu, cov, vals, _ = self._setup(robust=False)
+        results = []
+        for seed in (3, 3, 4):
+            idata = _fake_posterior(mu, cov, vals, 5)
+            impute_missing(idata, cd, info, random_seed=seed)
+            results.append(idata["posterior"]["vals"].to_numpy())
+        np.testing.assert_array_equal(results[0], results[1])
+        assert not np.array_equal(results[0], results[2])
 
 
 # ----------------------------------------------------------- two-piece Normal

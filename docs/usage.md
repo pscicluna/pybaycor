@@ -8,13 +8,14 @@ which parts of the model are switched on:
 | Input | Effect |
 | --- | --- |
 | `data` only | classic correlation on exact data |
-| `NaN` in `data` without a censoring bound | missing at random; inferred as a latent value (not appropriate for non-detections) |
+| `NaN` in `data` without a censoring bound | missing at random; imputed from the other variables of the point (not appropriate for non-detections) |
 | `sigma=` | measurement uncertainties; `0`/`NaN` entries stay exact |
 | `sigma_lower=`, `sigma_upper=` | asymmetric (two-piece Normal) uncertainties; exclusive with `sigma` |
 | `censoring=` or `lower=`/`upper=` | per-entry censoring (upper limit, lower limit, interval) |
 | `robust=True` | multivariate Student-t instead of Normal |
 | `error_scale=True` | per-variable rescaling of the quoted uncertainties |
 | `priors=` | override hyper-parameters (`pybaycor.DEFAULT_PRIORS`) |
+| `marginalise_missing=False` | sample the missing entries of otherwise exact rows as latent values instead of integrating them out (same posterior, more parameters) |
 
 ```python
 import pybaycor as pbc
@@ -53,6 +54,12 @@ The result is an `xarray.DataTree` (also stored as `bc.trace`). Trace variables:
 The posterior also holds the internal parameters the sampler works with (`mu_z`,
 `chol_z`, `nu_minus_one`, `theta_z`, `theta_free`, ...), in standardised units; use the
 variables above instead.
+
+Missing entries of rows whose other entries are exact and not censored are not
+sampled: they are integrated out of the model, and `fit()` fills them into `vals`
+afterwards with one draw per posterior sample from their conditional distribution
+given the observed entries of the row (the conditional mean for `method="map"`). See
+[the model page](model.md#missing-data-and-non-detections).
 
 Other algorithms: `method="smc"`, `"fullrank_advi"`, `"advi"` (mean-field; it
 under-estimates correlations, so use it only for exploration), `"pathfinder"` (needs

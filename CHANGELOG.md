@@ -4,6 +4,39 @@ All notable changes to pybaycor are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - unreleased
+
+### Changed
+
+- Missing entries of rows whose other entries are all exact and uncensored are
+  integrated out of the model analytically instead of being sampled as one latent
+  parameter each ([#12](https://github.com/pscicluna/pybaycor/issues/12), first step).
+  Such a row contributes the marginal density of its observed entries, a multivariate
+  Normal or, with `robust=True`, a multivariate Student-t with the same `nu`; rows are
+  grouped by missingness pattern into observed variables `obs_marginal_<pattern>`.
+  The posterior is unchanged. Exact data with missing entries now give a model without
+  per-point parameters (`info.case == "marginal"`; it was `"augmented"`, with a
+  `theta_free` parameter per missing entry). Rows that contain an uncertain or
+  censored entry keep their latent values, including those of their missing entries.
+- `vals` and `inferred_values()` still report the missing values. For the integrated-out
+  entries, `fit()` adds one draw per posterior sample from the conditional distribution
+  of the missing entries given the observed ones (Normal, or Student-t with
+  `nu + n_observed` degrees of freedom), which has the same distribution as sampling
+  them; `method="map"` stores the conditional mean. A model from `build_model` that is
+  sampled directly holds the conditional mean in `vals`.
+- `describe()` reports how many missing values are integrated out and no longer counts
+  them as latent values.
+- A row in which every variable is missing no longer adds parameters. Data in which
+  every other entry is uncertain therefore use the `"augmented"` model structure
+  instead of `"latent"` when they contain such a row.
+
+### Added
+
+- `marginalise_missing=` on `BayesianCorrelation` and `build_model` (default `True`);
+  `False` gives the latent formulation of 0.3 for comparison.
+- `pybaycor.model.impute_missing()`, which fills the integrated-out entries of `vals`
+  in a posterior, and `ModelInfo.marginalise_missing` / `ModelInfo.n_marginalised`.
+
 ## [0.3.1] - 2026-12-10
 
 Documentation and housekeeping; the model and the results of default fits are unchanged.

@@ -166,12 +166,20 @@ No change to the model or to the results of default fits.
   observed variable to attach it to), and, where there are latent true values, whether
   the likelihood should be conditional on them or marginalised over them, which give
   different answers. This overlaps with #10, so the two are designed together.
-* **Marginalised likelihood** ([#12](https://github.com/pscicluna/pybaycor/issues/12)):
-  for Gaussian, uncensored rows with symmetric uncertainties the latent values can be
-  integrated out, $x_i \sim \mathcal N(\mu, \Sigma + \mathrm{diag}(\sigma_i^2))$, which
-  removes the per-entry parameters for large `n_points`. Missing entries can be
-  integrated out in the same way, row by row (see the discussion in the issue and the
-  deferred idea in #18).
+* **Marginalised likelihood** ([#12](https://github.com/pscicluna/pybaycor/issues/12)),
+  in two steps.
+  * *Done:* missing entries of rows whose other entries are exact and uncensored are
+    integrated out (the idea deferred from #18), for the Normal and the Student-t
+    model. Rows are grouped by missingness pattern, the imputed values in `vals` are
+    drawn from the conditional distribution after the fit, and
+    `marginalise_missing=False` keeps the latent formulation for comparison.
+  * *Remaining:* for Gaussian, uncensored rows with symmetric uncertainties the latent
+    values can be integrated out as well,
+    $x_i \sim \mathcal N(\mu, \Sigma + \mathrm{diag}(\sigma_i^2))$, restricted to the
+    observed entries where some are missing. This removes the per-entry parameters for
+    large `n_points`. It does not apply to the Student-t model (a Student-t plus
+    Normal measurement error is not a Student-t), nor to censored or asymmetric
+    entries, and it needs the benchmark asked for in the issue.
 
 ### Later
 

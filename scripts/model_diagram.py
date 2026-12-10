@@ -50,6 +50,9 @@ class Node:
     terms : tuple of str
         Names of the model variables (random variables or potentials) whose density is
         the conditional distribution of this node given its parents.
+    term_prefixes : tuple of str
+        Prefixes of further such variables, for those whose number and full names depend
+        on the data (one variable per missingness pattern).
     reported : tuple of str
         Names of the deterministic trace variables that report this node.
     """
@@ -63,6 +66,7 @@ class Node:
     option: str = ""
     sources: tuple[str, ...] = ()
     terms: tuple[str, ...] = ()
+    term_prefixes: tuple[str, ...] = ()
     reported: tuple[str, ...] = ()
 
 
@@ -122,8 +126,11 @@ NODES: tuple[Node, ...] = (
         ),
         # "theta_z" when every entry is latent, the potential "latent_logp" when fixed
         # and latent entries are mixed, and the observed "obs_z" when all entries are
-        # exact, in which case the true values are the data.
+        # exact, in which case the true values are the data. Rows whose missing entries
+        # are integrated out are observed variables "obs_marginal_<pattern>", one per
+        # missingness pattern: the density of the true values of their observed entries.
         terms=("theta_z", "latent_logp"),
+        term_prefixes=("obs_marginal_",),
         reported=("vals",),
     ),
     Node(

@@ -29,6 +29,19 @@ Variables stored in the trace
     (``dims=("point", "feature")``; only when the model has latent values). This
     includes the filled-in values of missing (``NaN``) entries, which are inferred
     under a missing-at-random assumption.
+
+Missing entries
+---------------
+The missing entries of a row whose other entries are all exact and uncensored need no
+parameter: the row contributes the marginal density of its observed entries, which
+is again a multivariate Normal (or Student-t with the same ``nu``) over the observed
+sub-vector. Such rows are grouped by missingness pattern into the observed variables
+``obs_marginal_<pattern>`` (``1`` = observed, ``0`` = missing, one digit per variable).
+In the model graph ``vals`` then holds the conditional *mean* of each integrated-out
+entry given the observed entries of its row; :func:`impute_missing` replaces these by
+draws from the conditional distribution after sampling, which is what
+:meth:`pybaycor.BayesianCorrelation.fit` stores. ``marginalise_missing=False`` samples
+every missing entry as a latent value instead.
 """
 
 from __future__ import annotations
@@ -44,7 +57,18 @@ from pymc.distributions.dist_math import normal_lccdf, normal_lcdf
 
 from .data import CorrelationData, Standardisation
 
-__all__ = ["DEFAULT_PRIORS", "ModelInfo", "build_model", "set_model_values"]
+__all__ = [
+    "DEFAULT_PRIORS",
+    "MARGINAL_PREFIX",
+    "ModelInfo",
+    "build_model",
+    "impute_missing",
+    "set_model_values",
+]
+
+#: Prefix of the observed variables that hold the rows whose missing entries are
+#: integrated out; the suffix is the missingness pattern (``1`` = observed).
+MARGINAL_PREFIX = "obs_marginal_"
 
 #: Default hyper-parameters, expressed in *standardised* units (see
 #: :class:`~pybaycor.data.Standardisation`). Keys:
@@ -81,8 +105,10 @@ class ModelInfo:
         Whether the multivariate Student-t likelihood was used.
     error_scale : bool
         Whether the per-variable error-scale factors are in the model.
-    case : {"observed", "latent", "augmented"}
+    case : {"observed", "marginal", "latent", "augmented"}
         ``"observed"``: no latent values (all entries exact and uncensored);
+        ``"marginal"``: exact, uncensored data with missing entries, all of which are
+        integrated out, so that no latent value is sampled;
         ``"latent"``: every entry has a latent true value (classic hierarchical model);
         ``"augmented"``: a mixture of fixed and latent entries, joined through a potential.
     summary_vars : list of str
@@ -93,6 +119,11 @@ class ModelInfo:
         For models built with ``mutable_values=True``: the uncertainties, censoring
         and missing-entry pattern of the original data (in data units), which any
         replacement data must match.
+    marginalise_missing : bool
+        Whether the missing entries of otherwise exact, uncensored rows are integrated
+        out analytically instead of being sampled.
+    n_marginalised : int
+        The number of missing entries that are integrated out.
     """
 
     transform: Standardisation
@@ -107,6 +138,8 @@ class ModelInfo:
     independent: bool = False
     mutable_values: bool = False
     pattern: dict[str, np.ndarray] | None = None
+    marginalise_missing: bool = False
+    n_marginalised: int = 0
 
     @property
     def has_latent(self) -> bool:
@@ -190,14 +223,50 @@ def _validate_priors(hp: dict[str, Any], n_dim: int) -> dict[str, Any]:
     return out
 
 
-def _value_arrays(z: CorrelationData) -> dict[str, np.ndarray]:
+def _marginal_rows(data: CorrelationData, marginalise_missing: bool) -> np.ndarray:
+    """Mask of the rows whose missing entries are integrated out analytically.
+
+    These are the rows with at least one missing entry whose other entries are all
+    exact and uncensored (including rows with every entry missing).
+    """
+    if not marginalise_missing:
+        return np.zeros(data.n_points, dtype=bool)
+    plain = data.is_missing | data.is_fixed
+    return plain.all(axis=1) & data.is_missing.any(axis=1)
+
+
+def _pattern_groups(present: np.ndarray, rows: np.ndarray) -> list[tuple[np.ndarray, ...]]:
+    """Group ``rows`` by which of their entries are ``present``.
+
+    Returns one ``(rows, observed columns, missing columns)`` triple of index arrays
+    per distinct pattern, in a fixed (sorted) order.
+    """
+    if rows.size == 0:
+        return []
+    patterns, inverse = np.unique(present[rows], axis=0, return_inverse=True)
+    inverse = np.asarray(inverse).ravel()
+    return [
+        (rows[inverse == k], np.nonzero(pattern)[0], np.nonzero(~pattern)[0])
+        for k, pattern in enumerate(patterns)
+    ]
+
+
+def _free_mask(z: CorrelationData, marginal: np.ndarray) -> np.ndarray:
+    """Mask of the latent entries that are sampled as unbounded free parameters."""
+    return z.is_latent & ~(z.is_exact & z.is_censored) & ~marginal[:, None]
+
+
+def _value_arrays(z: CorrelationData, marginal: np.ndarray | None = None) -> dict[str, np.ndarray]:
     """Return the data-dependent arrays of the model graph, in standardised units.
 
     These are the only arrays that change between data sets with the same
     uncertainty/censoring pattern, so they are the ones :func:`set_model_values` can
-    replace when the model was built with ``mutable_values=True``.
+    replace when the model was built with ``mutable_values=True``. ``marginal`` is the
+    mask of rows from :func:`_marginal_rows` (default: none).
     """
-    free = z.is_latent & ~(z.is_exact & z.is_censored)
+    if marginal is None:
+        marginal = np.zeros(z.n_points, dtype=bool)
+    free = _free_mask(z, marginal)
     unc = z.is_uncertain
     sym_obs = unc & z.is_observed & ~z.is_asymmetric
     asym_obs = unc & z.is_observed & z.is_asymmetric
@@ -236,8 +305,107 @@ def set_model_values(model: pm.Model, info: ModelInfo, data: CorrelationData) ->
                 f"The new data's {key} differs from the data the model was built from; "
                 "only the values may change between calls to set_model_values"
             )
-    arrays = _value_arrays(data.standardised(info.transform))
+    arrays = _value_arrays(
+        data.standardised(info.transform), _marginal_rows(data, info.marginalise_missing)
+    )
     pm.set_data({k: v for k, v in arrays.items() if k in model.named_vars}, model=model)
+
+
+def impute_missing(
+    idata: Any,
+    data: CorrelationData,
+    info: ModelInfo,
+    *,
+    random_seed: int | np.random.Generator | None = None,
+    draw: bool = True,
+) -> Any:
+    r"""Fill the integrated-out missing entries of ``vals`` in a fitted posterior.
+
+    When missing entries are integrated out (``marginalise_missing=True``), they are not
+    parameters, and ``vals`` as computed by the model holds only their conditional mean
+    given the observed entries of the same row. This function replaces them, for every
+    posterior draw of ``mu``, ``cov`` (and ``nu``), by one draw from the conditional
+    distribution of the missing entries :math:`x_M` given the observed ones
+    :math:`x_O`. Together with the draw of the parameters this is a draw from the joint
+    posterior, exactly as if the missing entries had been sampled as latent values, so
+    the posterior mean and standard deviation of ``vals`` keep their meaning.
+
+    With :math:`m = \mu_M + \Sigma_{MO} \Sigma_{OO}^{-1} (x_O - \mu_O)` and
+    :math:`C = \Sigma_{MM} - \Sigma_{MO} \Sigma_{OO}^{-1} \Sigma_{OM}`, the
+    conditional distribution is :math:`\mathcal N(m, C)` for the Normal model. For the
+    Student-t model it is a multivariate Student-t with :math:`\nu + |O|` degrees of
+    freedom, location :math:`m` and scale matrix
+    :math:`C\,(\nu + \delta) / (\nu + |O|)`, where
+    :math:`\delta = (x_O - \mu_O)^T \Sigma_{OO}^{-1} (x_O - \mu_O)`: the more
+    outlying the observed part of a row, the wider the distribution of its missing
+    part. A row with nothing observed is drawn from the population distribution.
+
+    Parameters
+    ----------
+    idata : xarray.DataTree
+        The fit, with ``mu``, ``cov``, ``vals`` (and ``nu`` for robust models) in its
+        ``posterior`` group. It is modified in place.
+    data : CorrelationData
+        The data the model was built from, in their original units.
+    info : ModelInfo
+        The second return value of :func:`build_model`.
+    random_seed : int or numpy.random.Generator, optional
+        Seed for the conditional draws.
+    draw : bool, default True
+        With ``False`` the conditional mean :math:`m` is stored instead of a draw (used
+        for point estimates such as ``method="map"``).
+
+    Returns
+    -------
+    xarray.DataTree
+        ``idata``; unchanged if no missing entry was integrated out.
+    """
+    marginal = _marginal_rows(data, info.marginalise_missing)
+    if not marginal.any() or "vals" not in idata["posterior"]:
+        return idata
+    post = idata["posterior"]
+    d = data.n_dim
+    sample_dims = [dd for dd in post["mu"].dims if dd != "feature"]
+    shape = tuple(post["mu"].sizes[dd] for dd in sample_dims)
+    mu = post["mu"].transpose(*sample_dims, "feature").to_numpy().reshape(-1, d)
+    cov = post["cov"].transpose(*sample_dims, "feature", "feature2").to_numpy().reshape(-1, d, d)
+    nu = None
+    if info.robust:
+        nu = post["nu"].transpose(*sample_dims).to_numpy().reshape(-1)
+    template = post["vals"].transpose(*sample_dims, "point", "feature")
+    vals = np.array(template.to_numpy(), dtype=float).reshape(-1, data.n_points, d)
+    rng = np.random.default_rng(random_seed)
+    n_samples = mu.shape[0]
+
+    for rows, obs, mis in _pattern_groups(~data.is_missing, np.nonzero(marginal)[0]):
+        n_obs, shape_out = obs.size, (n_samples, rows.size, mis.size)
+        cov_mm = cov[:, mis[:, None], mis[None, :]]
+        if n_obs:
+            cov_oo = cov[:, obs[:, None], obs[None, :]]
+            cov_om = cov[:, obs[:, None], mis[None, :]]
+            resid = data.values[rows[:, None], obs[None, :]][None] - mu[:, None, obs]
+            mean = mu[:, None, mis] + resid @ np.linalg.solve(cov_oo, cov_om)
+            cond_cov = cov_mm - np.swapaxes(cov_om, -1, -2) @ np.linalg.solve(cov_oo, cov_om)
+            # Mahalanobis distance of the observed part of each row.
+            solved = np.linalg.solve(cov_oo, np.swapaxes(resid, -1, -2))
+            delta = np.sum(resid * np.swapaxes(solved, -1, -2), axis=-1)
+        else:
+            mean = np.broadcast_to(mu[:, None, :], shape_out)
+            cond_cov = cov_mm
+            delta = np.zeros(shape_out[:2])
+        if draw:
+            chol = np.linalg.cholesky(0.5 * (cond_cov + np.swapaxes(cond_cov, -1, -2)))
+            noise = rng.normal(size=shape_out) @ np.swapaxes(chol, -1, -2)
+            if nu is not None:
+                dof = nu[:, None] + n_obs
+                mixing = rng.chisquare(np.broadcast_to(dof, shape_out[:2]))
+                noise = noise * np.sqrt((nu[:, None] + delta) / mixing)[..., None]
+            mean = mean + noise
+        vals[:, rows[:, None], mis[None, :]] = mean
+
+    filled = template.copy(data=vals.reshape(*shape, data.n_points, d))
+    idata["posterior"]["vals"] = filled.transpose(*post["vals"].dims)
+    return idata
 
 
 def _initial_latent(data: CorrelationData) -> np.ndarray:
@@ -262,6 +430,7 @@ def build_model(
     transform: Standardisation | None = None,
     independent: bool = False,
     mutable_values: bool = False,
+    marginalise_missing: bool = True,
 ) -> tuple[pm.Model, ModelInfo]:
     """Build the PyMC model for ``data``.
 
@@ -297,6 +466,16 @@ def build_model(
         Store the observed values in :func:`pymc.Data` containers so that
         :func:`set_model_values` can swap in another data set with the same
         uncertainty and censoring pattern without rebuilding the model.
+    marginalise_missing : bool, default True
+        Integrate out, analytically, the missing entries of every row whose other
+        entries are all exact and uncensored: such a row contributes the marginal
+        density of its observed entries (a multivariate Normal, or a multivariate
+        Student-t with the same ``nu``), and its missing entries are not parameters.
+        ``vals`` then holds the conditional mean of those entries given the observed
+        ones; :func:`impute_missing` turns them into posterior draws after sampling.
+        Rows that contain an uncertain or censored entry always keep latent values.
+        With ``False`` every missing entry is sampled as a latent value; the posterior
+        is the same, but the model has one more parameter per missing entry.
 
     Returns
     -------
@@ -325,6 +504,17 @@ def build_model(
     >>> model, info = build_model(data)
     >>> info.case, info.has_latent
     ('augmented', True)
+
+    Missing entries of otherwise exact rows are integrated out, so they add no
+    parameters either; the rows are grouped by which variables they observe:
+
+    >>> values = rng.normal(size=(20, 2))
+    >>> values[:3, 1] = np.nan
+    >>> model, info = build_model(CorrelationData(values))
+    >>> info.case, info.n_marginalised, [rv.name for rv in model.free_RVs]
+    ('marginal', 3, ['mu_z', 'chol_z'])
+    >>> sorted(rv.name for rv in model.observed_RVs)
+    ['obs_marginal_10', 'obs_marginal_11']
     """
     hp = dict(DEFAULT_PRIORS)
     if priors:
@@ -353,9 +543,14 @@ def build_model(
     scale_outer = np.outer(transform.scale, transform.scale)
 
     exact_censored = data.is_exact & data.is_censored
+    marginal = _marginal_rows(data, marginalise_missing)
     if not data.is_latent.any():
         case = "observed"
-    elif data.is_latent.all() and not exact_censored.any():
+    elif marginal.any() and not data.is_latent[~marginal].any():
+        # Exact data with missing entries, all integrated out: nothing is sampled per
+        # point.
+        case = "marginal"
+    elif data.is_latent.all() and not exact_censored.any() and not marginal.any():
         case = "latent"
     else:
         # Mixed fixed/latent entries, or exact censored entries that need the bounded
@@ -368,7 +563,7 @@ def build_model(
         "feature2": list(data.names),
     }
     summary_vars = ["mu", "chol_stds", "chol_corr"]
-    values = _value_arrays(z)
+    values = _value_arrays(z, marginal)
 
     def value_tensor(name: str) -> Any:
         """Return the named data array, as a :func:`pymc.Data` container when mutable."""
@@ -446,6 +641,7 @@ def build_model(
                 independent,
                 mutable_values=mutable_values,
                 pattern=_data_pattern(data) if mutable_values else None,
+                marginalise_missing=marginalise_missing,
             )
             return model, info
 
@@ -462,15 +658,18 @@ def build_model(
                 )
             )
         else:
+            fixed = pt.as_tensor(value_tensor("fixed_values_z"))
+            theta = fixed
+
+        if case == "augmented":
             # Mixture of fixed and latent entries. The latent entries get a proper
             # "pseudo-prior" (so prior sampling and SMC work) whose density is subtracted
             # again inside the potential, leaving exactly the multivariate density on the
             # assembled rows. Entries that are exact *and* censored are reparameterised
             # so that they always respect their censoring bounds.
-            theta = pt.as_tensor(value_tensor("fixed_values_z"))
             extra_logp = []
 
-            free = z.is_latent & ~(z.is_exact & z.is_censored)
+            free = _free_mask(z, marginal)
             if free.any():
                 idx = np.nonzero(free)
                 col_scale = Standardisation.from_data(z).scale
@@ -511,9 +710,44 @@ def build_model(
                 theta = pt.set_subtensor(theta[idx], val)
                 extra_logp.append(jac.sum())
 
+            # The rows whose missing entries are integrated out enter below instead.
+            keep = np.nonzero(~marginal)[0]
+            rows_theta = theta[keep] if marginal.any() else theta
             pm.Potential(
-                "latent_logp", pm.logp(mv_dist((n, d)), theta).sum() + pt.sum(pt.stack(extra_logp))
+                "latent_logp",
+                pm.logp(mv_dist((keep.size, d)), rows_theta).sum() + pt.sum(pt.stack(extra_logp)),
             )
+
+        if marginal.any():
+            # Rows whose missing entries are integrated out: one observed variable per
+            # missingness pattern, holding the marginal density of the observed
+            # entries. When nothing else is latent, the complete rows are simply the
+            # pattern without missing entries.
+            direct = np.ones(n, dtype=bool) if case == "marginal" else marginal
+            for rows, obs, mis in _pattern_groups(~z.is_missing, np.nonzero(direct)[0]):
+                if obs.size == 0:
+                    # Nothing observed: no density, and the expected value is the mean.
+                    theta = pt.set_subtensor(theta[rows], mu_z)
+                    continue
+                x_obs = fixed[rows[:, None], obs[None, :]]
+                mu_obs = mu_z[obs]
+                if mis.size == 0:
+                    params = {"chol": chol}
+                else:
+                    cov_obs = cov_z[obs[:, None], obs[None, :]]
+                    params = {"scale" if robust else "cov": cov_obs}
+                if robust:
+                    params["nu"] = nu
+                pattern = "".join("0" if j in mis else "1" for j in range(d))
+                (pm.MvStudentT if robust else pm.MvNormal)(
+                    f"{MARGINAL_PREFIX}{pattern}", mu=mu_obs, observed=x_obs, **params
+                )
+                if mis.size:
+                    # E[x_M | x_O] = mu_M + Sigma_MO Sigma_OO^-1 (x_O - mu_O), for the
+                    # Normal and for the Student-t alike.
+                    gain = pt.linalg.solve(cov_obs, cov_z[obs[:, None], mis[None, :]])
+                    expected = mu_z[mis] + (x_obs - mu_obs).dot(gain)
+                    theta = pt.set_subtensor(theta[rows[:, None], mis[None, :]], expected)
 
         pm.Deterministic("vals", theta * scale + loc, dims=("point", "feature"))
 
@@ -600,5 +834,7 @@ def build_model(
         independent,
         mutable_values=mutable_values,
         pattern=_data_pattern(data) if mutable_values else None,
+        marginalise_missing=marginalise_missing,
+        n_marginalised=int(data.is_missing[marginal].sum()),
     )
     return model, info
