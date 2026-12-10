@@ -89,6 +89,7 @@ another interval.
 bc.plot_data(n_ellipses=30, plotfile="data.png")
 bc.plot_corner(plotfile="corner.png")
 bc.plot_trace(plotfile="trace.png")
+bc.plot_ppc(plotfile="ppc.png")  # posterior predictive check, see below
 ```
 
 All plotting methods return the matplotlib figure and accept `show=True`.
@@ -155,6 +156,38 @@ Three points to keep in mind:
   more values above upper limits (and below lower limits) than the input does. A
   check that is free of this effect would need the limit that applied to every entry,
   including the measured ones, which the input does not contain.
+
+### Plotting the check
+
+`plot_ppc()` simulates replicated data sets and compares them with the input, one
+panel per variable:
+
+```python
+bc.plot_ppc(random_seed=1)  # distribution of each variable: replicated vs. input
+bc.plot_ppc("ecdf", var_names=["log L"])  # as empirical distribution functions
+bc.plot_ppc("pit", random_seed=1)  # probability integral transform
+```
+
+* By default each panel overlays the distribution of one variable in 50 replicated
+  data sets (change with `num_samples=`) and in the input. If the model describes the
+  data, the input looks like one more replicated data set. `kind` selects the
+  representation: `"kde"`, `"hist"`, `"ecdf"` or `"dot"`.
+* `"pit"` computes, for every entry, the fraction of replicated values that lie below
+  the observed one. For a model that describes the data these fractions are uniform
+  between 0 and 1; the panel shows the difference between their empirical
+  distribution and the uniform one, which should stay close to zero, and ArviZ
+  annotates it with the p-value of a test of uniformity. `coverage=True` shows the
+  coverage of central intervals instead.
+
+The panels are drawn by ArviZ's `plot_ppc_dist` and `plot_ppc_pit`, which receive any
+further keyword arguments. Missing entries are left out, and censored entries enter
+through their limits, as described above. To reuse one simulation for several figures,
+pass it in: `bc.plot_ppc("pit", ppc=ppc)`. A fit with a single draw (`method="map"`)
+needs `draws=` to say how many data sets to simulate from the point estimate.
+
+Both checks look at one variable at a time. They test the marginal distributions and
+the measurement model (for example, whether the Normal population should be replaced
+by `robust=True`), not the correlation itself.
 
 ## Censoring conventions
 

@@ -886,6 +886,68 @@ class BayesianCorrelation:
             **kwargs,
         )
 
+    def plot_ppc(
+        self,
+        kind: str | None = None,
+        *,
+        var_names: list[str] | None = None,
+        draws: int | None = None,
+        random_seed: int | np.random.Generator | None = None,
+        ppc: xr.DataTree | None = None,
+        plotfile: str | None = None,
+        show: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        """Posterior predictive check of each variable.
+
+        Compares replicated data sets from :meth:`sample_posterior_predictive` with
+        the input, one panel per variable: by default the distribution of each
+        variable in a number of replicated data sets and in the input, and with
+        ``kind="pit"`` the uniformity of the probability integral transform. Missing
+        entries are left out, and censored entries enter through their limits.
+
+        Parameters
+        ----------
+        kind : {"kde", "hist", "ecdf", "dot", "pit"}, optional
+            ``"pit"`` draws the PIT check; any other value is the representation of
+            the distributions (ArviZ's default if omitted).
+        var_names : list of str, optional
+            Names of the data variables to show; all of them by default.
+        draws : int, optional
+            Number of replicated data sets to simulate; one per posterior draw by
+            default. Give a number for fits with a single draw (``method="map"``).
+        random_seed : int or numpy.random.Generator, optional
+            Seed of the simulation.
+        ppc : xarray.DataTree, optional
+            Replicated data sets from an earlier call of
+            :meth:`sample_posterior_predictive`, to use instead of simulating new
+            ones; ``draws`` and ``random_seed`` are then ignored.
+        plotfile : str, optional
+            Save the figure to this file.
+        show : bool, default False
+            Call :func:`matplotlib.pyplot.show`.
+        **kwargs
+            Passed to :func:`pybaycor.plotting.plot_ppc`.
+
+        Examples
+        --------
+        >>> import numpy as np, pybaycor as pbc
+        >>> rng = np.random.default_rng(0)
+        >>> data = rng.multivariate_normal([0, 0], [[1, 0.6], [0.6, 1]], size=50)
+        >>> bc = pbc.BayesianCorrelation(data)
+        >>> idata = bc.fit(draws=500, tune=500)  # doctest: +SKIP
+        >>> fig = bc.plot_ppc(random_seed=1)  # doctest: +SKIP
+        >>> fig = bc.plot_ppc("pit", random_seed=1)  # doctest: +SKIP
+        """
+        from . import plotting
+
+        self._require_fit()
+        if ppc is None:
+            ppc = self.sample_posterior_predictive(draws=draws, random_seed=random_seed)
+        return plotting.plot_ppc(
+            ppc, kind, var_names=var_names, plotfile=plotfile, show=show, **kwargs
+        )
+
 
 class RobustBayesianCorrelation(BayesianCorrelation):
     """:class:`BayesianCorrelation` with ``robust=True`` (multivariate Student-t).

@@ -200,3 +200,106 @@ def test_plot_trace_rows(fitted_3d):
     # mu[a..c], corr[a~b], corr[a~c], corr[b~c], nu, error_scale[a..c] -> 10 rows x 2
     assert len(fig.axes) == 20
     plt.close(fig)
+
+
+# ------------------------------------------------------------ posterior predictive
+@pytest.fixture(scope="module")
+def ppc_3d(fitted_3d):
+    return fitted_3d.sample_posterior_predictive(random_seed=5)
+
+
+def panel_titles(fig):
+    return [ax.get_title() for ax in fig.axes if ax.get_title()]
+
+
+def test_sample_posterior_predictive_from_nuts_fit(fitted_3d, ppc_3d):
+    rep = ppc_3d["posterior_predictive"]["obs"]
+    assert rep.shape == (1, 60, 30, 3)  # one replicated data set per posterior draw
+    post = fitted_3d.trace["posterior"]
+    np.testing.assert_array_equal(rep["draw"].values, post["draw"].values)
+    assert np.isfinite(rep.values).all()
+    censored = ppc_3d["censoring"]["predictive"].values
+    assert not censored[..., 3:, :].any() and not censored[..., :2].any()
+    # The three exact upper limits are censored again in some replicates only.
+    assert 0 < censored[..., :3, 2].mean() < 1
+
+
+def test_plot_ppc_distributions(fitted_3d, ppc_3d):
+    fig = fitted_3d.plot_ppc(random_seed=5)
+    assert panel_titles(fig) == ["a", "b", "c"]
+    plt.close(fig)
+    fig = fitted_3d.plot_ppc("ecdf", ppc=ppc_3d, var_names=["a", "c"], num_samples=10)
+    assert panel_titles(fig) == ["a", "c"]
+    plt.close(fig)
+    fig = fitted_3d.plot_ppc(kind="hist", ppc=ppc_3d, var_names="b")
+    assert panel_titles(fig) == ["b"]
+    plt.close(fig)
+
+
+def test_plot_ppc_pit(fitted_3d, ppc_3d, tmp_path):
+    out = tmp_path / "pit.png"
+    fig = fitted_3d.plot_ppc("pit", ppc=ppc_3d, plotfile=str(out))
+    assert panel_titles(fig) == ["a", "b", "c"]
+    assert out.exists() and out.stat().st_size > 0
+    plt.close(fig)
+    fig = fitted_3d.plot_ppc("pit", ppc=ppc_3d, coverage=True, var_names=["c"])
+    assert panel_titles(fig) == ["c"]
+    plt.close(fig)
+
+
+def test_plot_ppc_drops_missing_entries():
+    from pybaycor.plotting import _ppc_per_variable, plot_ppc
+
+    rng = np.random.default_rng(8)
+    data = rng.multivariate_normal([0.0, 0.0], [[1.0, 0.5], [0.5, 1.0]], size=25)
+    data[[2, 7, 9], 1] = np.nan
+    bc = BayesianCorrelation(data, sigma=[0.2, 0.0], names=["u", "v"])
+    bc.fit(method="map", progressbar=False)
+    ppc = bc.sample_posterior_predictive(draws=30, random_seed=8)
+
+    split = _ppc_per_variable(ppc, None)
+    predictive = split["posterior_predictive"]
+    observed = split["observed_data"]
+    assert predictive["u"].dims == ("chain", "draw", "point")
+    assert predictive["v"].dims == ("chain", "draw", "point_v")
+    assert observed["u"].shape == (25,) and observed["v"].shape == (22,)
+    assert predictive["v"].shape == (1, 30, 22)
+    assert np.isfinite(predictive["v"].values).all() and np.isfinite(observed["v"].values).all()
+    np.testing.assert_array_equal(observed["v"].values, data[np.isfinite(data[:, 1]), 1])
+
+    for kind in (None, "pit"):
+        fig = plot_ppc(ppc, kind)
+        assert panel_titles(fig) == ["u", "v"]
+        plt.close(fig)
+
+    # A MAP fit has a single draw: the distributions can be drawn, the PIT cannot.
+    fig = bc.plot_ppc(random_seed=8)
+    assert panel_titles(fig) == ["u", "v"]
+    plt.close(fig)
+    with pytest.raises(ValueError, match="PIT check needs many replicated data sets"):
+        bc.plot_ppc("pit")
+    fig = bc.plot_ppc("pit", draws=40, random_seed=8)
+    plt.close(fig)
+
+
+def test_plot_ppc_rejects_bad_input(fitted_3d, ppc_3d):
+    import xarray as xr
+
+    from pybaycor.plotting import plot_ppc
+
+    with pytest.raises(KeyError, match="Unknown variable"):
+        fitted_3d.plot_ppc(ppc=ppc_3d, var_names=["a", "nope"])
+    with pytest.raises(ValueError, match="posterior_predictive/obs"):
+        plot_ppc(xr.DataTree.from_dict({"observed_data": ppc_3d["observed_data"].to_dataset()}))
+    only_predictive = {"posterior_predictive": ppc_3d["posterior_predictive"].to_dataset()}
+    with pytest.raises(ValueError, match="observed_data/obs"):
+        plot_ppc(xr.DataTree.from_dict(only_predictive))
+    # The trace of a fit is not a predictive tree.
+    with pytest.raises(ValueError, match="sample_posterior_predictive"):
+        plot_ppc(fitted_3d.trace)
+
+
+def test_plot_ppc_requires_fit():
+    data, _ = make_gaussian_data_3d(10, seed=1)
+    with pytest.raises(RuntimeError, match="run fit\\(\\)"):
+        BayesianCorrelation(data).plot_ppc()

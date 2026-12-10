@@ -158,7 +158,14 @@ No change to the model or to the results of default fits.
 * **Posterior predictive checks** ([#10](https://github.com/pscicluna/pybaycor/issues/10)):
   `sample_posterior_predictive()` and `plot_ppc()`, simulating replicated data through
   the same measurement and censoring model as the input, and sharing that code with
-  `null_pvalue()`.
+  `null_pvalue()`. Implemented: both methods work for every model structure, and
+  `plot_ppc()` compares each variable with its replicates through ArviZ's
+  `plot_ppc_dist` and `plot_ppc_pit`. Still open from the issue: an overlay of
+  replicated data in the pairwise panels of `plot_data`, which would check the joint
+  distribution rather than the marginals. Also open: `null_pvalue()` copies the
+  censored entries of the real data into its simulated data sets, whereas
+  `sample_posterior_predictive()` compares simulated values with the limits; whether
+  the p-value should do the same is undecided, because it would change its results.
 * **Model comparison beyond Savage-Dickey**
   ([#25](https://github.com/pscicluna/pybaycor/issues/25), raised in
   [#23](https://github.com/pscicluna/pybaycor/issues/23)): the Savage-Dickey Bayes
