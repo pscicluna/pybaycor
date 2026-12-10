@@ -81,7 +81,9 @@ def simulate_values(
     Raises
     ------
     ValueError
-        If ``mu``, ``stds`` or ``cov`` has the wrong shape or a non-finite entry.
+        If not exactly one of ``stds`` and ``cov`` is given; if ``mu``, ``stds`` or
+        ``cov`` has the wrong shape or a non-finite entry; or if ``nu`` is not a finite
+        positive number. The parameters are checked before any random number is drawn.
 
     Notes
     -----
@@ -107,10 +109,15 @@ def simulate_values(
     mu = np.asarray(mu, dtype=float)
     if mu.shape != (k,):
         raise ValueError(f"mu must have shape ({k},); got {mu.shape}")
-    # A non-finite parameter (a diverged or failed fit) would give a data set of NaN
-    # without any error: numpy.linalg.cholesky does not raise on NaN.
+    # A non-finite parameter (a diverged or failed fit) would otherwise give a data
+    # set of NaN or inf without any error. mu and stds enter by plain arithmetic. For
+    # a covariance matrix with NaN the Cholesky factorisation fails and the
+    # eigendecomposition that _cholesky() falls back to returns NaN; an infinite
+    # variance passes the factorisation. rng.chisquare(nan) returns NaN.
     if not np.isfinite(mu).all():
         raise ValueError("mu must be finite")
+    if nu is not None and not (np.ndim(nu) == 0 and np.isfinite(nu) and nu > 0):
+        raise ValueError(f"nu must be a finite positive number; got {nu!r}")
     if stds is not None:
         stds = np.asarray(stds, dtype=float)
         if stds.shape != (k,):
@@ -173,6 +180,11 @@ def simulate_data(
     -------
     CorrelationData
         The simulated data set.
+
+    Raises
+    ------
+    ValueError
+        For invalid or non-finite parameters; see :func:`simulate_values`.
 
     Examples
     --------
