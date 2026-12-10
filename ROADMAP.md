@@ -6,8 +6,8 @@ open issue assigned a place in the plan.
 
 **Status (December 2026).** The modernisation described in sections 1 to 3 is complete
 and was released as 0.3.0 (PyPI, Read the Docs, Zenodo DOI
-[10.5281/zenodo.23523929](https://doi.org/10.5281/zenodo.23523929)). Section 5 lists
-the remaining work by release.
+[10.5281/zenodo.23523929](https://doi.org/10.5281/zenodo.23523929)); 0.3.1 followed
+with documentation and housekeeping. Section 5 lists the remaining work by release.
 
 ## 1. Where the package stood (v0.2.0)
 
@@ -144,7 +144,8 @@ No change to the model or to the results of default fits.
 * **Publishing** ([#11](https://github.com/pscicluna/pybaycor/issues/11)): trusted
   publishing to PyPI, the Zenodo DOI and Read the Docs are in place (see
   `RELEASING.md`). What remains is a conda-forge feedstock and the matching
-  installation instructions.
+  installation instructions; these wait on conda-forge's review of the recipe and
+  follow the 0.3.1 release.
 
 ### 0.4.0: model checking and performance
 

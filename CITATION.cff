@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use pybaycor in your research, please cite it as below."
 title: pybaycor
 type: software
-version: 0.3.0
-date-released: '2026-10-21'
+version: 0.3.1
+date-released: '2026-12-10'
 license: MIT
 # Concept DOI: always resolves to the latest release archived on Zenodo.
 doi: 10.5281/zenodo.23523929
