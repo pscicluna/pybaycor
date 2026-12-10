@@ -492,10 +492,18 @@ def impute_missing(
     part. A row with nothing observed is drawn from the population distribution.
 
     The result is marked: ``idata["posterior"]["vals"].attrs["integrated_out_values"]``
-    is ``"conditional_draw"`` (or ``"conditional_mean"`` with ``draw=False``). xarray
-    keeps this attribute when the array is indexed, stacked or transposed and when the
-    trace is written to and read from NetCDF or Zarr; arithmetic and reductions drop it,
-    as they drop every attribute.
+    is ``"conditional_draw"`` (or ``"conditional_mean"`` with ``draw=False``). The
+    functions of this package keep the mark, and it survives indexing, stacking and
+    transposing the array and a NetCDF round trip of the trace. Beyond that it is an
+    ordinary xarray attribute and is not a reliable record of what a derived array
+    holds: whether arithmetic and reductions keep or drop attributes depends on the
+    xarray version and its ``keep_attrs`` option (recent versions keep them, so the mean
+    over the draws can still be marked ``"conditional_draw"``), and
+    ``xarray.concat`` gives the result the attributes of its first argument, so
+    concatenating a marked trace with an unmarked one or with one that holds conditional
+    means (for instance the chains of two runs) can yield an array marked
+    ``"conditional_draw"`` of which only a part holds draws. Check the mark of each
+    trace before combining them, or call this function on the combined trace.
 
     Parameters
     ----------
@@ -999,9 +1007,13 @@ def build_model(
                 if mis.size:
                     # E[x_M | x_O] = mu_M + Sigma_MO Sigma_OO^-1 (x_O - mu_O), for the
                     # Normal and for the Student-t alike. The product is written as a
-                    # sum over the observed variables rather than a matrix product:
-                    # numba's np.dot warns about (and is slow for) the non-contiguous
-                    # arrays that the solve returns.
+                    # sum over the observed variables rather than a matrix product,
+                    # which keeps numba's np.dot away from the non-contiguous arrays
+                    # that the solve returns. This does not silence numba's
+                    # NumbaPerformanceWarning about np.dot on non-contiguous arrays:
+                    # it still appears when models with integrated-out rows in three
+                    # or more variables are compiled, from a source that has not been
+                    # identified. The warning does not affect the results.
                     gain = pt.linalg.solve(cov_obs, cov_z[obs[:, None], mis[None, :]])
                     resid = x_obs - mu_obs
                     expected = mu_z[mis] + pt.sum(resid[:, :, None] * gain[None, :, :], axis=1)

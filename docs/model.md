@@ -146,7 +146,7 @@ and `pybaycor.fit_model` (which `BayesianCorrelation.fit` uses) calls it after e
 fit of a model from `build_model`, whichever algorithm ran; a point estimate
 (`method="map"`) gets the conditional mean. What a trace holds is recorded in the
 attribute `integrated_out_values` of `vals` (`"conditional_draw"` or
-`"conditional_mean"`), which survives writing the trace to a file. Only a model that
+`"conditional_mean"`), which survives writing the trace to a NetCDF file. Only a model that
 is sampled by calling PyMC directly (`pymc.sample`) is left with unmarked conditional
 means: `plot_data`, `inferred_values()` and `data_summary()` then draw the values
 themselves and warn, and `pybaycor.impute_missing(idata, data, info)` stores them.

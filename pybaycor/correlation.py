@@ -449,7 +449,14 @@ class BayesianCorrelation:
     summarize = summarise
 
     def data_summary(self, printout: bool = True, **kwargs: Any) -> pd.DataFrame:
-        """Tabulate the inferred true values ``vals`` (latent models only)."""
+        """Tabulate the inferred true values ``vals`` (latent models only).
+
+        If the trace holds conditional means for missing values that were integrated
+        out (it was not sampled with :func:`pybaycor.fit_model`, or the draws failed),
+        their values are drawn from the conditional distribution for this call, with a
+        warning. These draws use a fixed seed, so repeated calls give the same table;
+        the trace is not modified (:func:`pybaycor.impute_missing` stores draws in it).
+        """
         import arviz as az
 
         idata = self._require_fit()
@@ -494,6 +501,13 @@ class BayesianCorrelation:
 
     def inferred_values(self) -> tuple[np.ndarray, np.ndarray]:
         """Posterior mean and standard deviation of the true values (latent models).
+
+        If the trace holds conditional means for missing values that were integrated
+        out (it was not sampled with :func:`pybaycor.fit_model`, or the draws failed),
+        their values are drawn from the conditional distribution for this call, with a
+        warning. These draws use a fixed seed, so repeated calls return the same
+        numbers; the trace is not modified (:func:`pybaycor.impute_missing` stores
+        draws in it).
 
         Returns
         -------

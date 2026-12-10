@@ -180,10 +180,15 @@ No change to the model or to the results of default fits.
     its rows as a coordinate, for #25), the imputed values in `vals` are drawn from
     the conditional distribution after the fit by `fit_model`, and
     `marginalise_missing=False` keeps the latent formulation for comparison. The model
-    has one observed variable per pattern; if data with very many patterns turn out to
-    compile or sample slowly, the groups can be evaluated as one batched term
+    has one observed variable per pattern, and the time to compile it grows with their
+    number: measured in CI for 200 points in 8 variables with 15% of the entries missing
+    (51 patterns), compiling the log-density and its gradient took 3 to 4.5 minutes,
+    against seconds with `marginalise_missing=False`, while evaluating the gradient was
+    fast with both (200 evaluations in a few seconds); `build_model` warns above 30
+    patterns. A remedy that is not implemented: evaluate the groups as one batched term
     (covariances padded with an identity block on the missing variables, one batched
-    Cholesky factorisation), at the price of losing the per-pattern observed variables.
+    Cholesky factorisation), whose graph does not grow with the number of patterns, at
+    the price of losing the per-pattern observed variables.
   * *Remaining:* for Gaussian, uncensored rows with symmetric uncertainties the latent
     values can be integrated out as well,
     $x_i \sim \mathcal N(\mu, \Sigma + \mathrm{diag}(\sigma_i^2))$, restricted to the
