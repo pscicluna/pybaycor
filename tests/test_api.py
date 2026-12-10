@@ -661,6 +661,52 @@ class TestImputationAfterFit:
         plt.close(fig)
         np.testing.assert_array_equal(vals.to_numpy()[..., miss], 0.0)  # the trace is untouched
 
+    def test_plot_data_draws_values_and_ellipses_from_separate_streams(self, monkeypatch):
+        # The values drawn for the plot must not consume the random numbers that choose
+        # the extra ellipses: the ellipses are those of the seed alone, and the values
+        # come from a child stream.
+        import matplotlib.pyplot as plt
+
+        import pybaycor.plotting as plotting
+        from pybaycor.model import _conditional_values
+
+        values = _missing_xy()
+        data = CorrelationData(values, names=self.NAMES)
+        _, info = pbc.build_model(data)
+        idata = _fake_trace(values, self.NAMES)  # unmarked: read as conditional means
+        post = idata["posterior"]
+        drawn, summaries = [], []
+        original_reported, original_panel = plotting._reported_vals, plotting._draw_panel
+
+        def recording_reported(*args, **kwargs):
+            drawn.append(original_reported(*args, **kwargs))
+            return drawn[-1]
+
+        def recording_panel(ax, panel_data, summ, *args, **kwargs):
+            summaries.append(summ)
+            return original_panel(ax, panel_data, summ, *args, **kwargs)
+
+        monkeypatch.setattr(plotting, "_reported_vals", recording_reported)
+        monkeypatch.setattr(plotting, "_draw_panel", recording_panel)
+        with pytest.warns(UserWarning, match="holds conditional means, not posterior draws"):
+            fig = plotting.plot_data(data, idata, info, n_ellipses=5, random_seed=0)
+        plt.close(fig)
+        mu = post["mu"].stack(sample=("chain", "draw")).transpose("sample", ...).to_numpy()
+        picks = np.sort(np.random.default_rng(0).choice(len(mu), size=5, replace=False))
+        np.testing.assert_array_equal(summaries[0].mu_draws, mu[picks])
+        child = np.random.default_rng(0).spawn(1)[0]
+        expected = _conditional_values(post, data, info, rng=child, draw=True)
+        np.testing.assert_array_equal(drawn[0].to_numpy(), expected.to_numpy())
+        same_stream = _conditional_values(post, data, info, rng=np.random.default_rng(0), draw=True)
+        assert not np.array_equal(drawn[0].to_numpy(), same_stream.to_numpy())
+        # A generator passed in is not advanced by the draws of the values.
+        generator = np.random.default_rng(123)
+        state = generator.bit_generator.state
+        with pytest.warns(UserWarning, match="holds conditional means, not posterior draws"):
+            fig = plotting.plot_data(data, idata, info, random_seed=generator)
+        plt.close(fig)
+        assert generator.bit_generator.state == state
+
 
 class TestSummaryDefaults:
     def test_correlation_summary_follows_arviz_rcparams(self, map_latent):

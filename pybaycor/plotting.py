@@ -538,7 +538,10 @@ def plot_data(
         Colours of the input data and of the inferred values/ellipse. A ``color=`` entry
         in ``kwargs`` overrides ``color_input`` for the input points.
     random_seed : int, optional
-        Seed for the choice of posterior draws when ``n_ellipses > 0``.
+        Seed for the choice of posterior draws when ``n_ellipses > 0``, and for the
+        values drawn for the plot when ``idata`` holds conditional means (see above);
+        the latter use a separate random stream derived from this seed. With the
+        default, repeated calls draw the same plot.
     **kwargs
         Passed to :meth:`matplotlib.axes.Axes.scatter` for the input data.
 
@@ -554,7 +557,10 @@ def plot_data(
     rng = np.random.default_rng(random_seed)
     if plot_fitted and info.has_latent and "vals" in post:
         # Draws, not conditional means, for missing values that were integrated out.
-        post = post.assign(vals=_reported_vals(post, data, info, random_seed=random_seed))
+        # They use a child stream of ``rng``: spawning does not advance ``rng``, so the
+        # choice of the ellipses below is the same with and without these draws, and
+        # the two do not consume the same random numbers.
+        post = post.assign(vals=_reported_vals(post, data, info, random_seed=rng.spawn(1)[0]))
     summ = _PosteriorSummary.from_posterior(
         post, with_vals=plot_fitted and info.has_latent, n_ellipses=n_ellipses, rng=rng
     )
