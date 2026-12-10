@@ -33,8 +33,9 @@ Documentation and housekeeping; the model and its results are unchanged.
   inwards from the axis, so they are no longer cut in half by the edge of the panel
   ([#18](https://github.com/pscicluna/pybaycor/issues/18)).
 - README: the "Missing data" section follows "Censored data", which it refers to.
-- The slow MCMC recovery tests and the JAX and nutpie back-end tests run in CI weekly
-  and on demand (`.github/workflows/slow-tests.yml`); before, they only ran locally.
+- The slow MCMC recovery tests and the JAX and nutpie back-end tests run in CI on pull
+  requests that change the package or the tests, weekly, and on demand
+  (`.github/workflows/slow-tests.yml`); before, they only ran locally.
 
 ## [0.3.0] - 2026-10-21
 

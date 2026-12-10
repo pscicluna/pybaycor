@@ -54,7 +54,7 @@ scripts/             release helpers (changelog extraction, CITATION.cff sync) a
 pyproject.toml       hatchling build, ruff, pytest, mypy and pixi configuration
 pixi.lock            reproducible multi-platform environments
 .github/workflows/   lint, test matrix (py3.12/3.13 × linux/macos), docs build; release;
-                     weekly slow tests
+                     slow tests
 ```
 
 ### 2.1 Dependency and environment management (pixi)
@@ -74,7 +74,7 @@ pixi.lock            reproducible multi-platform environments
 * `pre-commit` hooks for ruff and the standard hygiene hooks.
 * GitHub Actions CI with a `lint` job, a `test` matrix and a `docs` build.
 * `pytest` with markers: fast unit tests always run; `slow` MCMC recovery tests,
-  `jax` and `nutpie` backend tests are opt-in, and run weekly in a separate workflow.
+  `jax` and `nutpie` backend tests are opt-in, and run in a separate workflow.
 
 ### 2.3 Documentation
 
@@ -136,8 +136,8 @@ No change to the model or to results.
   behaviour (all-missing rows, rows that are both censored and missing, initial values
   with `standardize=False`) stay open in the issue.
 * **Slow tests in CI**: the `slow` MCMC recovery tests and the JAX and nutpie back-end
-  tests, which the per-push CI skips, run weekly and on demand
-  (`.github/workflows/slow-tests.yml`).
+  tests, which the per-push CI skips, run on pull requests that change the package or
+  the tests, weekly, and on demand (`.github/workflows/slow-tests.yml`, Linux only).
 * **Publishing** ([#11](https://github.com/pscicluna/pybaycor/issues/11)): trusted
   publishing to PyPI, the Zenodo DOI and Read the Docs are in place (see
   `RELEASING.md`). What remains is a conda-forge feedstock and the matching
