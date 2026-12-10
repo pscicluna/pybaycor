@@ -749,21 +749,22 @@ _METHOD_KWARGS = {
     "pathfinder": {"draws": 300},
 }
 
-# PyMC's SMC fails on the mixed data set with either formulation of the missing entries
-# (marginalise_missing=True and False), with 300 and with 1000 particles: scipy rejects
-# the covariance of the particles as singular when the independent Metropolis-Hastings
-# kernel builds its proposal ("When `allow_singular is False`, the input matrix must be
-# symmetric positive definite", from pymc/smc/kernels.py, IMH.tune). It is a limitation
-# of SMC for models with per-point latent values, not of the integrated-out rows. The
-# test runs and must fail in this way (the seed is fixed): if SMC starts to work here,
-# the unexpected pass fails the suite and this mark has to go. The chains run in worker
-# processes, so the error arrives wrapped in a ParallelSamplingError; on a machine with
-# a single core it would arrive as the LinAlgError itself.
-_SMC_MIXED_FAILS = pytest.mark.xfail(
+# PyMC's SMC fails on the mixed data set with the Normal model, with either formulation
+# of the missing entries (marginalise_missing=True and False), with 300 and with 1000
+# particles: scipy rejects the covariance of the particles as singular when the
+# independent Metropolis-Hastings kernel builds its proposal ("When `allow_singular is
+# False`, the input matrix must be symmetric positive definite", from
+# pymc/smc/kernels.py, IMH.tune). It is not caused by the integrated-out rows. With the
+# Student-t model (robust=True) SMC runs on the same data, so only the Normal case is
+# marked. The test runs and must fail in this way (the seed is fixed): if SMC starts to
+# work here, the unexpected pass fails the suite and this mark has to go. The chains run
+# in worker processes, so the error arrives wrapped in a ParallelSamplingError; on a
+# machine with a single core it would arrive as the LinAlgError itself.
+_SMC_MIXED_NORMAL_FAILS = pytest.mark.xfail(
     strict=True,
     raises=(ParallelSamplingError, np.linalg.LinAlgError),
-    reason="pymc.sample_smc fails on the mixed data with both formulations (singular "
-    "covariance of the particles in IMH.tune)",
+    reason="pymc.sample_smc fails on the mixed data with the Normal model, with both "
+    "formulations (singular covariance of the particles in IMH.tune)",
 )
 
 
@@ -773,7 +774,8 @@ def _other_method_cases():
     for method in _METHOD_KWARGS:
         for kind in ("marginal", "mixed"):
             for robust in (False, True):
-                marks = [_SMC_MIXED_FAILS] if (method, kind) == ("smc", "mixed") else []
+                fails = (method, kind, robust) == ("smc", "mixed", False)
+                marks = [_SMC_MIXED_NORMAL_FAILS] if fails else []
                 name = f"{method}-{kind}" + ("-robust" if robust else "")
                 cases.append(pytest.param(method, kind, robust, marks=marks, id=name))
     return cases
