@@ -262,8 +262,9 @@ def test_interval_censoring():
 @slow
 def test_asymmetric_errors():
     rng = np.random.default_rng(1010)
-    truth = make_gaussian_data(60, 0.7, seed=10)
-    s_lo, s_hi = 0.2, 0.5
+    n = 100
+    truth = make_gaussian_data(n, 0.7, seed=10)
+    s_lo, s_hi = 0.2, 1.0
     noisy = add_twopiece_noise(truth, rng, s_lo, s_hi)
     bc = BayesianCorrelation(noisy, sigma_lower=s_lo, sigma_upper=s_hi)
     assert bc.data.is_asymmetric.all()
@@ -271,6 +272,21 @@ def test_asymmetric_errors():
     fit_nuts(bc, seed=10)
     assert abs(corr_stats(bc)[0] - 0.7) < 0.25
     assert np.isfinite(bc.inferred_values()[0]).all()
+    # The correlation hardly depends on which side gets which uncertainty (the variance
+    # of the two-piece Normal is the same either way), but the mean does: the noise has
+    # the mean sqrt(2 / pi) (s_lo - s_hi) = -0.64, which the model has to add back. A
+    # model with the sides swapped subtracts it instead and puts mu
+    # 2 sqrt(2 / pi) (s_hi - s_lo) = 1.28 too low on both variables.
+    #
+    # Tolerance: the noise has the variance
+    # p s_hi^2 + (1 - p) s_lo^2 - (2 / pi) (s_hi - s_lo)^2 = 0.43 with
+    # p = s_hi / (s_lo + s_hi), so given the true values of this sample their mean is
+    # known to about sqrt(0.43 / 100) = 0.066. 0.3 is 4.5 times that and less than a
+    # quarter of the shift of a swapped model.
+    mu = bc.trace["posterior"]["mu"].mean(("chain", "draw")).to_numpy()
+    np.testing.assert_allclose(mu, truth.mean(axis=0), atol=0.3)
+    # The noisy values themselves are 0.64 too low on average: the fit corrects them.
+    assert (mu - noisy.mean(axis=0) > 0.3).all()
 
 
 # ------------------------------------------------------------------ (h) SMC

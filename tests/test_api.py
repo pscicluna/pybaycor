@@ -600,3 +600,57 @@ class TestPackage:
             "HierarchicalBayesianCorrelation",
             "HierarchicalRobustBayesianCorrelation",
         }
+
+
+def test_null_pvalue_simulates_asymmetric_noise_on_the_quoted_sides(monkeypatch):
+    """The data simulated by ``null_pvalue`` follow the measurement model of the fit.
+
+    The fits are replaced, and the null posterior has a known mean and a negligible
+    population scatter, so a simulated value minus the mean is the measurement noise.
+    For a quoted ``x (+1.0, -0.1)`` the measurement falls below the true value with
+    probability ``1.0 / 1.1`` and scale 1.0, and above it with scale 0.1.
+    """
+    n, k, n_sim = 500, 2, 4
+    s_minus, s_plus = 0.1, 1.0
+    values = np.random.default_rng(0).normal(size=(n, k))
+    bc = BayesianCorrelation(values, sigma_lower=s_minus, sigma_upper=s_plus)
+    mu = np.array([3.0, -2.0])
+    dims = ("chain", "draw", "feature")
+    null_posterior = xr.DataTree.from_dict(
+        {
+            "posterior": xr.Dataset(
+                {"mu": (dims, mu[None, None]), "chol_stds": (dims, np.full((1, 1, k), 1e-6))}
+            )
+        }
+    )
+    bc.trace = null_posterior  # only has to exist: the statistics are replaced below
+    simulated: list[np.ndarray] = []
+
+    def fake_build_model(data, **kwargs):
+        if kwargs.get("mutable_values"):
+            simulated.append(data.values.copy())
+        return object(), bc.info
+
+    monkeypatch.setattr(correlation_module, "fit_model", lambda model, **kw: (null_posterior, None))
+    monkeypatch.setattr(correlation_module, "build_model", fake_build_model)
+    monkeypatch.setattr(
+        correlation_module,
+        "set_model_values",
+        lambda model, info, data: simulated.append(data.values.copy()),
+    )
+    monkeypatch.setattr(correlation_module, "correlation_samples", lambda *a: np.array([0.3]))
+
+    bc.null_pvalue(n_sim=n_sim, random_seed=3)
+
+    assert len(simulated) == n_sim
+    noise = (np.stack(simulated) - mu).ravel()
+    assert noise.shape == (n_sim * n * k,)
+    # Fraction below the true value: p = s_plus / (s_minus + s_plus) = 0.909, with a
+    # standard error sqrt(p (1 - p) / 4000) = 0.0045. The mirrored model gives 0.091.
+    p_below = s_plus / (s_minus + s_plus)
+    assert np.mean(noise < 0) == pytest.approx(p_below, abs=0.02)
+    # Mean of the noise: sqrt(2 / pi) (s_minus - s_plus) = -0.718. Its variance is
+    # p s_plus^2 + (1 - p) s_minus^2 - mean^2 = 0.394, so the standard error of the mean
+    # of 4000 values is 0.0099. The mirrored model gives +0.718.
+    expected_mean = np.sqrt(2.0 / np.pi) * (s_minus - s_plus)
+    assert np.mean(noise) == pytest.approx(expected_mean, abs=0.05)

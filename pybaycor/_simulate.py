@@ -1,0 +1,220 @@
+"""Simulation of replicated data sets from the parameters of the population model.
+
+The functions here draw a data set with the same shape, measurement uncertainties,
+censoring pattern and missing pattern as an existing
+:class:`~pybaycor.data.CorrelationData`, given one set of population parameters
+(typically one posterior draw). They use NumPy only, so they do not depend on how the
+likelihood is expressed in the PyMC model.
+
+The module is internal: :meth:`pybaycor.BayesianCorrelation.null_pvalue` is its
+user-facing consumer.
+"""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+from numpy.typing import ArrayLike, NDArray
+
+from .data import CorrelationData
+
+__all__ = ["simulate_data", "simulate_values"]
+
+
+def _cholesky(cov: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Return a square root ``L`` of ``cov``, with ``L @ L.T == cov``.
+
+    The Cholesky factor is used where it exists. A matrix that is not numerically
+    positive definite (a correlation very close to ±1) falls back to an
+    eigendecomposition with the eigenvalues clipped at zero.
+    """
+    try:
+        return np.linalg.cholesky(cov)
+    except np.linalg.LinAlgError:
+        evals, evecs = np.linalg.eigh(0.5 * (cov + cov.T))
+        return evecs * np.sqrt(np.clip(evals, 0.0, None))
+
+
+def simulate_values(
+    data: CorrelationData,
+    mu: ArrayLike,
+    rng: np.random.Generator,
+    *,
+    stds: ArrayLike | None = None,
+    cov: ArrayLike | None = None,
+    nu: float | None = None,
+) -> NDArray[np.float64]:
+    """Draw a measured value for every entry of a data set, ignoring its censoring.
+
+    True values are drawn from the population model (multivariate Normal, or
+    multivariate Student-t when ``nu`` is given) and perturbed by the measurement noise
+    of each entry: the two-piece Normal of the model, which for a quoted
+    ``x (+sigma_upper, -sigma_lower)`` puts the measurement below the true value with
+    probability ``sigma_upper / (sigma_lower + sigma_upper)`` and scale
+    ``data.sigma_upper``, and above it with scale ``data.sigma_lower``. This is a Normal
+    for symmetric uncertainties and no noise at all for exact entries.
+
+    Parameters
+    ----------
+    data : CorrelationData
+        The data set whose shape and measurement uncertainties are reproduced.
+    mu : array_like of shape (n_dim,)
+        Population mean, in data units.
+    rng : numpy.random.Generator
+        Source of randomness.
+    stds : array_like of shape (n_dim,), optional
+        Population standard deviations of *independent* variables (a diagonal
+        covariance matrix). Give exactly one of ``stds`` and ``cov``.
+    cov : array_like of shape (n_dim, n_dim), optional
+        Population covariance matrix (the scale matrix of the Student-t when ``nu`` is
+        given), in data units.
+    nu : float, optional
+        Degrees of freedom of the multivariate Student-t. ``None`` means Normal.
+
+    Returns
+    -------
+    ndarray of shape (n_points, n_dim)
+        Simulated measurements. Every entry has a finite value, including those that
+        are censored or missing in ``data``.
+
+    Raises
+    ------
+    ValueError
+        If not exactly one of ``stds`` and ``cov`` is given; if ``mu``, ``stds`` or
+        ``cov`` has the wrong shape or a non-finite entry; or if ``nu`` is not a finite
+        positive number. The parameters are checked before any random number is drawn.
+
+    Notes
+    -----
+    The random numbers are consumed in a fixed order: the standard Normal deviates of
+    the true values, the chi-square deviates of the Student-t (only when ``nu`` is
+    given), the uniform deviates that pick the side of the two-piece noise, and the
+    Normal deviates of the noise.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from pybaycor import CorrelationData
+    >>> from pybaycor._simulate import simulate_values
+    >>> cd = CorrelationData(np.zeros((5, 2)), sigma=[0.1, 0.0])
+    >>> rng = np.random.default_rng(1)
+    >>> sim = simulate_values(cd, [0.0, 10.0], rng, cov=[[1.0, 0.5], [0.5, 1.0]])
+    >>> sim.shape
+    (5, 2)
+    """
+    if (stds is None) == (cov is None):
+        raise ValueError("Give exactly one of stds and cov")
+    n, k = data.shape
+    mu = np.asarray(mu, dtype=float)
+    if mu.shape != (k,):
+        raise ValueError(f"mu must have shape ({k},); got {mu.shape}")
+    # A non-finite parameter (a diverged or failed fit) would otherwise give a data
+    # set of NaN or inf without any error. mu and stds enter by plain arithmetic. For
+    # a covariance matrix with NaN the Cholesky factorisation fails and the
+    # eigendecomposition that _cholesky() falls back to returns NaN; an infinite
+    # variance passes the factorisation. rng.chisquare(nan) returns NaN.
+    if not np.isfinite(mu).all():
+        raise ValueError("mu must be finite")
+    if nu is not None and not (np.ndim(nu) == 0 and np.isfinite(nu) and nu > 0):
+        raise ValueError(f"nu must be a finite positive number; got {nu!r}")
+    if stds is not None:
+        stds = np.asarray(stds, dtype=float)
+        if stds.shape != (k,):
+            raise ValueError(f"stds must have shape ({k},); got {stds.shape}")
+        if not np.isfinite(stds).all():
+            raise ValueError("stds must be finite")
+        true = rng.normal(size=(n, k)) * stds + mu
+    else:
+        cov = np.asarray(cov, dtype=float)
+        if cov.shape != (k, k):
+            raise ValueError(f"cov must have shape ({k}, {k}); got {cov.shape}")
+        if not np.isfinite(cov).all():
+            raise ValueError("cov must be finite")
+        true = rng.normal(size=(n, k)) @ _cholesky(cov).T + mu
+    if nu is not None:
+        # A multivariate Student-t is a Normal whose deviation from the mean is scaled,
+        # per point, by sqrt(nu / chi2_nu).
+        w = np.sqrt(nu / rng.chisquare(nu, size=(n, 1)))
+        true = mu + (true - mu) * w
+    # Two-piece Normal measurement noise (reduces to Normal for symmetric errors).
+    # As in the model, the measurement scatters below the true value with the
+    # scale sigma_upper and above it with sigma_lower.
+    below = rng.uniform(size=(n, k)) < data.sigma_upper / np.maximum(
+        data.sigma_lower + data.sigma_upper, 1e-300
+    )
+    noise = np.abs(rng.normal(size=(n, k)))
+    return true + np.where(below, -noise * data.sigma_upper, noise * data.sigma_lower)
+
+
+def simulate_data(
+    data: CorrelationData,
+    mu: ArrayLike,
+    rng: np.random.Generator,
+    *,
+    stds: ArrayLike | None = None,
+    cov: ArrayLike | None = None,
+    nu: float | None = None,
+) -> CorrelationData:
+    """Simulate a data set with the uncertainties, censoring and missing pattern of ``data``.
+
+    The values of the observed entries are drawn with :func:`simulate_values`. Censored
+    entries are not simulated: they keep the stored value and the limits of ``data``.
+    Missing entries stay missing (``NaN``). The result therefore differs from ``data``
+    only in the values of its observed entries, which is what
+    :func:`~pybaycor.model.set_model_values` requires.
+
+    Parameters
+    ----------
+    data : CorrelationData
+        The data set whose pattern is reproduced.
+    mu : array_like of shape (n_dim,)
+        Population mean, in data units.
+    rng : numpy.random.Generator
+        Source of randomness.
+    stds, cov, nu
+        The population scale and, optionally, the Student-t degrees of freedom; see
+        :func:`simulate_values`.
+
+    Returns
+    -------
+    CorrelationData
+        The simulated data set.
+
+    Raises
+    ------
+    ValueError
+        For invalid or non-finite parameters; see :func:`simulate_values`.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from pybaycor import CorrelationData
+    >>> from pybaycor._simulate import simulate_data
+    >>> values = np.array([[0.1, 1.0], [0.4, np.nan], [-0.3, 0.2], [1.2, 0.8]])
+    >>> censoring = [[0, 0], [0, 0], [0, "upper"], [0, 0]]
+    >>> cd = CorrelationData(values, sigma=0.1, censoring=censoring)
+    >>> sim = simulate_data(cd, [0.0, 0.0], np.random.default_rng(2), stds=[1.0, 1.0])
+    >>> bool(sim.values[2, 1] == 0.2), bool(np.isnan(sim.values[1, 1]))
+    (True, True)
+    >>> bool(np.array_equal(sim.censoring, cd.censoring))
+    True
+    """
+    sim = simulate_values(data, mu, rng, stds=stds, cov=cov, nu=nu)
+    # Keep the censoring pattern of the real data set...
+    sim = np.where(data.is_censored, data.values, sim)
+    # ...and its missing pattern.
+    sim = np.where(data.is_missing, np.nan, sim)
+    with warnings.catch_warnings():
+        # The real data already raised the warnings about its missing pattern; do not
+        # repeat them for every simulated data set.
+        for pattern in (".*weakly identified", ".*every variable missing"):
+            warnings.filterwarnings("ignore", message=pattern, category=UserWarning)
+        return CorrelationData(
+            sim,
+            sigma_lower=data.sigma_lower,
+            sigma_upper=data.sigma_upper,
+            lower=np.where(np.isfinite(data.lower), data.lower, np.nan),
+            upper=np.where(np.isfinite(data.upper), data.upper, np.nan),
+            names=data.names,
+        )

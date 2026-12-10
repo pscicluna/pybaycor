@@ -14,6 +14,7 @@ import pandas as pd
 import xarray as xr
 from numpy.typing import ArrayLike
 
+from ._simulate import simulate_data
 from .data import CorrelationData, Standardisation
 from .inference import Method, NutsSampler, fit_model
 from .model import ModelInfo, build_model, set_model_values
@@ -49,8 +50,10 @@ class BayesianCorrelation:
         or ``(n_points, n_dim)``. ``0``/``NaN`` entries are exact. Omit for data without
         measurement errors.
     sigma_lower, sigma_upper : array_like, optional
-        Asymmetric uncertainties below and above each value (two-piece Normal errors),
-        same shape rules as ``sigma``; give both, and not ``sigma``.
+        Asymmetric uncertainties below and above each value, as in a quoted
+        ``x (+sigma_upper, -sigma_lower)``: the true value is taken to lie about
+        ``sigma_lower`` below to ``sigma_upper`` above the measurement (two-piece
+        Normal errors). Same shape rules as ``sigma``; give both, and not ``sigma``.
     x_err, y_err : array_like, optional
         With ``x``/``y``: symmetric uncertainties per axis (scalar or ``(n_points,)``).
         For asymmetric per-axis errors build the data with
@@ -481,7 +484,7 @@ class BayesianCorrelation:
         *,
         n_sim: int = 50,
         statistic: str = "mean",
-        random_seed: int | None = None,
+        random_seed: int | np.random.Generator | None = None,
         draws: int = 300,
         tune: int = 300,
         chains: int = 2,
@@ -509,8 +512,8 @@ class BayesianCorrelation:
             Number of simulated data sets.
         statistic : {"mean", "median"}
             Posterior statistic of ``|rho|`` to compare.
-        random_seed : int, optional
-            Seed.
+        random_seed : int or numpy.random.Generator, optional
+            Seed, or a generator to draw from.
         draws, tune, chains, method, nuts_sampler, progressbar
             Settings for the fits of the simulated data sets.
         return_null_distribution : bool
@@ -551,40 +554,20 @@ class BayesianCorrelation:
         nu_s = post["nu"].stack(sample=sample_dims).to_numpy() if "nu" in post else None
         n_samp = mu_s.shape[0]
 
-        d = self.data
-        n, k = d.shape
         stats = np.empty(n_sim)
         sim_model: Any = None
         sim_info: ModelInfo | None = None
         for s in range(n_sim):
             idx = int(rng.integers(n_samp))
-            true = rng.normal(size=(n, k)) * sd_s[idx] + mu_s[idx]
-            if nu_s is not None:
-                w = np.sqrt(nu_s[idx] / rng.chisquare(nu_s[idx], size=(n, 1)))
-                true = mu_s[idx] + (true - mu_s[idx]) * w
-            # Two-piece Normal measurement noise (reduces to Normal for symmetric errors).
-            below = rng.uniform(size=(n, k)) < d.sigma_lower / np.maximum(
-                d.sigma_lower + d.sigma_upper, 1e-300
+            # Independent variables (the null), with the measurement noise, censoring
+            # pattern and missing pattern of the real data set.
+            sim_data = simulate_data(
+                self.data,
+                mu_s[idx],
+                rng,
+                stds=sd_s[idx],
+                nu=None if nu_s is None else nu_s[idx],
             )
-            noise = np.abs(rng.normal(size=(n, k)))
-            sim = true + np.where(below, -noise * d.sigma_lower, noise * d.sigma_upper)
-            # Keep the censoring pattern of the real data set...
-            sim = np.where(d.is_censored, d.values, sim)
-            # ...and its missing pattern.
-            sim = np.where(d.is_missing, np.nan, sim)
-            with warnings.catch_warnings():
-                # The real data already raised the warnings about its missing pattern;
-                # do not repeat them for every simulated data set.
-                for pattern in (".*weakly identified", ".*every variable missing"):
-                    warnings.filterwarnings("ignore", message=pattern, category=UserWarning)
-                sim_data = CorrelationData(
-                    sim,
-                    sigma_lower=d.sigma_lower,
-                    sigma_upper=d.sigma_upper,
-                    lower=np.where(np.isfinite(d.lower), d.lower, np.nan),
-                    upper=np.where(np.isfinite(d.upper), d.upper, np.nan),
-                    names=d.names,
-                )
             if sim_model is None:
                 # The simulated data sets share the uncertainty and censoring pattern of
                 # the real data, so one model with mutable values serves all of them.
