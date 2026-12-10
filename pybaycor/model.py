@@ -718,6 +718,9 @@ def build_model(
                 pm.logp(mv_dist((keep.size, d)), rows_theta).sum() + pt.sum(pt.stack(extra_logp)),
             )
 
+        # ``theta`` enters the densities; ``reported`` is what ``vals`` shows. They differ
+        # in the integrated-out entries, which ``theta`` does not have.
+        reported = theta
         if marginal.any():
             # Rows whose missing entries are integrated out: one observed variable per
             # missingness pattern, holding the marginal density of the observed
@@ -727,7 +730,7 @@ def build_model(
             for rows, obs, mis in _pattern_groups(~z.is_missing, np.nonzero(direct)[0]):
                 if obs.size == 0:
                     # Nothing observed: no density, and the expected value is the mean.
-                    theta = pt.set_subtensor(theta[rows], mu_z)
+                    reported = pt.set_subtensor(reported[rows], mu_z)
                     continue
                 x_obs = fixed[rows[:, None], obs[None, :]]
                 mu_obs = mu_z[obs]
@@ -747,9 +750,9 @@ def build_model(
                     # Normal and for the Student-t alike.
                     gain = pt.linalg.solve(cov_obs, cov_z[obs[:, None], mis[None, :]])
                     expected = mu_z[mis] + (x_obs - mu_obs).dot(gain)
-                    theta = pt.set_subtensor(theta[rows[:, None], mis[None, :]], expected)
+                    reported = pt.set_subtensor(reported[rows[:, None], mis[None, :]], expected)
 
-        pm.Deterministic("vals", theta * scale + loc, dims=("point", "feature"))
+        pm.Deterministic("vals", reported * scale + loc, dims=("point", "feature"))
 
         # ---- error scaling ---------------------------------------------------------
         if error_scale:
