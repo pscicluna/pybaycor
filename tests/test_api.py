@@ -328,13 +328,32 @@ class TestMapFit:
         rng = np.random.default_rng(23)
         data = rng.normal(size=(12, 2))
         data[:10, 1] = np.nan  # only two points have both variables
-        with pytest.warns(UserWarning, match="weakly identified"):
+        data[0, 0] = np.nan  # and one point has neither
+        with pytest.warns(UserWarning) as creation:
             bc = BayesianCorrelation(data)
+        messages = " ".join(str(w.message) for w in creation)
+        assert "weakly identified" in messages and "every variable missing" in messages
         bc.fit(method="map", progressbar=False)
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
             bc.null_pvalue(n_sim=2, method="map", progressbar=False, random_seed=5)
-        assert not [w for w in record if "weakly identified" in str(w.message)]
+        repeated = [
+            str(w.message)
+            for w in record
+            if "weakly identified" in str(w.message) or "every variable missing" in str(w.message)
+        ]
+        assert not repeated
+
+    def test_asymmetric_uncertainties_with_missing_entries(self):
+        rng = np.random.default_rng(31)
+        data = rng.normal(size=(20, 2))
+        data[[3, 11], 1] = np.nan
+        bc = BayesianCorrelation(data, sigma_lower=0.2, sigma_upper=0.4)
+        assert bc.data.n_missing == 2 and bc.data.is_asymmetric.any()
+        assert np.isfinite(bc.model.compile_logp()(bc.model.initial_point()))
+        bc.fit(method="map", progressbar=False)
+        mean, _ = bc.inferred_values()
+        assert mean.shape == data.shape and np.isfinite(mean).all()
 
     def test_summarize_alias(self):
         assert BayesianCorrelation.summarize is BayesianCorrelation.summarise

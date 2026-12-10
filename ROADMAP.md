@@ -122,7 +122,7 @@ section 3 is now the [model page](https://pybaycor.readthedocs.io/en/latest/mode
 
 ### 0.3.1: documentation and housekeeping
 
-No change to the model or to results.
+No change to the model or to the results of default fits.
 
 * **Documentation** ([#3](https://github.com/pscicluna/pybaycor/issues/3)): docstrings,
   the Sphinx site and a worked example shipped with 0.3.0; the model page
@@ -132,9 +132,12 @@ No change to the model or to results.
   marginal likelihoods before deriving the Savage-Dickey form. Whether another measure
   should be offered alongside it is part of the 0.4.0 work below.
 * **Review follow-ups** ([#18](https://github.com/pscicluna/pybaycor/issues/18)): the
-  small documentation, warning, plotting and test items. The items that change
-  behaviour (all-missing rows, rows that are both censored and missing, initial values
-  with `standardize=False`) stay open in the issue.
+  documentation, warning, plotting and test items from the review of the missing-data
+  feature, including warnings for data points with nothing observed, distinct marks
+  for rows that are both censored and missing, and starting values for fits in raw
+  units. The two larger ideas recorded there (a strict `missing="raise"` mode and
+  integrating missing entries out analytically) are not planned for 0.3.1; the second
+  belongs to #12.
 * **Slow tests in CI**: the `slow` MCMC recovery tests and the JAX and nutpie back-end
   tests, which the per-push CI skips, run on pull requests that change the package or
   the tests, weekly, and on demand (`.github/workflows/slow-tests.yml`, Linux only).

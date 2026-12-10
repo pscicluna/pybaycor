@@ -381,6 +381,35 @@ class TestFiniteLogp:
         model, _ = build_model(CorrelationData(xdata, lower=lo, upper=hi))
         _finite_logps(model)
 
+    def test_robust_model_with_missing_entries(self, xdata):
+        data = xdata.copy()
+        data[[1, 4], 0] = np.nan
+        data[2, 1] = np.nan
+        model, info = build_model(CorrelationData(data), robust=True)
+        assert info.case == "augmented" and info.robust
+        assert {"theta_free", "nu_minus_one"} <= set(free_rv_names(model))
+        ip = model.initial_point()
+        assert np.isfinite(model.compile_logp()(ip))
+        assert np.isfinite(model.compile_dlogp()(ip)).all()
+
+    @pytest.mark.parametrize("independent", [False, True])
+    def test_raw_units_start_near_the_data(self, independent):
+        # Without standardisation the default start (means 0, scales of order 1) is
+        # thousands of standard deviations from data like these.
+        rng = np.random.default_rng(7)
+        data = 1.0e4 + 50.0 * rng.normal(size=(30, 2))
+        priors = {"mu": (1.0e4, 1.0e3), "sigma": 100.0}
+        model, _ = build_model(
+            CorrelationData(data), standardize=False, priors=priors, independent=independent
+        )
+        ip = model.initial_point()
+        np.testing.assert_allclose(ip["mu_z"], np.median(data, axis=0))
+        assert model.compile_logp()(ip) > -1.0e4
+
+    def test_standardised_start_is_unchanged(self, xdata):
+        model, _ = build_model(CorrelationData(xdata))
+        np.testing.assert_array_equal(model.initial_point()["mu_z"], 0.0)
+
     def test_compiled_logp_and_gradient_finite(self, xdata):
         sig = np.zeros(xdata.shape)
         sig[:5, 0] = 0.2
@@ -412,10 +441,13 @@ class TestBackTransform:
         tr = info.transform
         ip = model.initial_point()
         np.testing.assert_allclose(out["mu"], ip["mu_z"] * tr.scale + tr.loc)
-        # chol_stds = stds_z * scale; recover stds_z from the cov in z units.
+        # chol_stds = stds_z * scale, and the standardised model starts at stds_z = 1.
+        np.testing.assert_allclose(out["chol_stds"], tr.scale)
+        # In raw units there is no back-transform, and the model starts at the spread of
+        # the data, which is that same scale.
         zmodel, _ = build_model(cd, standardize=False)
         zout = eval_at_point(zmodel, ["chol_stds"])
-        np.testing.assert_allclose(out["chol_stds"] / tr.scale, zout["chol_stds"])
+        np.testing.assert_allclose(zout["chol_stds"], tr.scale)
 
     def test_vals_fixed_entries_equal_data(self, xdata):
         sig = np.zeros(xdata.shape)
