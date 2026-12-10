@@ -4,6 +4,27 @@ All notable changes to pybaycor are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - unreleased
+
+### Added
+
+- `BayesianCorrelation.sample_posterior_predictive()` simulates replicated data sets
+  from the posterior, in the units of the data, for posterior predictive checks
+  ([#10](https://github.com/pscicluna/pybaycor/issues/10)). It draws new true values
+  from the posterior of `mu`, `cov` and `nu`, applies the measurement model of each
+  entry (two-piece Normal noise, with the inferred error-scale factors), compares the
+  simulated values of censored entries with their limits, and keeps missing entries
+  missing. It works for every model structure, because it does not depend on how the
+  likelihood is expressed in the PyMC model. The result is an `xarray.DataTree` with
+  `posterior_predictive` and `observed_data` groups, as the ArviZ `plot_ppc_*`
+  functions expect, and a `censoring` group with the masks of censored entries.
+
+### Changed
+
+- The simulation of synthetic data sets in `null_pvalue()` moved to an internal module
+  that `sample_posterior_predictive()` shares. The results of `null_pvalue()` are
+  unchanged, including for a given `random_seed`.
+
 ## [0.3.2] - unreleased
 
 ### Fixed
