@@ -11,7 +11,9 @@ import warnings
 
 import numpy as np
 import pytest
+import scipy.stats
 import xarray as xr
+from pymc.sampling.parallel import ParallelSamplingError
 
 from conftest import (
     SMOKE_FIT_KWARGS,
@@ -22,7 +24,7 @@ from conftest import (
     make_gaussian_data_3d,
 )
 from pybaycor import BayesianCorrelation, CorrelationData, build_model, fit_model, impute_missing
-from pybaycor.model import IMPUTATION_ATTR
+from pybaycor.model import IMPUTATION_ATTR, MARGINAL_PREFIX
 
 slow = pytest.mark.slow
 
@@ -731,26 +733,45 @@ _METHOD_KWARGS = {
     "pathfinder": {"draws": 300},
 }
 
+# PyMC's SMC fails on the mixed data set with either formulation of the missing entries
+# (marginalise_missing=True and False), with 300 and with 1000 particles: scipy rejects
+# the covariance of the particles as singular when the independent Metropolis-Hastings
+# kernel builds its proposal ("When `allow_singular is False`, the input matrix must be
+# symmetric positive definite", from pymc/smc/kernels.py, IMH.tune). It is a limitation
+# of SMC for models with per-point latent values, not of the integrated-out rows. The
+# test runs and must fail in this way (the seed is fixed): if SMC starts to work here,
+# the unexpected pass fails the suite and this mark has to go. The chains run in worker
+# processes, so the error arrives wrapped in a ParallelSamplingError; on a machine with
+# a single core it would arrive as the LinAlgError itself.
+_SMC_MIXED_FAILS = pytest.mark.xfail(
+    strict=True,
+    raises=(ParallelSamplingError, np.linalg.LinAlgError),
+    reason="pymc.sample_smc fails on the mixed data with both formulations (singular "
+    "covariance of the particles in IMH.tune)",
+)
+
+
+def _other_method_cases():
+    """Every method on both data sets, with the Normal and the Student-t model."""
+    cases = []
+    for method in _METHOD_KWARGS:
+        for kind in ("marginal", "mixed"):
+            for robust in (False, True):
+                marks = [_SMC_MIXED_FAILS] if (method, kind) == ("smc", "mixed") else []
+                name = f"{method}-{kind}" + ("-robust" if robust else "")
+                cases.append(pytest.param(method, kind, robust, marks=marks, id=name))
+    return cases
+
 
 @slow
 @pytest.mark.filterwarnings("ignore:.*every variable missing:UserWarning")
 @pytest.mark.filterwarnings("ignore:Mean-field ADVI:UserWarning")
-@pytest.mark.parametrize("kind", ["marginal", "mixed"])
-@pytest.mark.parametrize("method", list(_METHOD_KWARGS))
-def test_other_methods_draw_the_integrated_out_values(method, kind):
+@pytest.mark.parametrize(("method", "kind", "robust"), _other_method_cases())
+def test_other_methods_draw_the_integrated_out_values(method, kind, robust):
     if method == "pathfinder":
         pytest.importorskip("pymc_extras")
-    if (method, kind) == ("smc", "mixed"):
-        # PyMC's SMC fails on this data set with either formulation of the missing
-        # entries (marginalise_missing=True and False), with 300 and with 1000
-        # particles: scipy rejects the covariance of the particles as singular when
-        # the independent Metropolis-Hastings kernel builds its proposal ("When
-        # `allow_singular is False`, the input matrix must be symmetric positive
-        # definite", from pymc/smc/kernels.py, IMH.tune). It is a limitation of SMC
-        # for models with per-point latent values, not of the integrated-out rows.
-        pytest.xfail("SMC fails on the mixed data with both formulations")
     observed, sigma = _small_missing(kind)
-    bc = BayesianCorrelation(observed, sigma=sigma)
+    bc = BayesianCorrelation(observed, sigma=sigma, robust=robust)
     assert bc.info.case == ("marginal" if kind == "marginal" else "augmented")
     assert bc.info.n_marginalised == (10 if kind == "marginal" else 13)
     bc.fit(method=method, random_seed=7, progressbar=False, **_METHOD_KWARGS[method])
@@ -775,25 +796,127 @@ def test_other_methods_draw_the_integrated_out_values(method, kind):
     )
     mean, sd = bc.inferred_values()
     assert np.isfinite(mean).all() and np.all(sd[bc.data.is_missing] > 0)
-    if kind == "marginal":
-        # Their mean is the mean of the conditional expectation, and their variance
-        # exceeds its variance by the mean conditional variance.
-        mu = post["mu"].transpose("chain", "draw", "feature").to_numpy().reshape(-1, 2)
-        cov = post["cov"].transpose("chain", "draw", "feature", "feature2").to_numpy()
-        cov = cov.reshape(-1, 2, 2)
-        for i, j in zip(*np.nonzero(integrated[:8]), strict=True):
-            k = 1 - j
-            expected = mu[:, j] + cov[:, j, k] / cov[:, k, k] * (observed[i, k] - mu[:, k])
-            variance = cov[:, j, j] - cov[:, j, k] ** 2 / cov[:, k, k]
-            total = np.sqrt(expected.var() + variance.mean())
-            assert abs(mean[i, j] - expected.mean()) < 5 * total / np.sqrt(len(draws)), (i, j)
-        # Standardised with the parameters of their own draw, the values are standard
-        # Normal variates, however poor the approximation of the posterior is.
-        cond_mean, cond_sd = _conditionals_2d(post, observed[:8])
-        z = ((draws[:, :8] - cond_mean) / cond_sd)[:, integrated[:8]]
-        assert z.shape == (len(draws), 8)
-        assert z.std() == pytest.approx(1.0, abs=0.06)
-        assert abs(z.mean()) < 0.08
+    if kind != "marginal":
+        return
+    mu = post["mu"].transpose("chain", "draw", "feature").to_numpy().reshape(-1, 2)
+    cov = post["cov"].transpose("chain", "draw", "feature", "feature2").to_numpy()
+    cov = cov.reshape(-1, 2, 2)
+    cond_mean, cond_sd = _conditionals_2d(post, observed[:8])
+    z = ((draws[:, :8] - cond_mean) / cond_sd)[:, integrated[:8]]
+    assert z.shape == (len(draws), 8)
+    if robust:
+        # The conditional distribution is a Student-t with nu + 1 degrees of freedom
+        # and the scale sd * sqrt((nu + delta) / (nu + 1)), delta being the squared
+        # standardised distance of the observed entry of the row. Standardised with
+        # the parameters of their own draw and passed through the distribution
+        # function, the values are uniform, however poor the approximation of the
+        # posterior is. (No check of the mean: it need not exist for small nu.)
+        nu = post["nu"].transpose("chain", "draw").to_numpy().reshape(-1)
+        rows, cols = np.nonzero(integrated[:8])
+        other = 1 - cols
+        delta = (observed[rows, other] - mu[:, other]) ** 2 / cov[:, other, other]
+        dof = nu[:, None] + 1.0
+        u = scipy.stats.t.cdf(z / np.sqrt((nu[:, None] + delta) / dof), dof)
+        assert u.shape == z.shape
+        assert u.mean() == pytest.approx(0.5, abs=0.03)
+        assert u.std() == pytest.approx(1 / np.sqrt(12), abs=0.02)
+        assert np.quantile(u, [0.1, 0.9]) == pytest.approx([0.1, 0.9], abs=0.04)
+        return
+    # Their mean is the mean of the conditional expectation, and their variance
+    # exceeds its variance by the mean conditional variance.
+    for i, j in zip(*np.nonzero(integrated[:8]), strict=True):
+        k = 1 - j
+        expected = mu[:, j] + cov[:, j, k] / cov[:, k, k] * (observed[i, k] - mu[:, k])
+        variance = cov[:, j, j] - cov[:, j, k] ** 2 / cov[:, k, k]
+        total = np.sqrt(expected.var() + variance.mean())
+        assert abs(mean[i, j] - expected.mean()) < 5 * total / np.sqrt(len(draws)), (i, j)
+    # Standardised with the parameters of their own draw, the values are standard
+    # Normal variates, however poor the approximation of the posterior is.
+    assert z.std() == pytest.approx(1.0, abs=0.06)
+    assert abs(z.mean()) < 0.08
+
+
+# ------------------------------------- null p-value with integrated-out rows
+@slow
+@pytest.mark.filterwarnings("ignore:.*every variable missing:UserWarning")
+@pytest.mark.parametrize("kind", ["marginal", "mixed"])
+def test_null_pvalue_samples_the_integrated_out_model(kind, monkeypatch):
+    # null_pvalue() refits one model with mutable values (set_model_values) for every
+    # simulated data set. With integrated-out rows that model is sampled here, with the
+    # sampler fit() picks by default (nutpie where it is installed); the fast suite only
+    # optimises it (method="map").
+    import pybaycor.correlation as correlation_module
+
+    observed, sigma = _small_missing(kind)
+    n_marginalised = 10 if kind == "marginal" else 13
+    bc = BayesianCorrelation(observed, sigma=sigma)
+    assert bc.info.case == ("marginal" if kind == "marginal" else "augmented")
+    assert bc.info.n_marginalised == n_marginalised
+    bc.fit(draws=200, tune=200, chains=2, random_seed=11, progressbar=False)
+    assert bc.fit_kwargs["nuts_sampler"] is None
+
+    built, fits = [], []
+    original_build_model = correlation_module.build_model
+    original_fit_model = correlation_module.fit_model
+
+    def recording_build_model(input_data, **kwargs):
+        model, info = original_build_model(input_data, **kwargs)
+        built.append((model, info, kwargs))
+        return model, info
+
+    def recording_fit_model(model, **kwargs):
+        idata, extra = original_fit_model(model, **kwargs)
+        values = {v.name: v.get_value().copy() for v in model.data_vars}
+        fits.append((model, kwargs, idata, values))
+        return idata, extra
+
+    monkeypatch.setattr(correlation_module, "build_model", recording_build_model)
+    monkeypatch.setattr(correlation_module, "fit_model", recording_fit_model)
+    n_sim = 2
+    pvalue, null_stats = bc.null_pvalue(
+        n_sim=n_sim, draws=200, tune=200, chains=2, random_seed=13, return_null_distribution=True
+    )
+    assert isinstance(pvalue, float) and np.isfinite(pvalue)
+    assert 1 / (n_sim + 1) <= pvalue <= 1.0
+    assert null_stats.shape == (n_sim,)
+    assert np.isfinite(null_stats).all() and (null_stats >= 0).all()
+
+    # The null model, then one model with mutable values for all simulated data sets;
+    # both integrate the same rows out as the model of the data.
+    assert len(built) == 2 and len(fits) == 1 + n_sim
+    (_, null_info, null_kwargs), (sim_model, sim_info, sim_kwargs) = built
+    assert null_kwargs["independent"] and sim_kwargs["mutable_values"]
+    assert null_kwargs["marginalise_missing"] and sim_kwargs["marginalise_missing"]
+    n_free = bc.data.n_latent - n_marginalised
+    n_dim = observed.shape[1]
+    for info in (null_info, sim_info):
+        assert info.case == bc.info.case and info.n_marginalised == n_marginalised
+    groups = sorted(rv.name for rv in sim_model.observed_RVs if rv.name.startswith(MARGINAL_PREFIX))
+    assert groups == sorted(
+        rv.name for rv in bc.model.observed_RVs if rv.name.startswith(MARGINAL_PREFIX)
+    )
+    assert len(groups) >= 3  # one observed variable per missingness pattern
+    free = {rv.name: rv for rv in sim_model.free_RVs}
+    assert ("theta_free" in free) is (kind == "mixed")
+
+    # Every simulated data set was sampled with that model, with the default sampler,
+    # and its trace has the parameters of the integrated-out structure only.
+    assert fits[0][0] is not sim_model
+    for model, kwargs, idata, _ in fits[1:]:
+        assert model is sim_model
+        assert kwargs["method"] == "nuts" and kwargs["nuts_sampler"] is None
+        post = idata["posterior"]
+        assert post["chol_corr"].shape == (2, 200, n_dim, n_dim)
+        assert np.isfinite(post["chol_corr"].to_numpy()).all()
+        assert post["vals"].shape == (2, 200, *observed.shape)
+        if n_free:
+            assert post["theta_free"].shape == (2, 200, n_free)
+        else:
+            assert "theta_free" not in post
+    # The values of the model were replaced between the two simulated fits.
+    first, second = fits[1][3], fits[2][3]
+    assert first.keys() == second.keys() and "fixed_values_z" in first
+    assert not np.array_equal(first["fixed_values_z"], second["fixed_values_z"])
 
 
 # --------------------------------------------------- many missingness patterns
