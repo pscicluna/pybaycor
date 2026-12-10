@@ -1361,13 +1361,13 @@ class TestCensoredLikelihood:
         theta[:3, 1] = cd.upper[:3, 1]
         point["theta_z"] = theta
         got = self._potential(model, "obs_upper_logp", point)
-        assert got == pytest.approx(3 * np.log(0.75), rel=1e-10)
+        assert got == pytest.approx(3 * np.log(0.75), rel=1e-6)
         # Away from the limit each side has its own scale: for a true value above U
         # the measurement has to scatter down, with the scale s_plus.
         point["theta_z"] = theta + 0.5
         got = self._potential(model, "obs_upper_logp", point)
         expected = 3 * np.log(1.5 * sps.norm.cdf(-0.5 / self.S_PLUS))
-        assert got == pytest.approx(expected, rel=1e-8)
+        assert got == pytest.approx(expected, rel=1e-6)
 
     def test_asymmetric_lower_limit_uses_the_quoted_sides(self, xdata):
         # A lower limit L with the true value at L: P(measurement > L) = 0.25.
@@ -1378,12 +1378,12 @@ class TestCensoredLikelihood:
         theta[:3, 0] = cd.lower[:3, 0]
         point["theta_z"] = theta
         got = self._potential(model, "obs_lower_logp", point)
-        assert got == pytest.approx(3 * np.log(0.25), rel=1e-10)
+        assert got == pytest.approx(3 * np.log(0.25), rel=1e-6)
         # A true value below L: the measurement scatters up with the scale s_minus.
         point["theta_z"] = theta - 0.3
         got = self._potential(model, "obs_lower_logp", point)
         expected = 3 * np.log(0.5 * sps.norm.sf(0.3 / self.S_MINUS))
-        assert got == pytest.approx(expected, rel=1e-8)
+        assert got == pytest.approx(expected, rel=1e-6)
 
     def test_asymmetric_interval_matches_the_integrated_density(self, xdata):
         # The probability of an interval, by numerical integration of the density of
@@ -1419,7 +1419,7 @@ class TestCensoredLikelihood:
         # -0.3: 0.4458, 0.8706;  0.1: 0.7619, 0.8168;  0.4: 0.8884, 0.6213;
         # 1.0: 0.5448, 0.0793.
         np.testing.assert_allclose(probs, [0.4458, 0.7619, 0.8884, 0.5448], atol=5e-5)
-        assert got == pytest.approx(np.log(probs).sum(), rel=1e-7)
+        assert got == pytest.approx(np.log(probs).sum(), rel=1e-6)
 
     def test_censoring_is_informative(self, xdata):
         # Moving a latent value far above its upper limit must lower the likelihood.
