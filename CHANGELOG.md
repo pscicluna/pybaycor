@@ -11,7 +11,10 @@ Documentation and housekeeping; the model and its results are unchanged.
 ### Added
 
 - A documentation page on the statistical model (`docs/model.md`): the population
-  model, the observation channels, the priors, and the significance measures. This was
+  model (with a diagram of its structure), the observation channels, the priors, and
+  the significance measures. The diagram is drawn from a description in
+  `scripts/model_diagram.py` at every documentation build, and the test suite checks
+  that description against the models `build_model` produces. This was
   the last item outstanding under the documentation issue
   ([#3](https://github.com/pscicluna/pybaycor/issues/3)).
 

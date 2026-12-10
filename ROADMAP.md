@@ -49,7 +49,8 @@ pybaycor/
 tests/               pytest unit + (marked) integration tests
 docs/                Sphinx + MyST + AutoAPI
 examples/            worked example notebook and its data
-scripts/             release helpers (changelog extraction, CITATION.cff sync)
+scripts/             release helpers (changelog extraction, CITATION.cff sync) and the
+                     description of the model diagram in the documentation
 pyproject.toml       hatchling build, ruff, pytest, mypy and pixi configuration
 pixi.lock            reproducible multi-platform environments
 .github/workflows/   lint, test matrix (py3.12/3.13 × linux/macos), docs build; release

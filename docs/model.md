@@ -4,6 +4,22 @@ This page describes the model that pybaycor fits, how each kind of input enters 
 and how the significance measures are defined. The [usage guide](usage.md) shows how
 to switch each part on.
 
+## The model at a glance
+
+:::{figure} _generated/model_dag.svg
+:alt: Plate diagram of the pybaycor model. The means, scales, correlation matrix and, optionally, the Student-t degrees of freedom are parents of the true values of each data point. The true values, the quoted uncertainties, the censoring limits and, optionally, an error-scale factor are parents of the data.
+:width: 95%
+
+The model as a directed graph. Open circles are inferred, the shaded circle is the
+data, squares are known inputs, and dashed parts exist only when the named option is
+switched on. Everything inside the box is repeated for each data point $i$, and each
+quantity there has one entry per variable. The distributions shown are the default
+priors, in standardised units. An entry that is exact and not censored has
+$\theta_{ij} = x_{ij}$, so it adds no parameter.
+:::
+
+The sections below describe each part of the graph.
+
 ## Population model
 
 All classes share one model family. For observation $i$ and variable $j$ the *true*
