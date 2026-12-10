@@ -441,10 +441,13 @@ class TestBackTransform:
         tr = info.transform
         ip = model.initial_point()
         np.testing.assert_allclose(out["mu"], ip["mu_z"] * tr.scale + tr.loc)
-        # chol_stds = stds_z * scale; recover stds_z from the cov in z units.
+        # chol_stds = stds_z * scale, and the standardised model starts at stds_z = 1.
+        np.testing.assert_allclose(out["chol_stds"], tr.scale)
+        # In raw units there is no back-transform, and the model starts at the spread of
+        # the data, which is that same scale.
         zmodel, _ = build_model(cd, standardize=False)
         zout = eval_at_point(zmodel, ["chol_stds"])
-        np.testing.assert_allclose(out["chol_stds"] / tr.scale, zout["chol_stds"])
+        np.testing.assert_allclose(zout["chol_stds"], tr.scale)
 
     def test_vals_fixed_entries_equal_data(self, xdata):
         sig = np.zeros(xdata.shape)
