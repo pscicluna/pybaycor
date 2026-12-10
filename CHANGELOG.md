@@ -14,28 +14,52 @@ All notable changes to pybaycor are documented here. The format follows
   Such a row contributes the marginal density of its observed entries, a multivariate
   Normal or, with `robust=True`, a multivariate Student-t with the same `nu`; rows are
   grouped by missingness pattern into observed variables `obs_marginal_<pattern>`.
-  The posterior is unchanged. Exact data with missing entries now give a model without
-  per-point parameters (`info.case == "marginal"`; it was `"augmented"`, with a
-  `theta_free` parameter per missing entry). Rows that contain an uncertain or
-  censored entry keep their latent values, including those of their missing entries.
+  The posterior is unchanged. Rows that contain an uncertain or censored entry keep
+  their latent values, including those of their missing entries, and so does every row
+  of a data set without any exact entry (`info.case == "latent"`, unchanged).
+  **This changes the variables of the trace, which matters to code that reads them:**
+  - Exact data with missing entries give a model without per-point parameters:
+    `info.case` is `"marginal"` (it was `"augmented"`) and the trace has no
+    `theta_free`.
+  - In mixed data (`"augmented"`), `theta_free` no longer has entries for the missing
+    values of rows that are otherwise exact, nor for rows in which every variable is
+    missing, so it is shorter and its positions shift.
+  - The names and the number of the observed variables depend on the data: one
+    `obs_marginal_<pattern>` per missingness pattern, with dimensions
+    `point_<pattern>` (the indices of its rows in the data) and `feature_<pattern>`
+    (the names of its observed variables). In the `"marginal"` case the complete rows
+    are `obs_marginal_11...1`; there is no `obs_z` with dimensions `(point, feature)`.
+
+  `vals`, `mu`, `chol_stds`, `chol_corr`, `cov` and `nu` keep their names, dimensions
+  and meaning. `marginalise_missing=False` restores the model of 0.3.
 - `vals` and `inferred_values()` still report the missing values. For the integrated-out
-  entries, `fit()` adds one draw per posterior sample from the conditional distribution
-  of the missing entries given the observed ones (Normal, or Student-t with
-  `nu + n_observed` degrees of freedom), which has the same distribution as sampling
-  them; `method="map"` stores the conditional mean. A model from `build_model` that is
-  sampled directly holds the conditional mean in `vals`.
+  entries, `fit_model()` (and therefore `fit()`) adds one draw per posterior sample from
+  the conditional distribution of the missing entries given the observed ones (Normal,
+  or Student-t with `nu + n_observed` degrees of freedom), which has the same
+  distribution as sampling them; `method="map"` stores the conditional mean. The draws
+  use a random stream of their own derived from `random_seed`, so a fit with a fixed
+  integer seed is reproducible. If the draws fail (for instance when `var_names`
+  leaves `mu` or `cov` out of the trace), the fit is returned with a warning instead
+  of being lost.
+- `posterior["vals"].attrs["integrated_out_values"]` records whether those entries are
+  `"conditional_draw"` or `"conditional_mean"`. A model from `build_model` that is
+  sampled with PyMC directly, not with `fit_model`, holds unmarked conditional means,
+  whose posterior spread is too small; `plot_data`, `inferred_values()` and
+  `data_summary()` then draw the values for the call and warn.
 - `describe()` reports how many missing values are integrated out and no longer counts
-  them as latent values.
-- A row in which every variable is missing no longer adds parameters. Data in which
-  every other entry is uncertain therefore use the `"augmented"` model structure
-  instead of `"latent"` when they contain such a row.
+  them as latent values; `CorrelationData.n_latent` is documented as the number of
+  entries without a fixed true value, of which the integrated-out ones are not sampled.
+- A row in which every variable is missing no longer adds parameters, except in data
+  without any exact entry, whose model is unchanged. The warning about such rows no
+  longer says that they always add parameters.
 
 ### Added
 
 - `marginalise_missing=` on `BayesianCorrelation` and `build_model` (default `True`);
   `False` gives the latent formulation of 0.3 for comparison.
-- `pybaycor.model.impute_missing()`, which fills the integrated-out entries of `vals`
-  in a posterior, and `ModelInfo.marginalise_missing` / `ModelInfo.n_marginalised`.
+- `pybaycor.impute_missing()`, which fills the integrated-out entries of `vals` in a
+  posterior, and `ModelInfo.marginalise_missing` / `ModelInfo.n_marginalised`.
+- `fit_model(..., impute=False)` skips the draws of the integrated-out values.
 
 ## [0.3.2] - unreleased
 

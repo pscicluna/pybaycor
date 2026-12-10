@@ -105,6 +105,16 @@ grouped by their pattern of missing entries, and each group is one observed vari
 `obs_marginal_<pattern>` of the PyMC model (`1` for an observed variable, `0` for a
 missing one; with three variables, `obs_marginal_101` holds the rows in which only the
 second is missing). A row in which every variable is missing contributes nothing.
+Each of these variables has its own dimensions, `point_<pattern>` and
+`feature_<pattern>`, whose coordinates are the indices of its rows in the data and the
+names of its observed variables, so the observed data in the trace (and a pointwise
+log-likelihood) can be mapped back to the data points.
+
+The number of these variables is the number of distinct patterns, at most
+$2^d - 1$ for $d$ variables, and each needs its own factorisation of a sub-matrix of
+$\boldsymbol\Sigma$. The size of the model, the time to compile it and the cost of a
+gradient evaluation therefore grow linearly with the number of patterns, not with the
+number of rows that share a pattern.
 
 The missing values are still reported in `vals` and by `inferred_values()`. After the
 fit, each posterior draw of $(\boldsymbol\mu, \boldsymbol\Sigma, \nu)$ is completed
@@ -125,12 +135,23 @@ $\delta = (\boldsymbol x_{i,O} - \boldsymbol\mu_O)^{\mathsf T} \boldsymbol\Sigma
 observed entries: the missing part of an outlying row is more uncertain. These draws
 have exactly the posterior distribution that sampling the missing values as
 parameters gives, so the mean and standard deviation of `vals` keep their meaning.
-The variable `vals` of the PyMC model itself (used when a model from `build_model` is
-sampled directly) holds the conditional mean $\boldsymbol m$ only;
-`pybaycor.model.impute_missing` replaces it by the draws.
+
+The variable `vals` of the PyMC model itself can only hold the conditional mean
+$\boldsymbol m$, whose posterior spread leaves out $\mathbf C$ and so understates the
+uncertainty of a missing value. `pybaycor.impute_missing` replaces it by the draws,
+and `pybaycor.fit_model` (which `BayesianCorrelation.fit` uses) calls it after every
+fit of a model from `build_model`, whichever algorithm ran; a point estimate
+(`method="map"`) gets the conditional mean. What a trace holds is recorded in the
+attribute `integrated_out_values` of `vals` (`"conditional_draw"` or
+`"conditional_mean"`), which survives writing the trace to a file. Only a model that
+is sampled by calling PyMC directly (`pymc.sample`) is left with unmarked conditional
+means: `plot_data`, `inferred_values()` and `data_summary()` then draw the values
+themselves and warn, and `pybaycor.impute_missing(idata, data, info)` stores them.
 
 **Other rows.** If a row also contains an uncertain or censored entry, its true values
-are latent parameters anyway, and its missing entries are sampled with them.
+are latent parameters anyway, and its missing entries are sampled with them. The same
+holds for a data set without any exact entry, which keeps the classic hierarchical
+structure (`theta_z`) for all its rows.
 `marginalise_missing=False` samples every missing entry as a latent value, as pybaycor
 0.3 did. The posterior is the same either way; integrating out leaves fewer parameters
 to sample.

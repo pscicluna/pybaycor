@@ -176,9 +176,14 @@ No change to the model or to the results of default fits.
   in two steps.
   * *Done:* missing entries of rows whose other entries are exact and uncensored are
     integrated out (the idea deferred from #18), for the Normal and the Student-t
-    model. Rows are grouped by missingness pattern, the imputed values in `vals` are
-    drawn from the conditional distribution after the fit, and
-    `marginalise_missing=False` keeps the latent formulation for comparison.
+    model. Rows are grouped by missingness pattern (each group keeps the indices of
+    its rows as a coordinate, for #25), the imputed values in `vals` are drawn from
+    the conditional distribution after the fit by `fit_model`, and
+    `marginalise_missing=False` keeps the latent formulation for comparison. The model
+    has one observed variable per pattern; if data with very many patterns turn out to
+    compile or sample slowly, the groups can be evaluated as one batched term
+    (covariances padded with an identity block on the missing variables, one batched
+    Cholesky factorisation), at the price of losing the per-pattern observed variables.
   * *Remaining:* for Gaussian, uncensored rows with symmetric uncertainties the latent
     values can be integrated out as well,
     $x_i \sim \mathcal N(\mu, \Sigma + \mathrm{diag}(\sigma_i^2))$, restricted to the

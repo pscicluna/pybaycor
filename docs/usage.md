@@ -58,8 +58,13 @@ variables above instead.
 Missing entries of rows whose other entries are exact and not censored are not
 sampled: they are integrated out of the model, and `fit()` fills them into `vals`
 afterwards with one draw per posterior sample from their conditional distribution
-given the observed entries of the row (the conditional mean for `method="map"`). See
-[the model page](model.md#missing-data-and-non-detections).
+given the observed entries of the row (the conditional mean for `method="map"`). The
+functional interface does the same: `pybaycor.fit_model(model)` draws them for any
+model from `pybaycor.build_model`. Only if you sample such a model with PyMC directly
+does `vals` hold conditional means, which are too narrow; call
+`pybaycor.impute_missing(idata, data, info)` afterwards. The attribute
+`idata["posterior"]["vals"].attrs["integrated_out_values"]` says which of the two a
+trace holds. See [the model page](model.md#missing-data-and-non-detections).
 
 Other algorithms: `method="smc"`, `"fullrank_advi"`, `"advi"` (mean-field; it
 under-estimates correlations, so use it only for exploration), `"pathfinder"` (needs
