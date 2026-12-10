@@ -112,7 +112,9 @@ Data are standardised internally, and `fit()` dispatches to NUTS (`pymc`, `nutpi
 
 ## 5. Remaining work
 
-Every open issue is listed here once, under the release it is planned for. Issues
+Every open issue is listed here once, under the release it is planned for. The
+GitHub milestones `0.3.1` and `0.4.0` hold the same issues; the items under "Later"
+and "Waiting on upstream" have no milestone. Issues
 opened before this document was reorganised refer to "section 6, item N" and to
 "section 3.1" of the earlier version: those items are the entries below, and the old
 section 3 is now the [model page](https://pybaycor.readthedocs.io/en/latest/model.html).
@@ -143,16 +145,19 @@ No change to the model or to results.
   `sample_posterior_predictive()` and `plot_ppc()`, simulating replicated data through
   the same measurement and censoring model as the input, and sharing that code with
   `null_pvalue()`.
-* **Model comparison beyond Savage-Dickey** (raised in
-  [#23](https://github.com/pscicluna/pybaycor/issues/23)): the Savage-Dickey estimate
-  is noisy when zero is far in the tail of the posterior. Predictive measures such as
-  LOO or WAIC need a pointwise log-likelihood per data point. pybaycor does not store
-  one at present. To be established: for which model cases PyMC can compute it
-  directly (rows that enter through a potential have no observed variable to attach it
-  to), and, where there are latent true values, whether the likelihood should be
-  conditional on them or marginalised over them, which give different answers. This
-  overlaps with #10, so the two should be designed together. Open question: whether to
-  offer such a measure, and which.
+* **Model comparison beyond Savage-Dickey**
+  ([#25](https://github.com/pscicluna/pybaycor/issues/25), raised in
+  [#23](https://github.com/pscicluna/pybaycor/issues/23)): the Savage-Dickey Bayes
+  factor is noisy when zero is far in the tail of the posterior, and it depends
+  directly on the prior density at zero. pybaycor will offer an alternative measure of
+  the evidence for a correlation. Which one is still open: candidates are predictive
+  measures such as LOO or WAIC, a less noisy estimate of the marginal likelihoods, or
+  an interval-based measure. LOO and WAIC need a pointwise log-likelihood per data
+  point, which pybaycor does not store at present. To be established: for which model
+  cases PyMC can compute it directly (rows that enter through a potential have no
+  observed variable to attach it to), and, where there are latent true values, whether
+  the likelihood should be conditional on them or marginalised over them, which give
+  different answers. This overlaps with #10, so the two are designed together.
 * **Marginalised likelihood** ([#12](https://github.com/pscicluna/pybaycor/issues/12)):
   for Gaussian, uncensored rows with symmetric uncertainties the latent values can be
   integrated out, $x_i \sim \mathcal N(\mu, \Sigma + \mathrm{diag}(\sigma_i^2))$, which
@@ -173,8 +178,12 @@ No change to the model or to results.
   blackjax wrapper is broken against released blackjax versions (it forwards a
   `progress_bar` keyword that the NUTS kernel rejects, and its chain-mapping code fails
   on current JAX). `pybaycor.inference` works around the first problem and turns the
-  second into a descriptive error that points at `numpyro` and `nutpie`. Re-test when
-  PyMC or blackjax ship a fix, then drop the workaround.
+  second into a descriptive error that points at `numpyro` and `nutpie`. The first
+  problem is reported upstream as
+  [pymc-devs/pymc#8367](https://github.com/pymc-devs/pymc/issues/8367), with a fix
+  proposed in [pymc-devs/pymc#8373](https://github.com/pymc-devs/pymc/pull/8373) that
+  was not yet merged as of PyMC 6.4.0. Re-test when a release contains it, then drop
+  the workaround.
 
 ### Not yet tracked
 
