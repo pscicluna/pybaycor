@@ -872,7 +872,12 @@ def _ppc_censoring_warnings(
     if not affected:
         return
     if "thresholds_known" in flags.data_vars:
-        known = np.asarray(flags["thresholds_known"].to_numpy(), dtype=bool)[list(columns)]
+        known = np.array(
+            [
+                bool(_flags_of_variable(flags["thresholds_known"], name, column))
+                for name, column in plotted
+            ]
+        )
     else:  # a tree without the information: assume nothing
         known = np.zeros(len(names), dtype=bool)
     # Attribute the warnings to the caller's code, also when the call comes through

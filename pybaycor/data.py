@@ -311,6 +311,13 @@ class CorrelationData:
       the saturation limit (``ValueError`` otherwise);
     * the thresholds of interval-censored entries are not used and are set to ``NaN``.
 
+    A threshold is a fixed number that belongs to its entry, like the entry's
+    uncertainty, and is taken to be independent of the entry's true value. A replicated
+    data set draws a new true value for the entry and compares the new measurement
+    with the same threshold. A threshold that depends on the value itself (a limit set
+    by a signal-to-noise ratio whose noise grows with the signal, for example) is not
+    described by this.
+
     Examples
     --------
     >>> import numpy as np
@@ -504,8 +511,30 @@ class CorrelationData:
             arr[self.censoring == INTERVAL] = np.nan
             out[name] = arr
         detection, saturation = out["detection_limit"], out["saturation_limit"]
-        if np.any(detection >= saturation):
-            raise ValueError("detection_limit must be below saturation_limit")
+        conflict = detection >= saturation
+        if conflict.any():
+            idx = tuple(int(i) for i in np.argwhere(conflict)[0])
+            count = int(conflict.sum())
+            where = f"entry {idx}" + (f" and {count - 1} more" if count > 1 else "")
+            low, high = detection[idx], saturation[idx]
+            if self.censoring[idx] == LOWER_LIMIT:
+                raise ValueError(
+                    f"detection_limit ({low:g}) is not below the lower limit of {where} "
+                    f"({high:g}): a lower limit is its own saturation limit, and the "
+                    "detection limit of an entry must be below its saturation limit. Pass "
+                    "NaN in detection_limit for such entries, or correct it"
+                )
+            if self.censoring[idx] == UPPER_LIMIT:
+                raise ValueError(
+                    f"saturation_limit ({high:g}) is not above the upper limit of {where} "
+                    f"({low:g}): an upper limit is its own detection limit, and the "
+                    "saturation limit of an entry must be above its detection limit. Pass "
+                    "NaN in saturation_limit for such entries, or correct it"
+                )
+            raise ValueError(
+                f"detection_limit must be below saturation_limit; at {where} they are "
+                f"{low:g} and {high:g}"
+            )
         measured = self.is_observed
         for name, beyond, word in (
             ("detection_limit", measured & (self.values < detection), "below"),
@@ -520,6 +549,17 @@ class CorrelationData:
                     f"as censored or correct its {name}"
                 )
         return detection, saturation
+
+    def __getattr__(self, name: str) -> Any:
+        # Reached only when the normal lookup fails. An object made by pybaycor < 0.4
+        # (unpickled, for example) has no thresholds: treat them as unknown, which for
+        # the censored entries means their own limits.
+        if name in ("detection_limit", "saturation_limit") and "values" in self.__dict__:
+            detection, saturation = self._thresholds(None, None)
+            self.__dict__.setdefault("detection_limit", detection)
+            self.__dict__.setdefault("saturation_limit", saturation)
+            return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     # ------------------------------------------------------------------ properties
     @property

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import pickle
 import warnings
 
 import numpy as np
@@ -841,15 +843,43 @@ class TestThresholds:
         assert cd.detection_limit[1, 0] == 4.0 and cd.detection_limit[2, 0] == 7.0
 
     def test_detection_must_be_below_saturation(self, values):
-        with pytest.raises(ValueError, match="detection_limit must be below saturation_limit"):
+        with pytest.raises(
+            ValueError,
+            match=r"detection_limit must be below saturation_limit; at entry \(0, 0\) "
+            r"and 35 more they are 50 and 50",
+        ):
             CorrelationData(values + 100.0, detection_limit=50.0, saturation_limit=50.0)
-        # Also against the own limit of a censored entry.
+        # Also against the own limit of a censored entry: the message names the entry
+        # and its limit, not a saturation limit that was never given.
         censoring = np.zeros((12, 3), dtype=int)
         censoring[0, 0] = -1  # upper limit at 101
         limit = np.full((12, 3), np.nan)
         limit[0, 0] = 90.0
-        with pytest.raises(ValueError, match="detection_limit must be below saturation_limit"):
+        with pytest.raises(
+            ValueError,
+            match=r"saturation_limit \(90\) is not above the upper limit of entry \(0, 0\) "
+            r"\(101\): an upper limit is its own detection limit",
+        ):
             CorrelationData(values + 100.0, censoring=censoring, saturation_limit=limit)
+
+    def test_scalar_threshold_against_a_limit_of_the_other_kind(self):
+        # A common detection limit of 0.5 next to a lower limit quoted at 0.2.
+        data = np.array([[1.0, 5.0], [0.2, 6.0], [2.0, 7.0], [3.0, 8.0], [0.3, 9.0]])
+        censoring = np.zeros(data.shape, dtype=int)
+        censoring[1, 0] = 1
+        censoring[4, 0] = 1
+        with pytest.raises(ValueError) as err:
+            CorrelationData(data, censoring=censoring, detection_limit=[0.5, np.nan])
+        message = str(err.value)
+        assert "detection_limit (0.5) is not below the lower limit of entry (1, 0)" in message
+        assert "and 1 more (0.2)" in message
+        assert "a lower limit is its own saturation limit" in message
+        assert "Pass NaN in detection_limit" in message
+        # NaN for those entries says nothing about them and is accepted.
+        limit = np.full(data.shape, np.nan)
+        limit[[0, 2, 3], 0] = 0.5
+        cd = CorrelationData(data, censoring=censoring, detection_limit=limit)
+        assert cd.saturation_limit[1, 0] == 0.2 and np.isnan(cd.detection_limit[1, 0])
 
     def test_intervals_have_no_thresholds(self, values):
         lower = np.full((12, 3), np.nan)
@@ -907,6 +937,36 @@ class TestThresholds:
         assert "a: 0 uncertain, 1 upper limits, detection limit known for 11 of 11 measured" in text
         assert "b: 0 uncertain\n" in text
         assert text.endswith("c: 0 uncertain, saturation limit known for 12 of 12 measured")
+
+    def test_objects_from_before_the_thresholds(self, values):
+        # A CorrelationData pickled by pybaycor 0.3 has neither attribute.
+        censoring = np.zeros((12, 3), dtype=int)
+        censoring[0, 0] = -1
+        censoring[1, 2] = 1
+        new = CorrelationData(values, sigma=0.1, censoring=censoring)
+        old = pickle.loads(pickle.dumps(new))
+        del old.detection_limit, old.saturation_limit
+        assert "detection_limit" not in vars(old) and "saturation_limit" not in vars(old)
+        old = pickle.loads(pickle.dumps(old))  # as it comes out of an old pickle
+        assert "detection_limit" not in vars(old)
+        st = Standardisation(np.array([1.0, -2.0, 0.5]), np.array([2.0, 4.0, 0.5]))
+        z = old.standardised(st)
+        expected = new.standardised(st)
+        np.testing.assert_array_equal(z.detection_limit, expected.detection_limit)
+        np.testing.assert_array_equal(z.saturation_limit, expected.saturation_limit)
+        np.testing.assert_array_equal(z.values, expected.values)
+        # Unknown, except that a censored entry is its own threshold.
+        np.testing.assert_array_equal(old.detection_limit, new.detection_limit)
+        np.testing.assert_array_equal(old.saturation_limit, new.saturation_limit)
+        assert old.detection_limit[0, 0] == old.upper[0, 0]
+        assert np.isnan(old.detection_limit[1:, 0]).all()
+        np.testing.assert_array_equal(old.thresholds_known, [False, True, False])
+        assert old.describe() == new.describe()
+        # Other missing attributes are still reported as missing.
+        with pytest.raises(AttributeError, match="no attribute 'nonsense'"):
+            _ = old.nonsense
+        assert not hasattr(old, "__wrapped__")
+        assert copy.deepcopy(old).detection_limit.shape == (12, 3)
 
     def test_standardised(self, values):
         censoring = np.zeros((12, 3), dtype=int)

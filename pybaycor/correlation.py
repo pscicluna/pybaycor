@@ -523,6 +523,10 @@ class BayesianCorrelation:
           no limit to compare with and is never censored;
         * an entry that is missing in the input is missing (``NaN``).
 
+        The thresholds are taken as fixed for each entry and independent of its true
+        value: every replicated data set draws a new true value for the entry and
+        keeps the entry's thresholds and uncertainties.
+
         With the thresholds of the measured entries (see
         :class:`~pybaycor.data.CorrelationData`), the censoring pattern of a
         replicated data set is drawn from the model like the values: the number of
@@ -575,7 +579,12 @@ class BayesianCorrelation:
               lower limit); and ``thresholds_known`` with dim ``feature``, whether the
               censoring of each variable could be reproduced
               (:attr:`CorrelationData.thresholds_known
-              <pybaycor.data.CorrelationData.thresholds_known>`).
+              <pybaycor.data.CorrelationData.thresholds_known>`). The mask
+              ``predictive`` does not record which kind of limit an entry hit. With
+              both thresholds, an entry that is an upper limit in the input can come
+              back as a lower limit (recorded at its saturation limit), and a count of
+              the mask pools both kinds; compare the recorded value with the
+              thresholds to tell them apart.
 
             The groups have the names ArviZ uses, but the tree is not meant to be
             passed to the ``arviz.plot_ppc_*`` functions as it is: they would pool

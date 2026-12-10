@@ -755,6 +755,16 @@ def test_plot_ppc_does_not_warn_where_the_thresholds_are_known():
         fig = plot_ppc(with_known(base, [True, True, True]))
     assert not ppc_warnings(record)
     plt.close(fig)
+    # The flags are read by variable name: a censoring group that lists the variables
+    # in another order says the same.
+    reordered = ppc["censoring"].to_dataset().isel(feature=[2, 0, 1])
+    assert list(reordered["thresholds_known"].values) == [True, True, False]
+    groups = {name: ppc[name].to_dataset() for name in ("posterior_predictive", "observed_data")}
+    tree = xr.DataTree.from_dict({**groups, "censoring": reordered})
+    with pytest.warns(UserWarning, match=r"\['b'\] have censored entries") as record:
+        fig = plot_ppc(tree)
+    plt.close(fig)
+    assert len(ppc_warnings(record)) == 1
     # recensor=False is still not comparable, whatever is known.
     free = synthetic_ppc(n_rep=120, names=("a", "b", "c"), censored={2: [0, 1]}, recensor=False)
     with pytest.warns(UserWarning, match="recensor=False"):

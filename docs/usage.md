@@ -181,6 +181,11 @@ Both accept a scalar, one value per variable, or an `(n_points, n_dim)` array, a
   below the saturation limit of the same entry.
 * The thresholds of interval-censored entries are not used.
 
+The thresholds are taken as fixed numbers per entry, independent of the entry's true
+value. Each replicated data set draws a new true value for an entry and keeps the
+entry's thresholds and uncertainties, as it keeps its place in the data set. A
+threshold that depends on the value itself is not described by this.
+
 **The thresholds do not change the model or the fit.** With a known limit for every
 censored entry, the likelihood of censored data is the one the model already uses:
 the density of each measurement, and for each censored entry the probability of lying
@@ -196,6 +201,13 @@ relevant threshold
   `ppc["censoring"]["observed"].sum("point")`;
 * the distribution panels of `plot_ppc()` are valid: for a correct model the
   replicated data sets have the same peak at the limit as the input.
+
+The mask `ppc["censoring"]["predictive"]` says that an entry is censored, not which
+kind of limit it hit. With both thresholds, an entry that is an upper limit in the
+input can come back as a lower limit (recorded at its saturation limit), and the
+count above pools upper and lower limits. To count one kind, compare the recorded
+values with the thresholds, which are stored as `ppc["censoring"]["detection_limit"]`
+and `ppc["censoring"]["saturation_limit"]`.
 
 `bc.data.thresholds_known` says for which variables this holds (also stored as
 `ppc["censoring"]["thresholds_known"]`), and `bc.describe()` counts the measured
