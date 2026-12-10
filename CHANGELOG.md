@@ -16,14 +16,18 @@ All notable changes to pybaycor are documented here. The format follows
   simulated values of censored entries with their limits, and keeps missing entries
   missing. It works for every model structure, because it does not depend on how the
   likelihood is expressed in the PyMC model. The result is an `xarray.DataTree` with
-  `posterior_predictive` and `observed_data` groups, as the ArviZ `plot_ppc_*`
-  functions expect, and a `censoring` group with the masks of censored entries.
+  `posterior_predictive` and `observed_data` groups, which hold all variables in one
+  `(point, feature)` array with `NaN` for missing entries, and a `censoring` group
+  with the masks of censored entries. It is not meant to be passed to the
+  `arviz.plot_ppc_*` functions as it is, because they would pool the variables into
+  one distribution.
 
 ### Changed
 
 - The simulation of synthetic data sets in `null_pvalue()` moved to an internal module
   that `sample_posterior_predictive()` shares. The results of `null_pvalue()` are
-  unchanged, including for a given `random_seed`.
+  the same as in 0.3.2, including for a given `random_seed`. The simulator now raises
+  an error for non-finite parameters instead of returning `NaN` data.
 
 ## [0.3.2] - unreleased
 

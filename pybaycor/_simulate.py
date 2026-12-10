@@ -23,7 +23,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from .data import CorrelationData
 
-__all__ = ["apply_pattern", "simulate_data", "simulate_values"]
+__all__ = ["apply_pattern", "recorded_values", "simulate_data", "simulate_values"]
 
 
 def _cholesky(cov: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -162,6 +162,38 @@ def simulate_values(
     return true + np.where(below, -noise * s_hi, noise * s_lo)
 
 
+def recorded_values(data: CorrelationData) -> NDArray[np.float64]:
+    """Return the values of ``data`` as a posterior predictive check records them.
+
+    A measured entry has its value and a missing entry is ``NaN``. A censored entry is
+    recorded by one number, the same in the input and in a replicated data set:
+
+    * an upper limit by its limit ``data.upper`` and a lower limit by its limit
+      ``data.lower``. This is not always the stored value ``data.values``: an entry
+      given as the value 5 with an explicit ``upper=3`` stores 5 and is recorded as 3;
+    * an interval-censored entry has two limits and no single one to record. It is
+      recorded by its stored value, which is the value given with it or, when none was
+      given, its upper bound.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from pybaycor import CorrelationData
+    >>> from pybaycor._simulate import recorded_values
+    >>> values = np.array([[0.0, 5.0], [1.0, 0.1], [2.0, np.nan], [3.0, 1.0]])
+    >>> lower = [[np.nan, np.nan], [np.nan, -0.5], [np.nan, -0.5], [np.nan, np.nan]]
+    >>> upper = [[np.nan, 3.0], [np.nan, 0.5], [np.nan, 0.5], [np.nan, np.nan]]
+    >>> cd = CorrelationData(values, lower=lower, upper=upper)
+    >>> recorded_values(cd)[:, 1]
+    array([3. , 0.1, 0.5, 1. ])
+    """
+    out = data.values.copy()
+    up, lo = data.is_upper_limit, data.is_lower_limit
+    out[up] = data.upper[up]
+    out[lo] = data.lower[lo]
+    return out
+
+
 def apply_pattern(
     data: CorrelationData, sim: ArrayLike, *, recensor: bool = True
 ) -> tuple[NDArray[np.float64], NDArray[np.bool_]]:
@@ -170,11 +202,12 @@ def apply_pattern(
     An entry that is censored in ``data`` has known limits, so its simulated
     measurement is compared with them. If it falls inside the censoring interval
     (below an upper limit, above a lower limit, between the two bounds of an interval)
-    it would again have been reported as censored, and it is recorded exactly as
-    ``data`` records its own censored entries: by the stored value ``data.values``,
-    which is the limit. Otherwise it would have been reported as a measurement and
-    keeps its simulated value. Entries that are observed in ``data`` have no known
-    limit and always keep their simulated value. Missing entries become ``NaN``.
+    it would again have been reported as censored, and it is recorded as
+    :func:`recorded_values` records the censored entries of ``data``: an upper or a
+    lower limit by its limit, an interval by the value stored for it. Otherwise it
+    would have been reported as a measurement and keeps its simulated value. Entries
+    that are observed in ``data`` have no known limit and always keep their simulated
+    value. Missing entries become ``NaN``.
 
     Parameters
     ----------
@@ -220,7 +253,7 @@ def apply_pattern(
         raise ValueError(f"sim must have shape {data.shape}; got {sim.shape}")
     if recensor:
         censored = data.is_censored & (sim > data.lower) & (sim < data.upper)
-        sim = np.where(censored, data.values, sim)
+        sim = np.where(censored, recorded_values(data), sim)
     else:
         censored = np.zeros(data.shape, dtype=bool)
     return np.where(data.is_missing, np.nan, sim), censored
