@@ -75,10 +75,14 @@ All notable changes to pybaycor are documented here. The format follows
   `sigma_lower` above and `sigma_upper` below the measurement, the mirror image of what
   was quoted. The true value now lies about `sigma_lower` below to `sigma_upper` above
   it. **Results change for every fit with `sigma_lower != sigma_upper`** (including
-  censored entries with asymmetric uncertainties, and `null_pvalue()` for such fits);
-  fits made with 0.3.0 or 0.3.1 and asymmetric uncertainties should be repeated. Fits
-  with symmetric uncertainties, or none, are unchanged. The convention is now stated
-  in the documentation.
+  censored entries with asymmetric uncertainties, and `null_pvalue()` for such fits).
+  Versions 0.3.0rc1, 0.3.0 and 0.3.1 are affected, and fits made with them and
+  asymmetric uncertainties should be repeated; 0.2.x is not affected, because it had no
+  asymmetric uncertainties. The change shows mainly in `mu` and in the inferred true
+  values (`vals`, `inferred_values()`), which shift by up to about
+  `1.6 * (sigma_upper - sigma_lower)` per affected variable; the correlation usually
+  changes less. Fits with symmetric uncertainties, or none, are unchanged. The
+  convention is now stated in the documentation.
 
 ## [0.3.1] - 2026-12-10
 

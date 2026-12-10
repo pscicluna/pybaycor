@@ -72,8 +72,10 @@ p(x \mid \theta) = \frac{2}{\sigma^- + \sigma^+}\,
 s = \begin{cases}\sigma^+ & x < \theta \\ \sigma^- & x \ge \theta.\end{cases}
 $$
 
-The same distribution gives the probabilities of censored entries with asymmetric
-uncertainties.
+As a function of $\theta$ the piecewise form is continuous and so is its first
+derivative, but the second derivative of its logarithm jumps at $\theta = x$, from
+$-1/(\sigma^-)^2$ to $-1/(\sigma^+)^2$. The same distribution gives the probabilities
+of censored entries with asymmetric uncertainties.
 
 Exact and uncensored entries are compiled into the model as constants. The classical
 case without uncertainties therefore has no per-point parameters, and the case where

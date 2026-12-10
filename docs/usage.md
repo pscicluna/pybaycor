@@ -10,7 +10,7 @@ which parts of the model are switched on:
 | `data` only | classic correlation on exact data |
 | `NaN` in `data` without a censoring bound | missing at random; imputed from the other variables of the point (not appropriate for non-detections) |
 | `sigma=` | measurement uncertainties; `0`/`NaN` entries stay exact |
-| `sigma_lower=`, `sigma_upper=` | asymmetric (two-piece Normal) uncertainties; exclusive with `sigma` |
+| `sigma_lower=`, `sigma_upper=` | asymmetric (two-piece Normal) uncertainties, as in a quoted `x (+sigma_upper, -sigma_lower)`: the true value is taken to lie about `sigma_lower` below to `sigma_upper` above the measurement; exclusive with `sigma` |
 | `censoring=` or `lower=`/`upper=` | per-entry censoring (upper limit, lower limit, interval) |
 | `robust=True` | multivariate Student-t instead of Normal |
 | `error_scale=True` | per-variable rescaling of the quoted uncertainties |
