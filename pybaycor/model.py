@@ -539,6 +539,17 @@ def build_model(
                 observed=value_tensor("obs_values_z"),
             )
 
+        def measurement_scales(idx: tuple[Any, ...]) -> tuple[Any, Any]:
+            # Scales of the measurement below and above the true value. A quoted
+            # x (+sigma_upper, -sigma_lower) says the true value may lie up to about
+            # sigma_upper above x, i.e. the measurement up to sigma_upper *below* the
+            # true value: the two uncertainties swap sides when the distribution is
+            # written for the measurement given the true value.
+            return (
+                scaled(z.sigma_upper[idx], idx[1]),
+                scaled(z.sigma_lower[idx], idx[1]),
+            )
+
         asym_obs = unc & z.is_observed & z.is_asymmetric
         if asym_obs.any():
             idx = np.nonzero(asym_obs)
@@ -547,8 +558,7 @@ def build_model(
                 twopiece_logp(
                     value_tensor("asym_values_z"),
                     theta[idx],
-                    scaled(z.sigma_lower[idx], idx[1]),
-                    scaled(z.sigma_upper[idx], idx[1]),
+                    *measurement_scales(idx),
                 ).sum(),
             )
 
@@ -560,8 +570,7 @@ def build_model(
                 twopiece_logcdf(
                     z.upper[idx],
                     theta[idx],
-                    scaled(z.sigma_lower[idx], idx[1]),
-                    scaled(z.sigma_upper[idx], idx[1]),
+                    *measurement_scales(idx),
                 ).sum(),
             )
 
@@ -573,18 +582,16 @@ def build_model(
                 twopiece_logsf(
                     z.lower[idx],
                     theta[idx],
-                    scaled(z.sigma_lower[idx], idx[1]),
-                    scaled(z.sigma_upper[idx], idx[1]),
+                    *measurement_scales(idx),
                 ).sum(),
             )
 
         iv = unc & z.is_interval
         if iv.any():
             idx = np.nonzero(iv)
-            s_lo = scaled(z.sigma_lower[idx], idx[1])
-            s_hi = scaled(z.sigma_upper[idx], idx[1])
-            lcdf_hi = twopiece_logcdf(z.upper[idx], theta[idx], s_lo, s_hi)
-            lcdf_lo = twopiece_logcdf(z.lower[idx], theta[idx], s_lo, s_hi)
+            s_below, s_above = measurement_scales(idx)
+            lcdf_hi = twopiece_logcdf(z.upper[idx], theta[idx], s_below, s_above)
+            lcdf_lo = twopiece_logcdf(z.lower[idx], theta[idx], s_below, s_above)
             pm.Potential("obs_interval_logp", pm.math.logdiffexp(lcdf_hi, lcdf_lo).sum())
 
     info = ModelInfo(

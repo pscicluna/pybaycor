@@ -660,8 +660,27 @@ class TestCensoredLikelihood:
         point = model.initial_point()
         point["theta_z"] = xdata + rng.normal(scale=0.5, size=xdata.shape)
         got = self._potential(model, "obs_asym_logp", point)
-        expected = twopiece_logp(xdata, point["theta_z"], lo_s, hi_s).eval().sum()
+        # The measurement scatters below the true value with the upper uncertainty.
+        expected = twopiece_logp(xdata, point["theta_z"], hi_s, lo_s).eval().sum()
         assert got == pytest.approx(expected, rel=1e-8)
+
+    def test_asymmetric_uncertainties_follow_the_quoted_convention(self, xdata):
+        # x (+0.6, -0.2): a true value 0.5 above the measurement is far more likely
+        # than one 0.5 below it, and each side is a Normal with the quoted scale.
+        lo_s = np.full(xdata.shape, 0.2)
+        hi_s = np.full(xdata.shape, 0.6)
+        model, _ = build_model(
+            CorrelationData(xdata, sigma_lower=lo_s, sigma_upper=hi_s), standardize=False
+        )
+        point = model.initial_point()
+
+        def logp(offset):
+            point["theta_z"] = xdata + offset
+            return self._potential(model, "obs_asym_logp", point)
+
+        n = xdata.size
+        assert logp(0.5) - logp(0.0) == pytest.approx(-0.5 * n * (0.5 / 0.6) ** 2, rel=1e-8)
+        assert logp(-0.5) - logp(0.0) == pytest.approx(-0.5 * n * (0.5 / 0.2) ** 2, rel=1e-8)
 
     def test_censoring_is_informative(self, xdata):
         # Moving a latent value far above its upper limit must lower the likelihood.
