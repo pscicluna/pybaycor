@@ -65,6 +65,27 @@ def test_smoke_nuts_fit(smoke_fit):
     np.testing.assert_array_equal(sd_vals, 0.0)
 
 
+def test_posterior_predictive_from_nuts_fit(smoke_fit):
+    """Replicate (chain, draw) is a draw from the population of posterior draw (chain, draw)."""
+    post = smoke_fit.trace["posterior"]
+    ppc = smoke_fit.sample_posterior_predictive(random_seed=1)
+    rep = ppc["posterior_predictive"]["obs"]
+    assert rep.shape == (1, 100, 40, 2)  # one replicated data set per posterior draw
+    np.testing.assert_array_equal(rep["chain"].values, post["chain"].values)
+    np.testing.assert_array_equal(rep["draw"].values, post["draw"].values)
+    assert np.isfinite(rep.values).all()
+    assert not ppc["censoring"]["predictive"].values.any()
+    # Whitening every replicate with the mean and covariance of its own posterior draw
+    # gives standard Normal deviates, however short or poorly mixed the chain is.
+    mu = post["mu"].values[0]
+    chol = np.linalg.cholesky(post["cov"].values[0])
+    z = np.linalg.solve(chol[:, None], (rep.values[0] - mu[:, None])[..., None])[..., 0]
+    z = z.reshape(-1, 2)
+    np.testing.assert_allclose(z.mean(axis=0), 0.0, atol=0.08)
+    np.testing.assert_allclose(z.std(axis=0), 1.0, rtol=0.05)
+    assert abs(np.corrcoef(z.T)[0, 1]) < 0.08
+
+
 # --------------------------------------------------------------- (a) exact 2-D
 @pytest.fixture(scope="module")
 def exact_fit():
@@ -195,6 +216,20 @@ def test_exact_censoring_augmented(censored_setup, dropped_fit):
     np.testing.assert_allclose(est[~mask], values[~mask], rtol=1e-10)
     # Using the limits must not be (much) less informative than dropping them.
     assert sd <= 2 * corr_stats(dropped_fit)[1]
+    # Replicated data from the two chains: one data set per posterior draw, in which
+    # only the upper limits can be censored again. They share one limit, the 30%
+    # quantile of the variable, so about 30% of their replicates fall below it.
+    ppc = bc.sample_posterior_predictive(random_seed=6)
+    rep = ppc["posterior_predictive"]["obs"]
+    post = bc.trace["posterior"]
+    assert rep.shape == (post.sizes["chain"], post.sizes["draw"], 80, 2)
+    assert post.sizes["chain"] == 2
+    np.testing.assert_array_equal(rep["draw"].values, post["draw"].values)
+    assert np.isfinite(rep.values).all()
+    censored = ppc["censoring"]["predictive"].values
+    assert not censored[..., ~mask, :].any() and not censored[..., 0].any()
+    assert censored[..., mask, 1].mean() == pytest.approx(0.3, abs=0.1)
+    np.testing.assert_array_equal(rep.values[censored], limits[0])
 
 
 @slow
