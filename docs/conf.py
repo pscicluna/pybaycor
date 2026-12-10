@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.metadata
+import importlib.util
 import shutil
+import sys
 from pathlib import Path
 
 project = "pybaycor"
@@ -44,6 +46,23 @@ _examples_dst = Path(__file__).parent / "examples"
 _examples_dst.mkdir(exist_ok=True)
 for _notebook in _examples_src.glob("*.ipynb"):
     shutil.copy2(_notebook, _examples_dst / _notebook.name)
+
+# -- Model diagram -----------------------------------------------------------
+# The plate diagram on the model page is drawn at build time from its description in
+# scripts/model_diagram.py (git-ignored output), so it cannot fall behind that file;
+# tests/test_model_diagram.py checks the description against the model itself.
+
+
+def _draw_model_diagram() -> None:
+    script = Path(__file__).parent.parent / "scripts" / "model_diagram.py"
+    spec = importlib.util.spec_from_file_location("model_diagram", script)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["model_diagram"] = module  # needed while its dataclass is defined
+    spec.loader.exec_module(module)
+    module.draw(Path(__file__).parent / "_generated" / "model_dag.svg")
+
+
+_draw_model_diagram()
 
 # -- AutoAPI -----------------------------------------------------------------
 autoapi_type = "python"

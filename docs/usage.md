@@ -73,6 +73,9 @@ bc.inferred_values()  # posterior mean and sd of the true values
 bc.null_pvalue(0, 1, n_sim=100)  # parametric-bootstrap p-value (slow)
 ```
 
+How the Bayes factor and the p-value are defined, and how to read them, is explained in
+[the model page](model.md).
+
 `correlation_summary()` has one row per pair, indexed by `"name_i~name_j"`. Its
 interval follows ArviZ's defaults (`rcParams["stats.ci_prob"]` and
 `rcParams["stats.ci_kind"]`, an 89% equal-tailed interval in ArviZ 1), as does

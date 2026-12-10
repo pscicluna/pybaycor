@@ -72,6 +72,8 @@ instance/
 docs/_build/
 # example notebooks copied from examples/ by docs/conf.py
 docs/examples/
+# figures drawn by docs/conf.py at build time
+docs/_generated/
 
 # PyBuilder
 target/

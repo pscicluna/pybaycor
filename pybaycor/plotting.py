@@ -355,7 +355,8 @@ def _draw_panel(
             ax.plot(
                 np.zeros(int(missing_x.sum())),
                 y[missing_x],
-                marker="_",
+                marker=1,  # matplotlib.markers.TICKRIGHT: drawn inwards from the axis
+                markersize=8,
                 linestyle="none",
                 transform=ax.get_yaxis_transform(),
                 color=color_input,
@@ -365,7 +366,8 @@ def _draw_panel(
             ax.plot(
                 x[missing_y],
                 np.zeros(int(missing_y.sum())),
-                marker="|",
+                marker=2,  # matplotlib.markers.TICKUP: drawn inwards from the axis
+                markersize=8,
                 linestyle="none",
                 transform=ax.get_xaxis_transform(),
                 color=color_input,

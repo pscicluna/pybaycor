@@ -1,9 +1,13 @@
-# pybaycor modernisation plan
+# pybaycor roadmap
 
-This document is the plan for bringing pybaycor up to current software-management
-standards and for extending its statistical scope. It records the analysis of the
-`v0.2.0` code base, the decisions taken, what has been implemented on this branch,
-and what remains.
+This document is the development plan for pybaycor. It records where the package
+started, what the 0.3.0 modernisation delivered, and what is planned next, with every
+open issue assigned a place in the plan.
+
+**Status (December 2026).** The modernisation described in sections 1 to 3 is complete
+and was released as 0.3.0 (PyPI, Read the Docs, Zenodo DOI
+[10.5281/zenodo.23523929](https://doi.org/10.5281/zenodo.23523929)). Section 5 lists
+the remaining work by release.
 
 ## 1. Where the package stood (v0.2.0)
 
@@ -44,9 +48,12 @@ pybaycor/
   pybaycor.py        deprecated shim re-exporting the old names
 tests/               pytest unit + (marked) integration tests
 docs/                Sphinx + MyST + AutoAPI
+examples/            worked example notebook and its data
+scripts/             release helpers (changelog extraction, CITATION.cff sync) and the
+                     description of the model diagram in the documentation
 pyproject.toml       hatchling build, ruff, pytest, mypy and pixi configuration
 pixi.lock            reproducible multi-platform environments
-.github/workflows/   lint, test matrix (py3.12/3.13 × linux/macos), docs build
+.github/workflows/   lint, test matrix (py3.12/3.13 × linux/macos), docs build; release
 ```
 
 ### 2.1 Dependency and environment management (pixi)
@@ -71,124 +78,115 @@ pixi.lock            reproducible multi-platform environments
 ### 2.3 Documentation
 
 * Numpy-style docstrings on every public object, rendered by `sphinx-autoapi`.
-* MyST pages: installation, usage, roadmap (this file), changelog.
+* MyST pages: installation, usage, the statistical model, the example notebook,
+  roadmap (this file), changelog.
 * README rewritten around the unified API with migration notes.
 * CI builds the site with warnings as errors and runs the docstring examples as
   doctests; Read the Docs publishes it (<https://pybaycor.readthedocs.io/>) from the locked pixi `docs`
   environment, with `latest` following `main` and one version per release tag.
 
-## 3. Statistical model
+## 3. Statistical model and inference
 
-All classes now share one model family. For observation $i$ and variable $j$ the
-*true* value $\theta_{ij}$ follows a multivariate Normal (or, with `robust=True`,
-multivariate Student-t with $\nu \sim 1 + \mathrm{Exponential}(1/29)$):
+The model, its observation channels (exact, uncertain, asymmetric, censored and
+missing entries), the priors, the inference back-ends and the significance measures
+are described in the documentation:
+<https://pybaycor.readthedocs.io/en/latest/model.html> (`docs/model.md`).
 
-$$\boldsymbol\theta_i \sim \mathcal{MVN}(\boldsymbol\mu, \boldsymbol\Sigma), \qquad
-\boldsymbol\Sigma = \mathrm{diag}(\boldsymbol s)\, \mathbf R\, \mathrm{diag}(\boldsymbol s),
-\qquad \mathbf R \sim \mathrm{LKJ}(\eta = 2).$$
+In brief: the true values follow a multivariate Normal or Student-t whose correlation
+matrix has an LKJ prior; each entry of the data is then, independently, exact, a
+Normal or two-piece Normal measurement, a censoring statement, or missing at random.
+Data are standardised internally, and `fit()` dispatches to NUTS (`pymc`, `nutpie`,
+`numpyro`), variational inference, SMC, Pathfinder or MAP.
 
-The correlation matrix $\mathbf R$ (`chol_corr` in the trace) is the quantity of
-interest. Each entry is then observed through one of the following channels,
-chosen independently per entry from the inputs `sigma`, `censoring`, `lower`,
-`upper`:
+## 4. Issues closed by 0.3.0
 
-| Entry type | Input | Treatment |
-| --- | --- | --- |
-| missing (MAR) | `NaN` in data without censoring bounds | latent true value inferred from the joint model; non-detections must instead be marked censored |
-| exact, observed | `sigma == 0`/NaN, not censored | $\theta_{ij} = x_{ij}$ fixed (no latent parameter) |
-| uncertain, observed | `sigma_ij > 0` | $x_{ij} \sim \mathcal N(\theta_{ij}, \sigma_{ij})$ |
-| uncertain, asymmetric | `sigma_lower=`, `sigma_upper=` | two-piece Normal with scales $\sigma^-_{ij}, \sigma^+_{ij}$ ([#5](https://github.com/pscicluna/pybaycor/issues/5)) |
-| uncertain, censored | limit + `sigma_ij > 0` | $P(x < U) = \Phi\big((U-\theta_{ij})/\sigma_{ij}\big)$ (and the lower-limit / interval analogues) |
-| exact, censored | limit, `sigma == 0` | $\theta_{ij}$ sampled as a latent parameter constrained to the censoring interval (data augmentation) |
-
-Because the treatment is chosen per entry, a data set can freely mix variables with
-and without uncertainties, points with and without uncertainties within a variable,
-heteroscedastic (point-dependent) uncertainties, and arbitrary censoring: upper
-limits, lower limits or interval censoring, with different limits for every point
-and every variable.
-
-Exact and uncensored entries are compiled into the graph as constants, so the
-classical (no-uncertainty) case has the same number of free parameters as before and
-the fully-uncertain case reproduces the Matzke et al. (2017) hierarchical model.
-Where some entries of a row are fixed and others are latent, the joint density is
-evaluated through a `pm.Potential`; the latent parameters carry a proper
-pseudo-prior that the potential cancels exactly, so prior-predictive sampling and SMC
-still work.
-
-### 3.1 Heteroscedasticity
-
-* Measurement errors are heteroscedastic by construction (`sigma` is `(n_points, n_dim)`;
-  a scalar or `(n_dim,)` input is broadcast).
-* `error_scale=True` adds a per-variable multiplicative factor $f_j$ on the quoted
-  uncertainties ($\sigma_{ij} \to f_j \sigma_{ij}$) with a log-normal prior, to absorb
-  globally under- or over-estimated error bars. This is identifiable only when the
-  quoted uncertainties vary from point to point; the docstring says so.
-* An additive per-variable "intrinsic scatter" term is *not* offered: in a pure
-  correlation model it is exactly degenerate with the diagonal of $\boldsymbol\Sigma$.
-  Scatter that depends on a covariate (a location–scale model) changes the question
-  being asked and is left for a future `scale_model` extension (section 6).
-
-### 3.2 Standardisation and priors
-
-Data are standardised internally (per-variable robust location and scale computed
-from the observed, uncensored values), the model is fitted in standardised space
-with scale-free weakly-informative priors ($\mu_j \sim \mathcal N(0, 5)$,
-$s_j \sim \mathrm{HalfCauchy}(2.5)$), and all reported quantities (`mu`, `chol_stds`,
-`cov`, `vals`) are transformed back to the original units. Correlations are invariant
-under this transformation. `standardize=False` with a `priors` dictionary reproduces
-fitting in raw units (the old `mu_prior`/`sigma_prior` arguments still work and
-imply raw units).
-
-## 4. Inference
-
-`fit()` exposes several algorithms through one call; the `method`/`nuts_sampler`
-arguments select them:
-
-| `method` | Backend | Notes |
-| --- | --- | --- |
-| `"nuts"` (default) | `nuts_sampler="pymc"`, `"nutpie"`, `"numpyro"`, `"blackjax"` | `nutpie` (Rust, default when installed) and `numpyro` (JAX) run on CPU, GPU or TPU without code changes; `blackjax` is experimental (see section 6) |
-| `"advi"`, `"fullrank_advi"` | PyMC variational inference | fast approximation; mean-field ADVI is known to underestimate correlations and is flagged as such |
-| `"smc"` | Sequential Monte Carlo | useful for multimodal posteriors and marginal likelihoods |
-| `"pathfinder"` | `pymc-extras` | fast quasi-Newton variational approximation; needs the `extras` extra |
-| `"map"` | optimisation | point estimate for quick checks |
-
-PyTensor 3 compiles the model graph with numba by default; the JAX samplers compile
-to XLA. The package itself contains no backend-specific code, so acceleration is a
-matter of installing the optional extra.
-
-## 5. Open-issue map
-
-| Issue | Status on this branch |
+| Issue | Delivered |
 | --- | --- |
-| #1 unit tests | `tests/test_data.py`, `tests/test_model.py`, `tests/test_stats.py`, `tests/test_api.py` |
-| #2 integration tests | `tests/test_inference.py` recovery tests (marked `slow`) incl. censoring and partial uncertainty |
-| #3 documentation | docstrings (with doctested examples) on all public objects, Sphinx/AutoAPI site published on Read the Docs, rewritten README; worked examples and a model page still to come |
-| #4 plotting | `plotting.py` rewritten: any dimensionality, error bars, censoring arrows, posterior ellipses, corner plots of the correlation coefficients only, every function returns the figure and accepts `ax` |
-| #5 asymmetric errors | two-piece Normal observation channel (`sigma_lower=`/`sigma_upper=`) |
-| #6 p-values | `correlation_summary()` reports $P(\rho>0)$ and the Savage-Dickey Bayes factor for $\rho_{ij}=0$; the parametric-bootstrap p-value from the issue is provided by `null_pvalue()` and is documented as expensive |
-| #9 missing data | unbounded `NaN` entries are latent (MAR), with paired-data identifiability warnings and inferred values in `vals` / `inferred_values()` |
-| #7 PyMC3 → modern stack | PyMC ≥ 6.1 / PyTensor 3 / ArviZ ≥ 1.1 with JAX and nutpie backends |
+| [#1](https://github.com/pscicluna/pybaycor/issues/1) unit tests | `tests/test_data.py`, `tests/test_model.py`, `tests/test_stats.py`, `tests/test_api.py` |
+| [#2](https://github.com/pscicluna/pybaycor/issues/2) integration tests | `tests/test_inference.py` recovery tests (marked `slow`), including censoring, partial uncertainty and missing data |
+| [#4](https://github.com/pscicluna/pybaycor/issues/4) plotting | `plotting.py` rewritten: any dimensionality, error bars, censoring arrows, posterior ellipses, corner plots of the correlation coefficients, every function returns the figure and accepts `ax` |
+| [#5](https://github.com/pscicluna/pybaycor/issues/5) asymmetric errors | two-piece Normal observation channel (`sigma_lower=`/`sigma_upper=`) |
+| [#6](https://github.com/pscicluna/pybaycor/issues/6) p-values | `correlation_summary()` reports $P(\rho>0)$ and the Savage-Dickey Bayes factor for $\rho_{ij}=0$; `null_pvalue()` provides the parametric-bootstrap p-value from the issue |
+| [#7](https://github.com/pscicluna/pybaycor/issues/7) PyMC3 → modern stack | PyMC ≥ 6.1 / PyTensor 3 / ArviZ ≥ 1.1 with JAX and nutpie back-ends |
+| [#9](https://github.com/pscicluna/pybaycor/issues/9) missing data | unbounded `NaN` entries are latent (missing at random), with pairwise identifiability warnings and inferred values in `vals` / `inferred_values()` |
 
-## 6. Remaining work (not on this branch)
+## 5. Remaining work
 
-Each item below is tracked as a GitHub issue so it can be picked up independently.
+Every open issue is listed here once, under the release it is planned for. The
+GitHub milestones `0.3.1` and `0.4.0` hold the same issues; the items under "Later"
+and "Waiting on upstream" have no milestone. Issues
+opened before this document was reorganised refer to "section 6, item N" and to
+"section 3.1" of the earlier version: those items are the entries below, and the old
+section 3 is now the [model page](https://pybaycor.readthedocs.io/en/latest/model.html).
 
+### 0.3.1: documentation and housekeeping
 
-1. **Location–scale extension** ([#8](https://github.com/pscicluna/pybaycor/issues/8)): allow $\boldsymbol\Sigma$ (or the error scale) to
-   depend on a covariate for data whose intrinsic scatter is genuinely heteroscedastic.
-2. **Missing data** ([#9](https://github.com/pscicluna/pybaycor/issues/9)): implemented on this branch (MAR latent imputation); see the issue map above.
-3. **Posterior predictive checks** ([#10](https://github.com/pscicluna/pybaycor/issues/10)): `plot_ppc` using ArviZ's `plot_ppc_*` family once
-   the observed-data group is populated for the mixed exact/latent case.
-4. **Publishing** ([#11](https://github.com/pscicluna/pybaycor/issues/11)): the release workflow (trusted publishing to PyPI from a
-   tag, TestPyPI for pre-release tags, GitHub Release for Zenodo) is in place, see
-   `RELEASING.md`; still to do are the first release with its Zenodo DOI and a
-   conda-forge feedstock.
-5. **Performance** ([#12](https://github.com/pscicluna/pybaycor/issues/12)): for very large `n_points` the per-entry latent parameters make the
-   model high-dimensional; a marginalised (closed-form) likelihood for the Gaussian,
-   uncensored, uncertain case ($x_i \sim \mathcal N(\mu, \Sigma + \mathrm{diag}(\sigma_i^2))$)
-   would remove them entirely.
-6. **Blackjax** ([#13](https://github.com/pscicluna/pybaycor/issues/13)): PyMC 6.3's blackjax wrapper is broken against released blackjax
-   versions (it forwards a `progress_bar` keyword that the NUTS kernel rejects, and
-   its chain-mapping code fails on current JAX). `pybaycor.inference` shims the first
-   problem and turns the second into a descriptive error that points at `numpyro`
-   and `nutpie`. Re-test when PyMC or blackjax ship a fix, then drop the shim.
+No change to the model or to results.
+
+* **Documentation** ([#3](https://github.com/pscicluna/pybaycor/issues/3)): docstrings,
+  the Sphinx site and a worked example shipped with 0.3.0; the model page
+  (`docs/model.md`) completes the issue.
+* **Bayes factor explanation** ([#23](https://github.com/pscicluna/pybaycor/issues/23)):
+  the example notebook and the model page now introduce the Bayes factor as a ratio of
+  marginal likelihoods before deriving the Savage-Dickey form. Whether another measure
+  should be offered alongside it is part of the 0.4.0 work below.
+* **Review follow-ups** ([#18](https://github.com/pscicluna/pybaycor/issues/18)): the
+  small documentation, warning, plotting and test items. The items that change
+  behaviour (all-missing rows, rows that are both censored and missing, initial values
+  with `standardize=False`) stay open in the issue.
+* **Publishing** ([#11](https://github.com/pscicluna/pybaycor/issues/11)): trusted
+  publishing to PyPI, the Zenodo DOI and Read the Docs are in place (see
+  `RELEASING.md`). What remains is a conda-forge feedstock and the matching
+  installation instructions.
+
+### 0.4.0: model checking and performance
+
+* **Posterior predictive checks** ([#10](https://github.com/pscicluna/pybaycor/issues/10)):
+  `sample_posterior_predictive()` and `plot_ppc()`, simulating replicated data through
+  the same measurement and censoring model as the input, and sharing that code with
+  `null_pvalue()`.
+* **Model comparison beyond Savage-Dickey**
+  ([#25](https://github.com/pscicluna/pybaycor/issues/25), raised in
+  [#23](https://github.com/pscicluna/pybaycor/issues/23)): the Savage-Dickey Bayes
+  factor is noisy when zero is far in the tail of the posterior, and it depends
+  directly on the prior density at zero. pybaycor will offer an alternative measure of
+  the evidence for a correlation. Which one is still open: candidates are predictive
+  measures such as LOO or WAIC, a less noisy estimate of the marginal likelihoods, or
+  an interval-based measure. LOO and WAIC need a pointwise log-likelihood per data
+  point, which pybaycor does not store at present. To be established: for which model
+  cases PyMC can compute it directly (rows that enter through a potential have no
+  observed variable to attach it to), and, where there are latent true values, whether
+  the likelihood should be conditional on them or marginalised over them, which give
+  different answers. This overlaps with #10, so the two are designed together.
+* **Marginalised likelihood** ([#12](https://github.com/pscicluna/pybaycor/issues/12)):
+  for Gaussian, uncensored rows with symmetric uncertainties the latent values can be
+  integrated out, $x_i \sim \mathcal N(\mu, \Sigma + \mathrm{diag}(\sigma_i^2))$, which
+  removes the per-entry parameters for large `n_points`. Missing entries can be
+  integrated out in the same way, row by row (see the discussion in the issue and the
+  deferred idea in #18).
+
+### Later
+
+* **Location-scale extension** ([#8](https://github.com/pscicluna/pybaycor/issues/8)):
+  allow $\boldsymbol\Sigma$ (or the error scale) to depend on a covariate, for data
+  whose intrinsic scatter is genuinely heteroscedastic. This changes the question
+  being asked, so it will be an opt-in `scale_model=` option.
+
+### Waiting on upstream
+
+* **Blackjax** ([#13](https://github.com/pscicluna/pybaycor/issues/13)): PyMC 6.3's
+  blackjax wrapper is broken against released blackjax versions (it forwards a
+  `progress_bar` keyword that the NUTS kernel rejects, and its chain-mapping code fails
+  on current JAX). `pybaycor.inference` works around the first problem and turns the
+  second into a descriptive error that points at `numpyro` and `nutpie`. The first
+  problem is reported upstream as
+  [pymc-devs/pymc#8367](https://github.com/pymc-devs/pymc/issues/8367), with a fix
+  proposed in [pymc-devs/pymc#8373](https://github.com/pymc-devs/pymc/pull/8373) that
+  was not yet merged as of PyMC 6.4.0. Re-test when a release contains it, then drop
+  the workaround.
+
+### Not yet tracked
+
+* The `slow` MCMC recovery tests run only locally: CI runs `pytest -m 'not slow'`. A
+  scheduled or manually triggered CI job would catch regressions that only show up in
+  sampling.

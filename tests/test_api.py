@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib
 import sys
+import warnings
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -12,6 +14,7 @@ import pytest
 import xarray as xr
 
 import pybaycor as pbc
+import pybaycor.correlation as correlation_module
 from conftest import make_gaussian_data
 from pybaycor import (
     BayesianCorrelation,
@@ -71,6 +74,14 @@ class TestConstruction:
         np.testing.assert_array_equal(bc.data.values, xy)
         bc = BayesianCorrelation(x=xy[:, 0], y=xy[:, 1], names=["u", "v"])
         assert bc.names == ["u", "v"]
+
+    def test_identifiability_warning_points_at_caller(self):
+        data = np.arange(12.0).reshape(6, 2)
+        data[:4, 1] = np.nan  # only two points have both variables
+        with pytest.warns(UserWarning, match="weakly identified") as record:
+            BayesianCorrelation(data)
+        (warning,) = [w for w in record if "weakly identified" in str(w.message)]
+        assert Path(warning.filename).name == Path(__file__).name
 
     def test_missing_input_raises(self, xy):
         with pytest.raises(ValueError, match="Either data must be given"):
@@ -291,6 +302,39 @@ class TestMapFit:
     def test_summarise_prints(self, map_observed, capsys):
         map_observed.summarise()
         assert "chol_corr" in capsys.readouterr().out
+
+    def test_null_pvalue_preserves_missing_mask(self, monkeypatch):
+        rng = np.random.default_rng(17)
+        data = rng.normal(size=(12, 2))
+        data[[1, 4, 8], 1] = np.nan
+        bc = BayesianCorrelation(data)
+        bc.fit(method="map", progressbar=False)
+
+        original_build_model = correlation_module.build_model
+        simulated_masks = []
+
+        def recording_build_model(input_data, **kwargs):
+            if kwargs.get("mutable_values"):
+                simulated_masks.append(input_data.is_missing.copy())
+            return original_build_model(input_data, **kwargs)
+
+        monkeypatch.setattr(correlation_module, "build_model", recording_build_model)
+        bc.null_pvalue(n_sim=1, method="map", progressbar=False, random_seed=3)
+
+        assert len(simulated_masks) == 1
+        np.testing.assert_array_equal(simulated_masks[0], bc.data.is_missing)
+
+    def test_null_pvalue_does_not_repeat_identifiability_warning(self):
+        rng = np.random.default_rng(23)
+        data = rng.normal(size=(12, 2))
+        data[:10, 1] = np.nan  # only two points have both variables
+        with pytest.warns(UserWarning, match="weakly identified"):
+            bc = BayesianCorrelation(data)
+        bc.fit(method="map", progressbar=False)
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            bc.null_pvalue(n_sim=2, method="map", progressbar=False, random_seed=5)
+        assert not [w for w in record if "weakly identified" in str(w.message)]
 
     def test_summarize_alias(self):
         assert BayesianCorrelation.summarize is BayesianCorrelation.summarise

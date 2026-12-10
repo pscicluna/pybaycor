@@ -568,17 +568,24 @@ class BayesianCorrelation:
             )
             noise = np.abs(rng.normal(size=(n, k)))
             sim = true + np.where(below, -noise * d.sigma_lower, noise * d.sigma_upper)
-            # Keep the censoring pattern of the real data set.
+            # Keep the censoring pattern of the real data set...
             sim = np.where(d.is_censored, d.values, sim)
+            # ...and its missing pattern.
             sim = np.where(d.is_missing, np.nan, sim)
-            sim_data = CorrelationData(
-                sim,
-                sigma_lower=d.sigma_lower,
-                sigma_upper=d.sigma_upper,
-                lower=np.where(np.isfinite(d.lower), d.lower, np.nan),
-                upper=np.where(np.isfinite(d.upper), d.upper, np.nan),
-                names=d.names,
-            )
+            with warnings.catch_warnings():
+                # The real data already raised the pairwise identifiability warning;
+                # do not repeat it for every simulated data set.
+                warnings.filterwarnings(
+                    "ignore", message=".*weakly identified", category=UserWarning
+                )
+                sim_data = CorrelationData(
+                    sim,
+                    sigma_lower=d.sigma_lower,
+                    sigma_upper=d.sigma_upper,
+                    lower=np.where(np.isfinite(d.lower), d.lower, np.nan),
+                    upper=np.where(np.isfinite(d.upper), d.upper, np.nan),
+                    names=d.names,
+                )
             if sim_model is None:
                 # The simulated data sets share the uncertainty and censoring pattern of
                 # the real data, so one model with mutable values serves all of them.
