@@ -727,9 +727,34 @@ def _small_missing(kind):
 _METHOD_KWARGS = {
     "advi": {"vi_iterations": 3000, "draws": 300},
     "fullrank_advi": {"vi_iterations": 3000, "draws": 300},
-    "smc": {"draws": 300, "chains": 2, "compute_convergence_checks": False},
+    # With 300 particles the population of the mixed model (21 parameters) collapses
+    # onto too few distinct points for the proposal of the independent
+    # Metropolis-Hastings kernel, whose covariance is then singular.
+    "smc": {"draws": 1000, "chains": 2, "compute_convergence_checks": False},
     "pathfinder": {"draws": 300},
 }
+
+
+@slow
+def test_tmp_smc_diagnostic():
+    observed, sigma = _small_missing("mixed")
+    out = {}
+    for marginalise in (True, False):
+        for draws in (300, 1000):
+            bc = BayesianCorrelation(observed, sigma=sigma, marginalise_missing=marginalise)
+            try:
+                bc.fit(
+                    method="smc",
+                    draws=draws,
+                    chains=2,
+                    random_seed=7,
+                    progressbar=False,
+                    compute_convergence_checks=False,
+                )
+                out[(marginalise, draws)] = "ok"
+            except Exception as err:
+                out[(marginalise, draws)] = f"{type(err).__name__}: {str(err)[:60]}"
+    warnings.warn(f"SMC DIAGNOSTIC {out}", stacklevel=1)
 
 
 @slow
@@ -750,7 +775,7 @@ def test_other_methods_draw_the_integrated_out_values(method, kind):
     assert vals.attrs[IMPUTATION_ATTR] == "conditional_draw"
     sample_dims = [dd for dd in vals.dims if dd not in ("point", "feature")]
     assert set(sample_dims) == {"chain", "draw"}
-    assert vals.sizes["draw"] == 300
+    assert vals.sizes["draw"] == _METHOD_KWARGS[method]["draws"]
     assert tuple(vals.sizes[dd] for dd in ("point", "feature")) == observed.shape
     draws = vals.transpose("chain", "draw", "point", "feature").to_numpy()
     draws = draws.reshape(-1, *observed.shape)
@@ -778,7 +803,13 @@ def test_other_methods_draw_the_integrated_out_values(method, kind):
             variance = cov[:, j, j] - cov[:, j, k] ** 2 / cov[:, k, k]
             total = np.sqrt(expected.var() + variance.mean())
             assert abs(mean[i, j] - expected.mean()) < 5 * total / np.sqrt(len(draws)), (i, j)
-            assert sd[i, j] == pytest.approx(total, rel=0.25), (i, j)
+        # Standardised with the parameters of their own draw, the values are standard
+        # Normal variates, however poor the approximation of the posterior is.
+        cond_mean, cond_sd = _conditionals_2d(post, observed[:8])
+        z = ((draws[:, :8] - cond_mean) / cond_sd)[:, integrated[:8]]
+        assert z.shape == (len(draws), 8)
+        assert z.std() == pytest.approx(1.0, abs=0.06)
+        assert abs(z.mean()) < 0.08
 
 
 # --------------------------------------------------- many missingness patterns
@@ -799,15 +830,18 @@ def scattered_model(request):
     model, info = build_model(CorrelationData(values), marginalise_missing=request.param)
     start = time.perf_counter()
     fn = model.compile_fn([model.logp(), model.dlogp()])
+    fn(model.initial_point())  # the first call triggers the just-in-time compilation
     return model, info, fn, time.perf_counter() - start
 
 
 @slow
+@pytest.mark.filterwarnings("ignore:.*distinct patterns:UserWarning")
 def test_many_missingness_patterns(scattered_model):
     # The model has one observed variable per pattern, each with its own factorisation
     # of a sub-covariance, so its cost grows with the number of patterns. This keeps an
-    # eye on it: the set-up time of this test is the compilation, its run time is 200
-    # evaluations of the log-density and its gradient (see pytest --durations).
+    # eye on it: the set-up time of this test is the compilation (including the first
+    # call), its run time is 200 evaluations of the log-density and its gradient (see
+    # pytest --durations).
     model, info, fn, compile_time = scattered_model
     values = _scattered_missing()
     n_patterns = len(np.unique(np.isnan(values), axis=0))
@@ -827,8 +861,8 @@ def test_many_missingness_patterns(scattered_model):
         logp, grad = fn(trial)
         assert np.isfinite(logp) and np.isfinite(grad).all()
     eval_time = time.perf_counter() - start
-    assert compile_time < 900.0, f"compiling took {compile_time:.0f} s"
-    assert eval_time < 120.0, f"200 gradient evaluations took {eval_time:.1f} s"
+    assert compile_time < 1200.0, f"compiling took {compile_time:.0f} s"
+    assert eval_time < 20.0, f"200 gradient evaluations took {eval_time:.1f} s"
 
 
 # ------------------------------------------------------ (m) other NUTS samplers

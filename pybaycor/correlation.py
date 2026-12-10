@@ -558,16 +558,19 @@ class BayesianCorrelation:
         stat_fn = {"mean": np.mean, "median": np.median}[statistic]
         observed = float(stat_fn(np.abs(self.correlation(i, j))))
 
-        null_model, _ = build_model(
-            self.data,
-            robust=self.robust,
-            priors=self.priors,
-            error_scale=self.error_scale,
-            standardize=self.standardize,
-            transform=self.info.transform,
-            independent=True,
-            marginalise_missing=self.marginalise_missing,
-        )
+        with warnings.catch_warnings():
+            # Already raised when the model of this object was built.
+            warnings.filterwarnings("ignore", message=".*distinct patterns", category=UserWarning)
+            null_model, _ = build_model(
+                self.data,
+                robust=self.robust,
+                priors=self.priors,
+                error_scale=self.error_scale,
+                standardize=self.standardize,
+                transform=self.info.transform,
+                independent=True,
+                marginalise_missing=self.marginalise_missing,
+            )
         null_idata, _ = fit_model(
             null_model,
             method=method,
@@ -612,7 +615,11 @@ class BayesianCorrelation:
             with warnings.catch_warnings():
                 # The real data already raised the warnings about its missing pattern;
                 # do not repeat them for every simulated data set.
-                for pattern in (".*weakly identified", ".*every variable missing"):
+                for pattern in (
+                    ".*weakly identified",
+                    ".*every variable missing",
+                    ".*distinct patterns",
+                ):
                     warnings.filterwarnings("ignore", message=pattern, category=UserWarning)
                 sim_data = CorrelationData(
                     sim,
@@ -622,21 +629,21 @@ class BayesianCorrelation:
                     upper=np.where(np.isfinite(d.upper), d.upper, np.nan),
                     names=d.names,
                 )
-            if sim_model is None:
-                # The simulated data sets share the uncertainty and censoring pattern of
-                # the real data, so one model with mutable values serves all of them.
-                sim_model, sim_info = build_model(
-                    sim_data,
-                    robust=self.robust,
-                    priors=self.priors,
-                    error_scale=self.error_scale,
-                    standardize=self.standardize,
-                    transform=self.info.transform,
-                    mutable_values=True,
-                    marginalise_missing=self.marginalise_missing,
-                )
-            else:
-                set_model_values(sim_model, sim_info, sim_data)
+                if sim_model is None:
+                    # The simulated data sets share the uncertainty and censoring pattern
+                    # of the real data, so one model with mutable values serves all.
+                    sim_model, sim_info = build_model(
+                        sim_data,
+                        robust=self.robust,
+                        priors=self.priors,
+                        error_scale=self.error_scale,
+                        standardize=self.standardize,
+                        transform=self.info.transform,
+                        mutable_values=True,
+                        marginalise_missing=self.marginalise_missing,
+                    )
+                else:
+                    set_model_values(sim_model, sim_info, sim_data)
             sim_idata, _ = fit_model(
                 sim_model,
                 method=method,

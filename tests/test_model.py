@@ -1135,6 +1135,21 @@ class TestPatternGroupCoordinates:
         assert coords == {"point_010": [2], "point_101": [1], "point_110": [3]}
         assert list(model.coords["feature_101"]) == ["x0", "x2"]
 
+    def test_many_patterns_are_reported(self):
+        # One observed variable per pattern: compiling many of them takes long.
+        rng = np.random.default_rng(0)
+        values = rng.normal(size=(200, 8))
+        values[rng.uniform(size=values.shape) < 0.15] = np.nan
+        cd = CorrelationData(values)
+        small = CorrelationData(_missing_3d())
+        with pytest.warns(UserWarning, match=r"have \d+ distinct patterns of missing entries"):
+            model, _ = build_model(cd)
+        assert len(model.observed_RVs) > 30
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            build_model(cd, marginalise_missing=False)
+            build_model(small)
+
     def test_all_uncertain_data_keep_the_latent_structure(self):
         # No entry is exact: the classic hierarchical model, in which an empty row is
         # sampled like the others (as in pybaycor 0.3), whatever marginalise_missing is.

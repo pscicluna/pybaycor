@@ -56,9 +56,9 @@ fly and warn.
 
 The number of ``obs_marginal_*`` variables is the number of distinct missingness
 patterns among the integrated-out rows, at most ``2**n_dim - 1``. Each has its own
-factorisation of a sub-matrix of the covariance, so the size of the model graph, its
-compilation time and the cost of a gradient evaluation grow linearly with the number of
-patterns (and not with the number of rows that share a pattern).
+factorisation of a sub-matrix of the covariance, so the size of the model graph and the
+time to compile it grow with the number of patterns (and not with the number of rows
+that share a pattern); see ``marginalise_missing`` in :func:`build_model` for numbers.
 """
 
 from __future__ import annotations
@@ -107,6 +107,10 @@ _BUILT: weakref.WeakKeyDictionary[pm.Model, tuple[CorrelationData, ModelInfo]] =
     weakref.WeakKeyDictionary()
 )
 _PACKAGE_DIR = os.path.dirname(__file__) + os.sep
+
+# build_model warns when the integrated-out rows have more distinct missingness
+# patterns than this: every pattern adds an observed variable to compile.
+_MANY_PATTERNS = 30
 
 #: Default hyper-parameters, expressed in *standardised* units (see
 #: :class:`~pybaycor.data.Standardisation`). Keys:
@@ -686,11 +690,14 @@ def build_model(
 
         The model gets one observed variable per distinct missingness pattern of the
         integrated-out rows (at most ``2**n_dim - 1``), each with its own factorisation
-        of a sub-matrix of the covariance. Graph size, compilation time and the cost of
-        a gradient evaluation therefore grow linearly with the number of patterns. With
-        many variables and scattered missing entries (tens of patterns) the model takes
-        correspondingly longer to compile, and ``marginalise_missing=False``, whose
-        graph does not grow with the number of patterns, can be the faster choice.
+        of a sub-matrix of the covariance. The size of the graph and the time to
+        compile it therefore grow with the number of patterns, not with the number of
+        rows: for 200 points in 8 variables with 15% of the entries missing (51
+        patterns), compiling the log-density and its gradient took about 4.5 minutes on
+        a CI machine, against seconds with ``marginalise_missing=False`` (whose graph
+        does not depend on the patterns, but which samples 239 more parameters); an
+        evaluation of the compiled gradient takes well under a millisecond per pattern.
+        A warning is issued for more than 30 patterns.
 
     Returns
     -------
@@ -950,7 +957,19 @@ def build_model(
             # entries. When nothing else is latent, the complete rows are simply the
             # pattern without missing entries.
             direct = np.ones(n, dtype=bool) if case == "marginal" else marginal
-            for rows, obs, mis in _pattern_groups(~z.is_missing, np.nonzero(direct)[0]):
+            groups = _pattern_groups(~z.is_missing, np.nonzero(direct)[0])
+            if len(groups) > _MANY_PATTERNS:
+                warnings.warn(
+                    f"The rows whose missing entries are integrated out have {len(groups)} "
+                    "distinct patterns of missing entries, and the model has one observed "
+                    "variable for each. Compiling it takes time in proportion (minutes for "
+                    "about 50 patterns of 8 variables); once compiled it is fast. "
+                    "marginalise_missing=False gives a model that compiles in seconds but "
+                    "samples one parameter per missing entry.",
+                    UserWarning,
+                    skip_file_prefixes=(_PACKAGE_DIR,),
+                )
+            for rows, obs, mis in groups:
                 if obs.size == 0:
                     # Nothing observed: no density, and the expected value is the mean.
                     reported = pt.set_subtensor(reported[rows], mu_z)
