@@ -84,7 +84,13 @@ These need maintainer access to the PyPI, TestPyPI, GitHub and Zenodo accounts.
    - after the first Zenodo release, add the *concept* DOI (the one that always
      resolves to the latest version) to `CITATION.cff` (`doi:`) and a DOI badge to the
      README;
-   - start the next changelog section, `## [0.3.1] - unreleased` (or `0.4.0`).
+   - start the next changelog section, `## [0.3.1] - unreleased` (or `0.4.0`);
+   - **conda-forge**: within a few hours of the PyPI upload a bot opens a version-bump
+     pull request on <https://github.com/conda-forge/pybaycor-feedstock>. It updates
+     the version and the checksum only. If the release changed the dependencies or the
+     minimum Python version, edit `recipe/recipe.yaml` in that pull request to match
+     `pyproject.toml`. Merge it once its checks pass; the conda package follows
+     shortly afterwards.
 
 ## If something goes wrong
 

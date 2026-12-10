@@ -18,8 +18,9 @@ Documentation and housekeeping; the model and its results are unchanged.
   the last item outstanding under the documentation issue
   ([#3](https://github.com/pscicluna/pybaycor/issues/3)).
 
-- Installation from conda-forge (`conda install -c conda-forge pybaycor`), documented
-  in the README and the installation page
+- pybaycor is available from conda-forge, from version 0.3.0 on
+  (`conda install -c conda-forge pybaycor`); the README and the installation page
+  describe it
   ([#11](https://github.com/pscicluna/pybaycor/issues/11)).
 
 ### Changed

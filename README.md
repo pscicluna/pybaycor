@@ -49,7 +49,8 @@ conda install -c conda-forge pybaycor nutpie    # with an optional sampler (see 
 ```
 
 conda packages have no extras, so the optional back-ends are installed by name:
-`nutpie`, `numpyro` (which brings JAX), `pymc-extras` for Pathfinder.
+`nutpie`, `numpyro` (which brings JAX), `pymc-extras` for Pathfinder. conda-forge has
+no JAX build for Windows; there, install `jax` and `numpyro` with pip.
 
 To develop, or to get a fully reproducible environment, use [pixi](https://pixi.sh):
 
