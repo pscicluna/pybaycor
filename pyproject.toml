@@ -85,6 +85,9 @@ ignore = ["D105", "D107", "D203", "D213", "RUF012"]
 "tests/**" = ["D"]
 "docs/**" = ["D"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["pybaycor"]
+
 [tool.ruff.lint.pydocstyle]
 convention = "numpy"
 

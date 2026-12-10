@@ -12,6 +12,7 @@ import pytest
 import xarray as xr
 
 import pybaycor as pbc
+import pybaycor.correlation as correlation_module
 from conftest import make_gaussian_data
 from pybaycor import (
     BayesianCorrelation,
@@ -291,6 +292,27 @@ class TestMapFit:
     def test_summarise_prints(self, map_observed, capsys):
         map_observed.summarise()
         assert "chol_corr" in capsys.readouterr().out
+
+    def test_null_pvalue_preserves_missing_mask(self, monkeypatch):
+        rng = np.random.default_rng(17)
+        data = rng.normal(size=(12, 2))
+        data[[1, 4, 8], 1] = np.nan
+        bc = BayesianCorrelation(data)
+        bc.fit(method="map", progressbar=False)
+
+        original_build_model = correlation_module.build_model
+        simulated_masks = []
+
+        def recording_build_model(input_data, **kwargs):
+            if kwargs.get("mutable_values"):
+                simulated_masks.append(input_data.is_missing.copy())
+            return original_build_model(input_data, **kwargs)
+
+        monkeypatch.setattr(correlation_module, "build_model", recording_build_model)
+        bc.null_pvalue(n_sim=1, method="map", progressbar=False, random_seed=3)
+
+        assert len(simulated_masks) == 1
+        np.testing.assert_array_equal(simulated_masks[0], bc.data.is_missing)
 
     def test_summarize_alias(self):
         assert BayesianCorrelation.summarize is BayesianCorrelation.summarise

@@ -26,7 +26,9 @@ Variables stored in the trace
     Multiplicative factor on the quoted uncertainties (only with ``error_scale=True``).
 ``vals``
     The inferred *true* values of every entry in data units
-    (``dims=("point", "feature")``; only when the model has latent values).
+    (``dims=("point", "feature")``; only when the model has latent values). This
+    includes the filled-in values of missing (``NaN``) entries, which are inferred
+    under a missing-at-random assumption.
 """
 
 from __future__ import annotations
@@ -88,8 +90,9 @@ class ModelInfo:
     priors : dict
         The hyper-parameters actually used.
     pattern : dict or None
-        For models built with ``mutable_values=True``: the uncertainties and censoring
-        of the original data (in data units), which any replacement data must match.
+        For models built with ``mutable_values=True``: the uncertainties, censoring
+        and missing-entry pattern of the original data (in data units), which any
+        replacement data must match.
     """
 
     transform: Standardisation

@@ -87,10 +87,12 @@ flattened samples of one coefficient.
 bc = pbc.BayesianCorrelation(data, sigma=sigma)  # sigma: (n_points, n_dim), scalar or (n_dim,)
 ```
 
-Entries of `sigma` that are `0` or `NaN` denote exact measurements (zero uncertainty); unlike `sigma`, a `NaN` in `data` with no censoring bounds represents a missing observation. Thus a variable without
-uncertainties is simply a column of zeros, and a data set where only some points have
-error bars needs no special treatment. A 1-D `sigma` always means one value per
-variable (when the data have as many points as variables a 2-D array is required).
+Entries of `sigma` that are `0` or `NaN` denote exact measurements (zero uncertainty).
+Thus a variable without uncertainties is simply a column of zeros, and a data set
+where only some points have error bars needs no special treatment. (A `NaN` in `data`
+itself means something different: a missing observation, see below.) A 1-D `sigma`
+always means one value per variable (when the data have as many points as variables a
+2-D array is required).
 Asymmetric uncertainties use a two-piece Normal error model:
 
 ```python
@@ -105,10 +107,6 @@ arrays, `BayesianCorrelation(x=x, y=y, x_err=..., y_err=...)` or
 If the quoted error bars may be globally under- or over-estimated, `error_scale=True`
 infers a correction factor per variable (identifiable only when the quoted
 uncertainties vary from point to point).
-
-### Missing data
-
-A `NaN` in `data` with no censoring bounds is treated as **missing at random** (MAR): its true value is inferred as a latent variable, and the filled-in values are available in the posterior `vals` and through `inferred_values()` after fitting. This assumption is important: **non-detections are censored measurements, not missing-at-random values**. Specify their limits using `censoring=` or `lower=`/`upper=`; leaving them as plain `NaN` will impute them and can bias the inferred correlation coefficient.
 
 ### Censored data
 
@@ -138,6 +136,16 @@ measurement would fall below (above, between) the limit(s); a censored entry wit
 The inferred true values of all latent entries are available as `bc.inferred_values()`
 and as the trace variable `vals`.
 
+### Missing data
+
+A `NaN` in `data` with no censoring bounds is treated as **missing at random** (MAR):
+its true value is inferred as a latent variable, and the filled-in values are
+available in the posterior `vals` and through `inferred_values()` after fitting. This
+assumption is important: **non-detections are censored measurements, not
+missing-at-random values**. Specify their limits using `censoring=` or
+`lower=`/`upper=` as above; leaving them as plain `NaN` will impute them and can bias
+the inferred correlation coefficient.
+
 ### Inference options
 
 ```python
@@ -158,8 +166,12 @@ reported quantities are transformed back to data units.
 `correlation_summary()` reports `prob_positive`, the posterior probability that the
 correlation exceeds zero, and `bf10`, the Savage-Dickey Bayes factor for a non-zero
 correlation. Its interval is ArviZ's default, an 89% equal-tailed interval; pass e.g.
-`correlation_summary(ci_prob=0.95, ci_kind="hdi")` for another. A parametric-bootstrap p-value (refit under the null of no correlation,
-simulate, refit) is available through `bc.null_pvalue()`; it is expensive.
+`correlation_summary(ci_prob=0.95, ci_kind="hdi")` for another. A parametric-bootstrap
+p-value (refit under the null of no correlation, simulate, refit) is available through
+`bc.null_pvalue()`; it is expensive. The
+[model page](https://pybaycor.readthedocs.io/en/latest/model.html) of the documentation
+defines these measures and explains how the Savage-Dickey form relates to the usual
+ratio of marginal likelihoods.
 
 ## Example notebook
 
@@ -192,8 +204,11 @@ $\mathcal{MVT}_\nu(\boldsymbol\mu, \boldsymbol\Sigma)$ with
 $\boldsymbol\Sigma = \mathrm{diag}(\boldsymbol s)\,\mathbf R\,\mathrm{diag}(\boldsymbol s)$,
 $\mathbf R \sim \mathrm{LKJ}(\eta=2)$, $\nu \sim 1 + \mathrm{Exponential}(1/29)$.
 Each observed entry is then either equal to its true value, a Normal (or two-piece
-Normal) measurement around it, or a censoring statement about it. See `ROADMAP.md`
-for the full description and the development plan.
+Normal) measurement around it, a censoring statement about it, or missing. See the
+[model page](https://pybaycor.readthedocs.io/en/latest/model.html) of the documentation
+for the full description, and
+[ROADMAP.md](https://github.com/pscicluna/pybaycor/blob/main/ROADMAP.md) for the
+development plan.
 
 ## Citing pybaycor
 

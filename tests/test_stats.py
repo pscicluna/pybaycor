@@ -7,14 +7,15 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+from scipy import stats as sps
+from scipy.integrate import quad
+
 from pybaycor.stats import (
     bayes_factor,
     correlation_samples,
     correlation_summary,
     lkj_marginal_density,
 )
-from scipy import stats as sps
-from scipy.integrate import quad
 
 
 # -------------------------------------------------------------------- LKJ prior

@@ -6,11 +6,11 @@ import numpy as np
 import pymc as pm
 import pytensor
 import pytest
-from pybaycor.model import ModelInfo, twopiece_logcdf, twopiece_logp, twopiece_logsf
 from scipy import stats as sps
 
 from conftest import eval_at_point, free_rv_names, make_gaussian_data
 from pybaycor import DEFAULT_PRIORS, CorrelationData, Standardisation, build_model
+from pybaycor.model import ModelInfo, twopiece_logcdf, twopiece_logp, twopiece_logsf
 
 N = 20
 

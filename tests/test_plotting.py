@@ -79,20 +79,28 @@ def test_plot_data_colour_applies_to_error_bars_and_arrows(fitted_3d):
     plt.close(fig)
 
 
+# Only two rows have both coordinates, which triggers the identifiability warning.
+@pytest.mark.filterwarnings("ignore:.*weakly identified:UserWarning")
 def test_missing_coordinates_have_axis_rugs():
+    from pybaycor import CorrelationData, Standardisation
     from pybaycor.model import ModelInfo
     from pybaycor.plotting import _draw_panel, _PosteriorSummary
-
-    from pybaycor import CorrelationData, Standardisation
 
     values = np.array([[np.nan, 0.5], [0.6, np.nan], [1.0, 1.2], [1.5, 1.0]])
     sigma = np.zeros(values.shape)
     sigma[2, 0] = 0.1
     data = CorrelationData(values, sigma=sigma)
     summary = _PosteriorSummary(
-        np.zeros(2), np.eye(2), np.nan_to_num(values), np.zeros_like(values), None, None
+        mu=np.zeros(2),
+        cov=np.eye(2),
+        vals_mean=np.nan_to_num(values),
+        vals_sd=np.zeros_like(values),
+        mu_draws=None,
+        cov_draws=None,
     )
-    info = ModelInfo(Standardisation.identity(2), False, False, "augmented")
+    info = ModelInfo(
+        transform=Standardisation.identity(2), robust=False, error_scale=False, case="augmented"
+    )
     fig, ax = plt.subplots()
     _draw_panel(
         ax,

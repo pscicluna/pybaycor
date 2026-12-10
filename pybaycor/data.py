@@ -17,6 +17,7 @@ may be observed or censored (upper limit, lower limit or interval).
 from __future__ import annotations
 
 import itertools
+import os
 import warnings
 from dataclasses import dataclass, field
 from typing import Any
@@ -411,7 +412,9 @@ class CorrelationData:
                     f"{paired} points; their correlation is weakly identified "
                     "(missing at random assumed)",
                     UserWarning,
-                    stacklevel=2,
+                    # Attribute the warning to the caller's code, also when the data
+                    # arrive through BayesianCorrelation.
+                    skip_file_prefixes=(os.path.dirname(__file__),),
                 )
 
     # ------------------------------------------------------------------ properties

@@ -6,6 +6,30 @@ All notable changes to pybaycor are documented here. The format follows
 
 ## [0.3.1] - unreleased
 
+Documentation and housekeeping; the model and its results are unchanged.
+
+### Added
+
+- A documentation page on the statistical model (`docs/model.md`): the population
+  model, the observation channels, the priors, and the significance measures. With it
+  the documentation issue ([#3](https://github.com/pscicluna/pybaycor/issues/3)) is
+  complete.
+
+### Changed
+
+- The example notebook and the documentation introduce the Bayes factor as a ratio of
+  marginal likelihoods before deriving the Savage-Dickey density ratio from it
+  ([#23](https://github.com/pscicluna/pybaycor/issues/23)).
+- `ROADMAP.md` now reflects the 0.3.0 release and assigns every open issue to a planned
+  release; the model description moved to the documentation.
+- The warning about weakly identified variable pairs points at the calling code, also
+  when the data are passed through `BayesianCorrelation`, and `null_pvalue()` no longer
+  repeats it for every simulated data set
+  ([#18](https://github.com/pscicluna/pybaycor/issues/18)).
+- The axis rugs that mark missing coordinates in `plot_data` are larger and no longer
+  clipped by the axes ([#18](https://github.com/pscicluna/pybaycor/issues/18)).
+- README: the "Missing data" section follows "Censored data", which it refers to.
+
 ## [0.3.0] - 2026-10-21
 
 A ground-up modernisation. See [ROADMAP.md](https://github.com/pscicluna/pybaycor/blob/main/ROADMAP.md)

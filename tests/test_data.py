@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
+
 from pybaycor.data import (
     INTERVAL,
     LOWER_LIMIT,
@@ -350,6 +353,8 @@ class TestCensoring:
         assert cd.is_upper_limit[0, 0]
         assert cd.is_uncertain[0, 0]
 
+    # The x1/x2 pair is weakly identified too; only the x0/x1 warning is checked.
+    @pytest.mark.filterwarnings("ignore:.*weakly identified:UserWarning")
     def test_few_non_missing_entries_warn(self, x):
         xx = x.copy()
         xx[:-2, 1] = np.nan
@@ -358,6 +363,37 @@ class TestCensoring:
         assert cd.n_missing == x.shape[0] - 2
         assert f"{x.shape[0] - 2} missing" in cd.describe()
         assert np.isfinite(Standardisation.from_data(cd).loc).all()
+
+    def test_fully_missing_variable_raises(self):
+        data = np.array([[1.0, np.nan], [2.0, np.nan], [3.0, np.nan]])
+        with pytest.raises(ValueError, match="x1 has no non-missing entries"):
+            CorrelationData(data)
+
+    def test_disjoint_observations_warn_pairwise(self):
+        data = np.array([[1.0, np.nan], [2.0, np.nan], [np.nan, 3.0], [np.nan, 4.0]])
+        with pytest.warns(UserWarning, match="both present in only 0 points"):
+            CorrelationData(data)
+
+    def test_complete_data_does_not_warn(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            CorrelationData(np.arange(12.0).reshape(6, 2))
+
+    def test_few_missing_entries_do_not_warn(self, x):
+        xx = x.copy()
+        xx[0, 0] = xx[3, 1] = xx[7, 2] = np.nan
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            cd = CorrelationData(xx)
+        assert cd.n_missing == 3
+
+    def test_negative_sigma_on_missing_entry_raises(self, x):
+        xx = x.copy()
+        xx[2, 1] = np.nan
+        sigma = np.zeros(x.shape)
+        sigma[2, 1] = -0.1
+        with pytest.raises(ValueError, match="must be non-negative"):
+            CorrelationData(xx, sigma=sigma)
 
     def test_inf_in_observed_entry_raises(self, x):
         xx = x.copy()
