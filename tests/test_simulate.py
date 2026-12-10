@@ -1,4 +1,7 @@
-"""Tests of the replicated-data simulation in :mod:`pybaycor._simulate` (NumPy only)."""
+"""Tests of the replicated-data simulation in :mod:`pybaycor._simulate`.
+
+No test here fits a model: the one test of ``null_pvalue`` replaces the fits.
+"""
 
 from __future__ import annotations
 
@@ -6,8 +9,10 @@ import warnings
 
 import numpy as np
 import pytest
+import xarray as xr
 
-from pybaycor import CorrelationData
+import pybaycor.correlation as correlation_module
+from pybaycor import BayesianCorrelation, CorrelationData
 from pybaycor._simulate import simulate_data, simulate_values
 
 
@@ -69,9 +74,7 @@ def test_null_path_reproduces_the_original_random_stream(nu):
 
 def test_simulated_data_keeps_the_pattern():
     d = mixed_data()
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        sim = simulate_data(d, np.zeros(3), np.random.default_rng(1), stds=np.ones(3))
+    sim = simulate_data(d, np.zeros(3), np.random.default_rng(1), stds=np.ones(3))
     for key in ("sigma_lower", "sigma_upper", "censoring", "lower", "upper", "is_missing"):
         np.testing.assert_array_equal(getattr(sim, key), getattr(d, key))
     assert sim.names == d.names
@@ -79,6 +82,20 @@ def test_simulated_data_keeps_the_pattern():
     observed = d.is_observed
     assert np.isfinite(sim.values[observed]).all()
     assert not np.array_equal(sim.values[observed], d.values[observed])
+
+
+def test_simulated_data_do_not_repeat_the_missing_pattern_warnings():
+    values = np.random.default_rng(23).normal(size=(12, 2))
+    values[:10, 1] = np.nan  # only two points have both variables
+    values[0, 0] = np.nan  # and one point has neither
+    with pytest.warns(UserWarning) as creation:
+        d = CorrelationData(values, sigma=0.1)
+    messages = " ".join(str(w.message) for w in creation)
+    assert "weakly identified" in messages and "every variable missing" in messages
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sim = simulate_data(d, np.zeros(2), np.random.default_rng(1), stds=np.ones(2))
+    np.testing.assert_array_equal(sim.is_missing, d.is_missing)
 
 
 def test_simulate_values_fills_every_entry():
@@ -148,7 +165,89 @@ def test_invalid_scale_arguments(kwargs, match):
         simulate_values(d, np.zeros(3), np.random.default_rng(0), **kwargs)
 
 
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+@pytest.mark.parametrize("which", ["mu", "stds", "cov"])
+def test_non_finite_parameters_are_rejected(which, bad):
+    # numpy.linalg.cholesky returns NaN for a NaN matrix instead of raising, so without
+    # the check the result would be a data set of NaN.
+    d = mixed_data()
+    mu = np.zeros(3)
+    kwargs = {"cov": np.eye(3)} if which == "cov" else {"stds": np.ones(3)}
+    if which == "mu":
+        mu[1] = bad
+    elif which == "stds":
+        kwargs["stds"][2] = bad
+    else:
+        kwargs["cov"][0, 0] = bad
+    with pytest.raises(ValueError, match=f"{which} must be finite"):
+        simulate_values(d, mu, np.random.default_rng(0), **kwargs)
+
+
 def test_invalid_mean_shape():
     d = mixed_data()
     with pytest.raises(ValueError, match="mu must have shape"):
         simulate_values(d, np.zeros(2), np.random.default_rng(0), stds=np.ones(3))
+
+
+def test_null_pvalue_simulates_from_the_null_posterior(monkeypatch):
+    """``null_pvalue`` passes the mean, scales and ``nu`` of one null draw to the simulator.
+
+    The fits are replaced, so the test follows the random stream of the method: the
+    seed of the null fit, then per simulation the index of the posterior draw, the data
+    set and the seed of its fit. A swapped or dropped argument in the call of the
+    simulator changes the simulated data.
+    """
+    d = mixed_data()
+    bc = BayesianCorrelation(d, robust=True)
+    n_chain, n_draw, k = 2, 3, d.n_dim
+    sample = np.arange(n_chain * n_draw, dtype=float).reshape(n_chain, n_draw)
+    # Every posterior draw and every variable has its own mean and scale.
+    mu = 100.0 * sample[..., None] + 10.0 * np.arange(k)
+    sd = 1.0 + 0.1 * sample[..., None] + 0.01 * np.arange(k)
+    nu = 3.0 + sample
+    dims = ("chain", "draw", "feature")
+    null_posterior = xr.DataTree.from_dict(
+        {"posterior": xr.Dataset({"mu": (dims, mu), "chol_stds": (dims, sd), "nu": (dims[:2], nu)})}
+    )
+    bc.trace = null_posterior  # only has to exist: the statistics are replaced below
+
+    seeds: list[int] = []
+    simulated: list[np.ndarray] = []
+    built: list[dict] = []
+
+    def fake_fit_model(model, **kwargs):
+        seeds.append(kwargs["random_seed"])
+        return null_posterior, None
+
+    def fake_build_model(data, **kwargs):
+        built.append(kwargs)
+        if kwargs.get("mutable_values"):
+            simulated.append(data.values.copy())
+        return object(), bc.info
+
+    def fake_set_model_values(model, info, data):
+        simulated.append(data.values.copy())
+
+    monkeypatch.setattr(correlation_module, "fit_model", fake_fit_model)
+    monkeypatch.setattr(correlation_module, "build_model", fake_build_model)
+    monkeypatch.setattr(correlation_module, "set_model_values", fake_set_model_values)
+    monkeypatch.setattr(correlation_module, "correlation_samples", lambda *a: np.array([0.3]))
+
+    n_sim = 4
+    pvalue, stats = bc.null_pvalue(n_sim=n_sim, random_seed=11, return_null_distribution=True)
+
+    rng = np.random.default_rng(11)
+    expected_seeds = [int(rng.integers(2**31))]
+    mu_s, sd_s, nu_s = mu.reshape(-1, k), sd.reshape(-1, k), nu.ravel()
+    picked = []
+    for sim in simulated:
+        idx = int(rng.integers(n_chain * n_draw))
+        picked.append(idx)
+        expected = reference_null_simulation(d, mu_s[idx], sd_s[idx], nu_s[idx], rng)
+        np.testing.assert_array_equal(sim, expected)
+        expected_seeds.append(int(rng.integers(2**31)))
+    assert len(simulated) == n_sim
+    assert len(set(picked)) > 1  # more than one posterior draw was used
+    assert seeds == expected_seeds
+    assert built[0].get("independent") is True  # the null model
+    assert pvalue == 1.0 and stats.shape == (n_sim,)

@@ -78,6 +78,11 @@ def simulate_values(
         Simulated measurements. Every entry has a finite value, including those that
         are censored or missing in ``data``.
 
+    Raises
+    ------
+    ValueError
+        If ``mu``, ``stds`` or ``cov`` has the wrong shape or a non-finite entry.
+
     Notes
     -----
     The random numbers are consumed in a fixed order: the standard Normal deviates of
@@ -102,15 +107,23 @@ def simulate_values(
     mu = np.asarray(mu, dtype=float)
     if mu.shape != (k,):
         raise ValueError(f"mu must have shape ({k},); got {mu.shape}")
+    # A non-finite parameter (a diverged or failed fit) would give a data set of NaN
+    # without any error: numpy.linalg.cholesky does not raise on NaN.
+    if not np.isfinite(mu).all():
+        raise ValueError("mu must be finite")
     if stds is not None:
         stds = np.asarray(stds, dtype=float)
         if stds.shape != (k,):
             raise ValueError(f"stds must have shape ({k},); got {stds.shape}")
+        if not np.isfinite(stds).all():
+            raise ValueError("stds must be finite")
         true = rng.normal(size=(n, k)) * stds + mu
     else:
         cov = np.asarray(cov, dtype=float)
         if cov.shape != (k, k):
             raise ValueError(f"cov must have shape ({k}, {k}); got {cov.shape}")
+        if not np.isfinite(cov).all():
+            raise ValueError("cov must be finite")
         true = rng.normal(size=(n, k)) @ _cholesky(cov).T + mu
     if nu is not None:
         # A multivariate Student-t is a Normal whose deviation from the mean is scaled,
