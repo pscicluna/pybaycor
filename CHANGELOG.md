@@ -11,9 +11,9 @@ Documentation and housekeeping; the model and its results are unchanged.
 ### Added
 
 - A documentation page on the statistical model (`docs/model.md`): the population
-  model, the observation channels, the priors, and the significance measures. With it
-  the documentation issue ([#3](https://github.com/pscicluna/pybaycor/issues/3)) is
-  complete.
+  model, the observation channels, the priors, and the significance measures. This was
+  the last item outstanding under the documentation issue
+  ([#3](https://github.com/pscicluna/pybaycor/issues/3)).
 
 ### Changed
 
@@ -26,8 +26,9 @@ Documentation and housekeeping; the model and its results are unchanged.
   when the data are passed through `BayesianCorrelation`, and `null_pvalue()` no longer
   repeats it for every simulated data set
   ([#18](https://github.com/pscicluna/pybaycor/issues/18)).
-- The axis rugs that mark missing coordinates in `plot_data` are larger and no longer
-  clipped by the axes ([#18](https://github.com/pscicluna/pybaycor/issues/18)).
+- The axis rugs that mark missing coordinates in `plot_data` are larger and drawn
+  inwards from the axis, so they are no longer cut in half by the edge of the panel
+  ([#18](https://github.com/pscicluna/pybaycor/issues/18)).
 - README: the "Missing data" section follows "Censored data", which it refers to.
 
 ## [0.3.0] - 2026-10-21

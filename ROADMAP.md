@@ -48,9 +48,11 @@ pybaycor/
   pybaycor.py        deprecated shim re-exporting the old names
 tests/               pytest unit + (marked) integration tests
 docs/                Sphinx + MyST + AutoAPI
+examples/            worked example notebook and its data
+scripts/             release helpers (changelog extraction, CITATION.cff sync)
 pyproject.toml       hatchling build, ruff, pytest, mypy and pixi configuration
 pixi.lock            reproducible multi-platform environments
-.github/workflows/   lint, test matrix (py3.12/3.13 × linux/macos), docs build
+.github/workflows/   lint, test matrix (py3.12/3.13 × linux/macos), docs build; release
 ```
 
 ### 2.1 Dependency and environment management (pixi)
@@ -109,7 +111,10 @@ Data are standardised internally, and `fit()` dispatches to NUTS (`pymc`, `nutpi
 
 ## 5. Remaining work
 
-Every open issue is listed here once, under the release it is planned for.
+Every open issue is listed here once, under the release it is planned for. Issues
+opened before this document was reorganised refer to "section 6, item N" and to
+"section 3.1" of the earlier version: those items are the entries below, and the old
+section 3 is now the [model page](https://pybaycor.readthedocs.io/en/latest/model.html).
 
 ### 0.3.1: documentation and housekeeping
 
@@ -140,10 +145,13 @@ No change to the model or to results.
 * **Model comparison beyond Savage-Dickey** (raised in
   [#23](https://github.com/pscicluna/pybaycor/issues/23)): the Savage-Dickey estimate
   is noisy when zero is far in the tail of the posterior. Predictive measures such as
-  LOO or WAIC need a pointwise log-likelihood per data point, which the model does not
-  yet record because censored, asymmetric and mixed rows enter through potentials.
-  This is the same gap that #10 has to close, so the two should be designed together.
-  Open question: whether to offer such a measure, and which.
+  LOO or WAIC need a pointwise log-likelihood per data point. pybaycor does not store
+  one at present. To be established: for which model cases PyMC can compute it
+  directly (rows that enter through a potential have no observed variable to attach it
+  to), and, where there are latent true values, whether the likelihood should be
+  conditional on them or marginalised over them, which give different answers. This
+  overlaps with #10, so the two should be designed together. Open question: whether to
+  offer such a measure, and which.
 * **Marginalised likelihood** ([#12](https://github.com/pscicluna/pybaycor/issues/12)):
   for Gaussian, uncensored rows with symmetric uncertainties the latent values can be
   integrated out, $x_i \sim \mathcal N(\mu, \Sigma + \mathrm{diag}(\sigma_i^2))$, which

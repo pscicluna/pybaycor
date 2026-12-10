@@ -116,7 +116,12 @@ def test_missing_coordinates_have_axis_rugs():
         color_fitted="blue",
         scatter_kwargs={},
     )
-    assert {"missing x", "missing y"} <= {line.get_label() for line in ax.lines}
+    rugs = {line.get_label(): line for line in ax.lines}
+    assert {"missing x", "missing y"} <= set(rugs)
+    # Tick markers that point into the panel, so the edge of the axes does not cut them.
+    assert rugs["missing x"].get_marker() == 1  # TICKRIGHT, on the y axis
+    assert rugs["missing y"].get_marker() == 2  # TICKUP, on the x axis
+    assert all(rugs[label].get_clip_on() for label in ("missing x", "missing y"))
     for collection in ax.collections:
         if isinstance(collection, LineCollection):
             assert all(np.isfinite(segment).all() for segment in collection.get_segments())

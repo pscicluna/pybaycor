@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib
 import sys
+import warnings
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -72,6 +74,14 @@ class TestConstruction:
         np.testing.assert_array_equal(bc.data.values, xy)
         bc = BayesianCorrelation(x=xy[:, 0], y=xy[:, 1], names=["u", "v"])
         assert bc.names == ["u", "v"]
+
+    def test_identifiability_warning_points_at_caller(self):
+        data = np.arange(12.0).reshape(6, 2)
+        data[:4, 1] = np.nan  # only two points have both variables
+        with pytest.warns(UserWarning, match="weakly identified") as record:
+            BayesianCorrelation(data)
+        (warning,) = [w for w in record if "weakly identified" in str(w.message)]
+        assert Path(warning.filename).name == Path(__file__).name
 
     def test_missing_input_raises(self, xy):
         with pytest.raises(ValueError, match="Either data must be given"):
@@ -313,6 +323,18 @@ class TestMapFit:
 
         assert len(simulated_masks) == 1
         np.testing.assert_array_equal(simulated_masks[0], bc.data.is_missing)
+
+    def test_null_pvalue_does_not_repeat_identifiability_warning(self):
+        rng = np.random.default_rng(23)
+        data = rng.normal(size=(12, 2))
+        data[:10, 1] = np.nan  # only two points have both variables
+        with pytest.warns(UserWarning, match="weakly identified"):
+            bc = BayesianCorrelation(data)
+        bc.fit(method="map", progressbar=False)
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            bc.null_pvalue(n_sim=2, method="map", progressbar=False, random_seed=5)
+        assert not [w for w in record if "weakly identified" in str(w.message)]
 
     def test_summarize_alias(self):
         assert BayesianCorrelation.summarize is BayesianCorrelation.summarise

@@ -165,12 +165,23 @@ In practice:
 
 ### Parametric-bootstrap p-value
 
-`null_pvalue()` gives a frequentist-style check that does not depend on the prior
-density at zero. The model is refitted with the correlation fixed at zero, synthetic
-data sets with the same size, uncertainties, censoring and missing pattern are drawn
-from that fit, each is refitted with the full model, and the p-value is the fraction
-of simulated data sets whose posterior $|\rho|$ is at least as large as the observed
-one. It costs `n_sim` complete fits.
+`null_pvalue()` gives a frequentist-style check in which the prior density at zero
+does not appear explicitly. The model is refitted with *all* correlations fixed at
+zero (independent variables), synthetic data sets with the same size, uncertainties,
+censoring and missing pattern are drawn from that fit, and each is refitted with the
+full model. With $k$ of the $n_\mathrm{sim}$ simulated data sets giving a posterior
+mean (or median) of $|\rho|$ at least as large as the observed one, the p-value is
+$(k + 1)/(n_\mathrm{sim} + 1)$. It costs `n_sim` complete fits.
+
+Two points to keep in mind when comparing it with the Bayes factor:
+
+* **A different null for more than two variables.** The Bayes factor tests one
+  coefficient against zero and leaves the other correlations free. The p-value tests
+  the chosen pair against a null in which no variables are correlated at all. For two
+  variables the two nulls coincide.
+* **The priors still matter.** The test statistic is a posterior summary, so it
+  depends on the priors of the full model, although much less directly than the Bayes
+  factor does.
 
 ## References
 

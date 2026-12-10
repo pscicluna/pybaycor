@@ -414,7 +414,7 @@ class CorrelationData:
                     UserWarning,
                     # Attribute the warning to the caller's code, also when the data
                     # arrive through BayesianCorrelation.
-                    skip_file_prefixes=(os.path.dirname(__file__),),
+                    skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
                 )
 
     # ------------------------------------------------------------------ properties
