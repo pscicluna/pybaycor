@@ -6,6 +6,7 @@ backwards compatibility with pybaycor ≤ 0.2 and only pre-set its options.
 
 from __future__ import annotations
 
+import operator
 import warnings
 from typing import Any
 
@@ -14,7 +15,7 @@ import pandas as pd
 import xarray as xr
 from numpy.typing import ArrayLike
 
-from ._simulate import simulate_data
+from ._simulate import apply_pattern, recorded_values, simulate_data, simulate_values
 from .data import CorrelationData, Standardisation
 from .inference import Method, NutsSampler, fit_model
 from .model import ModelInfo, build_model, set_model_values
@@ -475,6 +476,193 @@ class BayesianCorrelation:
         vals = idata["posterior"]["vals"]
         dims = [dd for dd in ("chain", "draw") if dd in vals.dims]
         return vals.mean(dims).to_numpy(), vals.std(dims).to_numpy()
+
+    # ------------------------------------------------------------------ model checking
+    def sample_posterior_predictive(
+        self,
+        draws: int | None = None,
+        *,
+        random_seed: int | np.random.Generator | None = None,
+        recensor: bool = True,
+    ) -> xr.DataTree:
+        """Simulate replicated data sets from the posterior, in the units of the data.
+
+        Each replicated data set is drawn from one posterior draw of the population
+        parameters (``mu``, ``cov`` and, where present, ``nu`` and ``error_scale``):
+        new true values for every data point from the multivariate Normal or
+        Student-t, then the measurement model of the input, entry by entry. The
+        simulation does not use the PyMC model, so it works in the same way for every
+        model structure (``info.case``), including the entries whose likelihood is a
+        potential.
+
+        Entry by entry, a replicated data set is built as follows:
+
+        * an exact entry is the new true value;
+        * an uncertain entry is the new true value plus two-piece Normal noise with
+          the entry's quoted uncertainties (times the error-scale factor, if inferred);
+        * an entry that is censored in the input is simulated in the same way and then
+          compared with the limits of that entry. Inside the censoring interval it is
+          censored again; outside, it is a measurement and keeps the simulated value.
+          Entries that are measured in the input have no known limit and are never
+          censored;
+        * an entry that is missing in the input is missing (``NaN``).
+
+        A censored entry is recorded by one number, in the replicated data sets and in
+        the ``observed_data`` group alike, so that the two are compared like for like:
+        an upper limit by its limit (``data.upper``) and a lower limit by its limit
+        (``data.lower``), also where the input stores another value for the entry (a
+        value of 5 given with ``upper=3`` is recorded as 3). An interval-censored entry
+        has two limits; it is recorded by the value the input stores for it, which is
+        the value given with the entry or, when none was given, its upper bound.
+
+        Parameters
+        ----------
+        draws : int, optional
+            Number of replicated data sets. By default there is one per posterior
+            draw, with the ``chain`` and ``draw`` coordinates of the posterior; see
+            the Notes for what that costs. Otherwise that many posterior draws are
+            picked at random (with replacement only when ``draws`` exceeds the number
+            available, as for a MAP fit) and the result has a single chain.
+        random_seed : int or numpy.random.Generator, optional
+            Seed, or a generator to draw from.
+        recensor : bool, default True
+            Compare the censored entries with their limits, as described above. With
+            ``False`` they keep their simulated values, which shows what the model
+            predicts behind the limits; such values are not comparable with the
+            stored limits of the input.
+
+        Returns
+        -------
+        xarray.DataTree
+            A new tree (the trace is not modified) with three groups:
+
+            * ``posterior_predictive``: the variable ``obs`` with dims
+              ``(chain, draw, point, feature)``, the replicated data sets;
+            * ``observed_data``: the variable ``obs`` with dims ``(point, feature)``,
+              the input as it is recorded for the comparison. This is the value of a
+              measured entry, the number described above for a censored entry (the
+              limit of an upper or a lower limit, not the value stored with it) and
+              ``NaN`` for a missing entry;
+            * ``censoring``: boolean masks of the censored entries, ``predictive``
+              with dims ``(chain, draw, point, feature)`` for the replicated data sets
+              and ``observed`` with dims ``(point, feature)`` for the input.
+
+            The groups have the names ArviZ uses, but the tree is not meant to be
+            passed to the ``arviz.plot_ppc_*`` functions as it is: they would pool
+            all variables, whatever their units, into one distribution, and they do
+            not accept the ``NaN`` of missing entries. Select one variable and drop
+            its missing entries first.
+
+        Raises
+        ------
+        ValueError
+            If ``draws`` is not a positive integer (a Python or NumPy integer, or a
+            zero-dimensional integer array; not a bool, a float or a string), or if a
+            posterior draw has non-finite population parameters.
+
+        Notes
+        -----
+        The replicated data sets are new data points from the population, not new
+        measurements of the inferred true values ``vals``. They check the population
+        model and the measurement model together.
+
+        The result holds one float and one boolean per entry of every replicated data
+        set, that is ``9 * n_rep * n_points * n_dim`` bytes: about 180 MB for the
+        4000 draws of a default fit of 1000 points in 5 variables. The time grows in
+        proportion as well (one pass over the data per replicated data set). A few
+        hundred replicated data sets are enough for most checks, so pass ``draws``
+        for large data sets or long chains.
+
+        Because only the entries that are censored in the input can be censored in a
+        replicated data set, the input has the largest possible number of censored
+        entries. That number is therefore not a valid check, and with many censored
+        entries the replicated data contain somewhat more values beyond the limits
+        than the input does.
+
+        Examples
+        --------
+        >>> import numpy as np, pybaycor as pbc
+        >>> rng = np.random.default_rng(0)
+        >>> data = rng.multivariate_normal([0, 0], [[1, 0.6], [0.6, 1]], size=50)
+        >>> bc = pbc.BayesianCorrelation(data)
+        >>> idata = bc.fit(draws=500, tune=500)  # doctest: +SKIP
+        >>> ppc = bc.sample_posterior_predictive(draws=200, random_seed=1)  # doctest: +SKIP
+        >>> ppc["posterior_predictive"]["obs"].shape  # doctest: +SKIP
+        (1, 200, 50, 2)
+        """
+        post = self._require_fit()["posterior"].to_dataset()
+        if draws is not None:
+            # Anything that is an integer by operator.index, which leaves out floats
+            # (int(1.9) would silently give 1) and strings. bool is a subclass of int
+            # and is left out explicitly.
+            given = draws
+            try:
+                if isinstance(draws, (bool, np.bool_)):
+                    raise TypeError
+                draws = operator.index(draws)
+            except TypeError:
+                raise ValueError(f"draws must be a positive integer; got {given!r}") from None
+            if draws < 1:
+                raise ValueError(f"draws must be a positive integer; got {given!r}")
+        rng = np.random.default_rng(random_seed)
+        sample_dims = [dd for dd in ("chain", "draw") if dd in post["mu"].dims]
+
+        def stacked(name: str, *dims: str) -> np.ndarray:
+            return post[name].stack(sample=sample_dims).transpose("sample", *dims).to_numpy()
+
+        mu_s = stacked("mu", "feature")
+        cov_s = stacked("cov", "feature", "feature2")
+        nu_s = stacked("nu") if "nu" in post else None
+        scale_s = stacked("error_scale", "feature") if "error_scale" in post else None
+        n_samp = mu_s.shape[0]
+
+        if draws is None:
+            index = np.arange(n_samp)
+            n_chain = int(post.sizes.get("chain", 1))
+            chain = post["chain"].to_numpy() if "chain" in post.coords else np.arange(n_chain)
+            draw = (
+                post["draw"].to_numpy() if "draw" in post.coords else np.arange(n_samp // n_chain)
+            )
+        else:
+            index = rng.choice(n_samp, size=draws, replace=draws > n_samp)
+            chain = np.arange(1)
+            draw = np.arange(draws)
+
+        d = self.data
+        values = np.empty((index.size, *d.shape))
+        censored = np.empty((index.size, *d.shape), dtype=bool)
+        for s, idx in enumerate(index):
+            sim = simulate_values(
+                d,
+                mu_s[idx],
+                rng,
+                cov=cov_s[idx],
+                nu=None if nu_s is None else float(nu_s[idx]),
+                error_scale=None if scale_s is None else scale_s[idx],
+            )
+            values[s], censored[s] = apply_pattern(d, sim, recensor=recensor)
+
+        shape = (chain.size, draw.size, *d.shape)
+        point = {"point": np.arange(d.n_points), "feature": list(d.names)}
+        sample = {"chain": chain, "draw": draw, **point}
+        predictive_dims = ("chain", "draw", "point", "feature")
+        return xr.DataTree.from_dict(
+            {
+                "posterior_predictive": xr.Dataset(
+                    {"obs": (predictive_dims, values.reshape(shape))}, coords=sample
+                ),
+                "observed_data": xr.Dataset(
+                    {"obs": (("point", "feature"), recorded_values(d))}, coords=point
+                ),
+                "censoring": xr.Dataset(
+                    {
+                        "predictive": (predictive_dims, censored.reshape(shape)),
+                        "observed": (("point", "feature"), d.is_censored.copy()),
+                    },
+                    coords=sample,
+                ),
+            }
+        )
 
     # ------------------------------------------------------------------ p-values
     def null_pvalue(

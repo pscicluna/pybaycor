@@ -71,6 +71,7 @@ bc.correlation(0, 1)  # posterior samples of one coefficient
 bc.bayes_factor(0, 1)  # Savage-Dickey BF10 against rho = 0
 bc.inferred_values()  # posterior mean and sd of the true values
 bc.null_pvalue(0, 1, n_sim=100)  # parametric-bootstrap p-value (slow)
+bc.sample_posterior_predictive()  # replicated data sets, see below
 ```
 
 How the Bayes factor and the p-value are defined, and how to read them, is explained in
@@ -91,6 +92,69 @@ bc.plot_trace(plotfile="trace.png")
 ```
 
 All plotting methods return the matplotlib figure and accept `show=True`.
+
+## Posterior predictive checks
+
+A posterior predictive check asks whether data simulated from the fitted model look
+like the data that were fitted. `sample_posterior_predictive()` simulates replicated
+data sets in the units of the data:
+
+```python
+ppc = bc.sample_posterior_predictive(draws=200, random_seed=1)
+ppc["posterior_predictive"]["obs"]  # dims: chain, draw, point, feature
+ppc["observed_data"][
+    "obs"
+]  # the input as recorded (a limit for a one-sided limit); dims: point, feature
+```
+
+Without `draws` there is one replicated data set per posterior draw, which for a
+default fit of a large data set is a large array (4000 draws of 1000 points in 5
+variables take about 180 MB) and takes correspondingly long. A few hundred replicated
+data sets are enough for most checks.
+
+Each replicated data set uses one posterior draw of `mu`, `cov` and, where present,
+`nu` and `error_scale`. New true values are drawn for every data point from the
+multivariate Normal or Student-t, and each entry then goes through the measurement
+model of the corresponding entry of the input:
+
+| Entry of the input | Entry of a replicated data set |
+| --- | --- |
+| exact | the new true value |
+| uncertain | the new true value plus two-piece Normal noise with the quoted uncertainties (times the error-scale factor, if inferred) |
+| upper or lower limit | simulated as above, then compared with the limit of that entry: beyond the limit (below an upper limit, above a lower limit) it is censored again and recorded as the limit; otherwise it is a measurement with the simulated value |
+| interval | simulated as above, then compared with the two bounds: between them it is censored again and recorded as the value the input stores for the entry (the value given with it or, when none was given, its upper bound); otherwise it is a measurement with the simulated value |
+| missing | missing (`NaN`) |
+
+The result is a new `xarray.DataTree`; the trace is not changed. The simulation is
+the same for every model structure, because it does not depend on how the likelihood
+is written in the PyMC model. The groups have the names ArviZ uses, but the tree is
+not meant for `arviz.plot_ppc_dist` and its relatives as it is: they would pool all
+variables, whatever their units, into one distribution, and they do not accept the
+`NaN` of missing entries.
+
+Three points to keep in mind:
+
+* The replicated data are new data points from the population, not new measurements
+  of the inferred true values `vals`. The check therefore covers the population model
+  and the measurement model together.
+* A censored entry is recorded by one number, in `observed_data` and in the
+  replicated data alike, so the two are compared like for like: an upper or a lower
+  limit by its limit (also where the input stores another value for the entry, such
+  as a value of 5 given with `upper=3`), an interval by the stored value. The group
+  `censoring` holds the masks: `ppc["censoring"]["predictive"]` for the replicated
+  data sets and
+  `ppc["censoring"]["observed"]` for the input. With `recensor=False` the censored
+  entries keep their simulated values instead, which shows what the model predicts
+  behind the limits.
+* Only entries that are censored in the input have a known limit, so only those can
+  be censored in a replicated data set; an entry that was measured stays a
+  measurement, whatever its simulated value. The input therefore has the largest
+  number of censored entries that a replicated data set can have, and **the number
+  of censored entries is not a valid check**: it will always look extreme. For the
+  same reason, where many entries are censored the replicated data contain somewhat
+  more values above upper limits (and below lower limits) than the input does. A
+  check that is free of this effect would need the limit that applied to every entry,
+  including the measured ones, which the input does not contain.
 
 ## Censoring conventions
 

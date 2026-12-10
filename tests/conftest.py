@@ -6,6 +6,7 @@ import os
 
 import numpy as np
 import pytest
+import xarray as xr
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 
@@ -147,3 +148,37 @@ def eval_at_point(model, names, point=None):
 
 def free_rv_names(model) -> set[str]:
     return {rv.name for rv in model.free_RVs}
+
+
+# ------------------------------------------------------------ posteriors without a fit
+def posterior_tree(mu, cov, *, nu=None, error_scale=None, n_chain=1, n_draw=1):
+    """A posterior with the given population parameters repeated over chains and draws."""
+    mu = np.asarray(mu, dtype=float)
+    k = mu.size
+    shape = (n_chain, n_draw)
+    dims = ("chain", "draw")
+    variables = {
+        "mu": ((*dims, "feature"), np.broadcast_to(mu, (*shape, k)).copy()),
+        "cov": (
+            (*dims, "feature", "feature2"),
+            np.broadcast_to(np.asarray(cov, dtype=float), (*shape, k, k)).copy(),
+        ),
+    }
+    if nu is not None:
+        variables["nu"] = (dims, np.full(shape, float(nu)))
+    if error_scale is not None:
+        variables["error_scale"] = (
+            (*dims, "feature"),
+            np.broadcast_to(np.asarray(error_scale, dtype=float), (*shape, k)).copy(),
+        )
+    coords = {"chain": np.arange(n_chain), "draw": np.arange(n_draw)}
+    return xr.DataTree.from_dict({"posterior": xr.Dataset(variables, coords=coords)})
+
+
+def unfitted(data, trace, **kwargs):
+    """A ``BayesianCorrelation`` whose posterior is ``trace`` (no fit is run)."""
+    from pybaycor import BayesianCorrelation
+
+    bc = BayesianCorrelation(data, **kwargs)
+    bc.trace = trace
+    return bc
