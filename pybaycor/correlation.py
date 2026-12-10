@@ -550,8 +550,8 @@ class BayesianCorrelation:
             The groups have the names ArviZ uses, but the tree is not meant to be
             passed to the ``arviz.plot_ppc_*`` functions as it is: they would pool
             all variables, whatever their units, into one distribution, and they do
-            not accept the ``NaN`` of missing entries. Select one variable and drop
-            its missing entries first.
+            not accept the ``NaN`` of missing entries. :meth:`plot_ppc` splits the
+            variables, drops the missing entries and calls those functions.
 
         Raises
         ------
@@ -660,6 +660,9 @@ class BayesianCorrelation:
                         "observed": (("point", "feature"), d.is_censored.copy()),
                     },
                     coords=sample,
+                    # plot_ppc reads this to tell recensor=False from "no entry was
+                    # censored again by chance".
+                    attrs={"recensor": int(bool(recensor))},
                 ),
             }
         )
@@ -884,6 +887,106 @@ class BayesianCorrelation:
             plotfile=plotfile,
             show=show,
             **kwargs,
+        )
+
+    def plot_ppc(
+        self,
+        kind: str | None = None,
+        *,
+        var_names: list[str] | None = None,
+        draws: int | None = None,
+        random_seed: int | np.random.Generator | None = None,
+        ppc: xr.DataTree | None = None,
+        plotfile: str | None = None,
+        show: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        """Posterior predictive check of each variable.
+
+        Compares replicated data sets from :meth:`sample_posterior_predictive` with
+        the input, one panel per variable: by default the distribution of each
+        variable in a number of replicated data sets and in the input, and with
+        ``kind="pit"`` the uniformity of the probability integral transform (PIT).
+        Missing entries are left out. A censored entry is recorded by one number, in
+        the input and in the replicated data alike (a limit for upper and lower
+        limits, the stored value for an interval).
+
+        The distribution panels are not a valid check for a variable with censored
+        entries, and a warning says so: only the entries that are censored in the
+        input can be censored in a replicated data set, so for a correct model the
+        input has a peak at the limits that the replicated data sets lack. The PIT
+        check remains valid for such variables.
+
+        Parameters
+        ----------
+        kind : {"kde", "hist", "ecdf", "dot", "auto", "pit"}, optional
+            ``"pit"`` draws the PIT check. The others draw the distributions, as
+            kernel density estimates, histograms, empirical distribution functions or
+            quantile dot plots; ``"auto"`` leaves the choice to ArviZ (an empirical
+            distribution function for fewer than 100 entries, a kernel density
+            estimate otherwise), and so does omitting ``kind`` unless ArviZ's
+            ``rcParams["plot.density_kind"]`` was changed. Upper and lower case are
+            not distinguished.
+        var_names : str or list of str, optional
+            Names of the data variables to show; all of them by default.
+        draws : int, optional
+            Number of replicated data sets to simulate. By default this is the number
+            that is drawn for the distributions (``num_samples``, 50 unless given)
+            and 500 for the PIT check. Each uses a posterior draw picked at random;
+            posterior draws are used more than once only if the fit has fewer than
+            that (a single one for ``method="map"``), and for the distributions of a
+            fit with between 2 and ``num_samples`` draws there is one replicated data
+            set per draw instead.
+        random_seed : int or numpy.random.Generator, optional
+            Seed of the simulation.
+        ppc : xarray.DataTree, optional
+            Replicated data sets from an earlier call of
+            :meth:`sample_posterior_predictive`, to use instead of simulating new
+            ones; ``draws`` and ``random_seed`` are then ignored.
+        plotfile : str, optional
+            Save the figure to this file.
+        show : bool, default False
+            Call :func:`matplotlib.pyplot.show`.
+        **kwargs
+            Passed to :func:`pybaycor.plotting.plot_ppc`, e.g. ``num_samples`` for
+            the distributions.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+
+        See Also
+        --------
+        pybaycor.plotting.plot_ppc : The errors and warnings, and a note on the PIT.
+
+        Examples
+        --------
+        >>> import numpy as np, pybaycor as pbc
+        >>> rng = np.random.default_rng(0)
+        >>> data = rng.multivariate_normal([0, 0], [[1, 0.6], [0.6, 1]], size=50)
+        >>> bc = pbc.BayesianCorrelation(data)
+        >>> idata = bc.fit(draws=500, tune=500)  # doctest: +SKIP
+        >>> fig = bc.plot_ppc(random_seed=1)  # doctest: +SKIP
+        >>> fig = bc.plot_ppc("pit", random_seed=1)  # doctest: +SKIP
+        """
+        from . import plotting
+
+        post = self._require_fit()["posterior"]
+        # Fail on a wrong kind or num_samples before simulating anything.
+        kind, num_samples = plotting._ppc_options(kind, kwargs)
+        if ppc is None:
+            if draws is None:
+                if num_samples is None:  # the PIT check
+                    draws = plotting.PPC_PIT_DRAWS
+                else:
+                    sizes = [post.sizes[dd] for dd in ("chain", "draw") if dd in post.sizes]
+                    n_post = int(np.prod(sizes))
+                    # No more than is drawn. A point estimate is replicated num_samples
+                    # times, instead of giving a single faint curve.
+                    draws = num_samples if n_post == 1 else min(num_samples, n_post)
+            ppc = self.sample_posterior_predictive(draws=draws, random_seed=random_seed)
+        return plotting.plot_ppc(
+            ppc, kind, var_names=var_names, plotfile=plotfile, show=show, **kwargs
         )
 
 

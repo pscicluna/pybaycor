@@ -89,6 +89,7 @@ another interval.
 bc.plot_data(n_ellipses=30, plotfile="data.png")
 bc.plot_corner(plotfile="corner.png")
 bc.plot_trace(plotfile="trace.png")
+bc.plot_ppc(plotfile="ppc.png")  # posterior predictive check, see below
 ```
 
 All plotting methods return the matplotlib figure and accept `show=True`.
@@ -155,6 +156,67 @@ Three points to keep in mind:
   more values above upper limits (and below lower limits) than the input does. A
   check that is free of this effect would need the limit that applied to every entry,
   including the measured ones, which the input does not contain.
+
+### Plotting the check
+
+`plot_ppc()` simulates replicated data sets and compares them with the input, one
+panel per variable:
+
+```python
+bc.plot_ppc(random_seed=1)  # distribution of each variable: replicated vs. input
+bc.plot_ppc("ecdf", var_names=["log L"])  # as empirical distribution functions
+bc.plot_ppc("pit", random_seed=1)  # probability integral transform
+```
+
+* By default each panel overlays the distribution of one variable in 50 replicated
+  data sets (change with `num_samples=`) and in the input. `kind` selects the
+  representation: `"kde"`, `"hist"`, `"ecdf"` or `"dot"`. The default is ArviZ's
+  `"auto"`: an empirical distribution function for a variable with fewer than 100
+  entries and a kernel density estimate otherwise. For a variable **without censored
+  entries**, the input looks like one more replicated data set if the model describes
+  the data.
+* For a variable **with censored entries** the distribution panel is not a valid
+  check, and `plot_ppc()` warns. An entry that was measured in the input is
+  replicated freely, also beyond the limits, whereas the censored entries of the
+  input sit at their limits. Even for a correct model the input therefore has a peak
+  at the limits that the replicated data sets lack, and they have a tail beyond the
+  limits that the input cannot have. Use the PIT check for such variables.
+* `"pit"` computes, for every entry, the fraction of replicated values that lie below
+  the observed one (the probability integral transform). Replicated values equal to
+  the observed one, which occur for censored entries recorded at their limit, count
+  with a random weight between 0 and 1, and ArviZ smooths the values in the tails.
+  For a model that describes the data the PIT values are uniform between 0 and 1,
+  also for variables with censored entries; the panel shows the difference between
+  their empirical distribution and the uniform one, which should stay close to zero,
+  and ArviZ annotates it with the p-value of a test of uniformity.
+
+The panels are drawn by ArviZ's `plot_ppc_dist` and `plot_ppc_pit`, which receive any
+further keyword arguments. Missing entries are left out, and a censored entry is
+recorded by one number in the input and in the replicated data alike, as described
+above. To reuse one simulation for several figures, pass it in:
+`bc.plot_ppc("pit", ppc=ppc)`.
+
+Without `draws=`, `plot_ppc()` simulates as many replicated data sets as it draws for
+the distributions (50, or `num_samples`) and 500 for the PIT check, each from a
+posterior draw picked at random. This also holds for a fit with a single draw
+(`method="map"`): the data sets are then all simulated from the point estimate, so
+they show the scatter of the data but not the uncertainty of the parameters. The PIT
+check warns below 100 replicated data sets: a PIT value is known in steps of one over
+their number, and with a few tens of them ArviZ's test of uniformity rejects a
+correct model.
+
+ArviZ's `coverage=True` option of the PIT check is not recommended here. It replaces
+each PIT value `p` by `2 * abs(p - 0.5)`; an entry with exactly half of an even
+number of replicated values below it then gets exactly zero, and the test of
+uniformity, which assumes continuous values, reports `p=0.00` for a correct model.
+`method="envelope"` fails inside ArviZ (arviz-plots 1.3) and is rejected, and so are
+`sample_dims=` and `coords=`, because the variables reach ArviZ one by one under
+internal names. With more variables than ArviZ's `rcParams["plot.max_subplots"]` (40
+unless changed), choose some with `var_names=`.
+
+Both checks look at one variable at a time. They test the marginal distributions and
+the measurement model (for example, whether the Normal population should be replaced
+by `robust=True`), not the correlation itself.
 
 ## Censoring conventions
 
