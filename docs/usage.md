@@ -209,7 +209,10 @@ ArviZ's `coverage=True` option of the PIT check is not recommended here. It repl
 each PIT value `p` by `2 * abs(p - 0.5)`; an entry with exactly half of an even
 number of replicated values below it then gets exactly zero, and the test of
 uniformity, which assumes continuous values, reports `p=0.00` for a correct model.
-`method="envelope"` fails inside ArviZ (arviz-plots 1.3) and is rejected.
+`method="envelope"` fails inside ArviZ (arviz-plots 1.3) and is rejected, and so are
+`sample_dims=` and `coords=`, because the variables reach ArviZ one by one under
+internal names. With more variables than ArviZ's `rcParams["plot.max_subplots"]` (40
+unless changed), choose some with `var_names=`.
 
 Both checks look at one variable at a time. They test the marginal distributions and
 the measurement model (for example, whether the Normal population should be replaced
