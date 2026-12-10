@@ -165,12 +165,19 @@ No change to the model or to the results of default fits.
   of the real data into its simulated data sets, whereas
   `sample_posterior_predictive()` compares the simulated values with the limits.
   Whether the p-value should do the same is undecided, because it would change its
-  results. Known limitation: entries that were measured in the input have no known
-  limit and are never censored in a replicated data set, so the distribution panels
+  results. Entries that were measured in the input have no known limit by default
+  and are then never censored in a replicated data set, so the distribution panels
   of `plot_ppc()` are not a valid check for variables with censored entries (the PIT
-  check is). Still open from the issue: an overlay of replicated data in the pairwise
-  panels of `plot_data`, which would check the joint distribution rather than the
-  marginals.
+  check is). Implemented as the remedy: optional `detection_limit=` and
+  `saturation_limit=` inputs, which do not enter the likelihood and let the
+  simulation censor any entry, so that the censoring pattern of a replicated data
+  set is drawn from the model. Still open from the issue: an overlay of replicated
+  data in the pairwise panels of `plot_data`, which would check the joint
+  distribution rather than the marginals.
+* **Censoring in the data simulated by `null_pvalue()`**
+  ([#37](https://github.com/pscicluna/pybaycor/issues/37)): `null_pvalue()` copies
+  the censored entries of the real data into every simulated data set and does not
+  use `detection_limit=`/`saturation_limit=`. Changing that would change its results.
 * **Model comparison beyond Savage-Dickey**
   ([#25](https://github.com/pscicluna/pybaycor/issues/25), raised in
   [#23](https://github.com/pscicluna/pybaycor/issues/23)): the Savage-Dickey Bayes

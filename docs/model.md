@@ -56,6 +56,15 @@ point-dependent (heteroscedastic) uncertainties, missing entries, and arbitrary
 censoring: upper limits, lower limits or intervals, with different limits for every
 point and every variable.
 
+The optional inputs `detection_limit` and `saturation_limit` (the thresholds beyond
+which a measurement of an entry would have been reported as a limit) are not part of
+the model. With a known limit for every censored entry, the likelihood of censored
+data is the product of the densities of the measurements and of the probabilities
+that the censored entries lie beyond their limits, which is the table above; the
+thresholds of the measured entries do not enter it. They are used only to simulate
+replicated data sets for
+[posterior predictive checks](usage.md#detection-limits).
+
 Asymmetric uncertainties are read as a quoted value is. For $x^{+\sigma^+}_{-\sigma^-}$,
 for example $10^{+3}_{-1}$, the true value plausibly lies between about $x - \sigma^-$
 and $x + \sigma^+$: as a function of $\theta$ the likelihood is a Normal with scale

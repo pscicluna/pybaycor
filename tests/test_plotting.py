@@ -729,6 +729,90 @@ def test_plot_ppc_rejects_a_censoring_group_of_other_variables():
         plot_ppc(xr.DataTree.from_dict({**groups, "censoring": no_feature}))
 
 
+def test_plot_ppc_does_not_warn_where_the_thresholds_are_known():
+    def with_known(ppc, known):
+        flags = ppc["censoring"].to_dataset().assign(thresholds_known=(("feature",), known))
+        groups = {
+            name: ppc[name].to_dataset() for name in ("posterior_predictive", "observed_data")
+        }
+        return xr.DataTree.from_dict({**groups, "censoring": flags})
+
+    base = synthetic_ppc(n_rep=120, names=("a", "b", "c"), censored={1: [0, 1], 2: [0, 1, 2, 3]})
+    # Censored variables b and c; the thresholds are known for c only.
+    ppc = with_known(base, [True, False, True])
+    with pytest.warns(UserWarning, match=r"\['b'\] have censored entries.*detection_limit="):
+        fig = plot_ppc(ppc)
+    plt.close(fig)
+    for kwargs in ({"var_names": ["a", "c"]}, {"var_names": "c"}, {"kind": "pit"}):
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            fig = plot_ppc(ppc, **kwargs)
+        assert not ppc_warnings(record), kwargs
+        plt.close(fig)
+    # Known for every variable: nothing to warn about.
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        fig = plot_ppc(with_known(base, [True, True, True]))
+    assert not ppc_warnings(record)
+    plt.close(fig)
+    # The flags are read by variable name: a censoring group that lists the variables
+    # in another order says the same.
+    reordered = ppc["censoring"].to_dataset().isel(feature=[2, 0, 1])
+    assert list(reordered["thresholds_known"].values) == [True, True, False]
+    groups = {name: ppc[name].to_dataset() for name in ("posterior_predictive", "observed_data")}
+    tree = xr.DataTree.from_dict({**groups, "censoring": reordered})
+    with pytest.warns(UserWarning, match=r"\['b'\] have censored entries") as record:
+        fig = plot_ppc(tree)
+    plt.close(fig)
+    assert len(ppc_warnings(record)) == 1
+    # recensor=False is still not comparable, whatever is known.
+    free = synthetic_ppc(n_rep=120, names=("a", "b", "c"), censored={2: [0, 1]}, recensor=False)
+    with pytest.warns(UserWarning, match="recensor=False"):
+        fig = plot_ppc(with_known(free, [True, True, True]))
+    plt.close(fig)
+
+
+def censored_model(detection_limit=None):
+    """An unfitted model of data with a common detection limit of -0.5 on ``b``."""
+    n = 60
+    data = np.random.default_rng(6).normal(size=(n, 2))
+    below = data[:, 1] < -0.5
+    data[below, 1] = -0.5
+    censoring = np.zeros((n, 2), dtype=int)
+    censoring[below, 1] = -1
+    trace = posterior_tree([0.0, 0.0], np.eye(2))
+    return unfitted(
+        data, trace, censoring=censoring, detection_limit=detection_limit, names=["a", "b"]
+    )
+
+
+def test_plot_ppc_method_with_detection_limits():
+    bc = censored_model(detection_limit=[np.nan, -0.5])
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        fig = bc.plot_ppc("ecdf", random_seed=1)
+    assert not ppc_warnings(record)
+    # Replicates and input share the limit as their smallest value in the censored panel.
+    ax = panels(fig)[1]
+    assert ax.get_title() == "b"
+    (observed,) = artists(ax, GID_OBSERVED)
+    assert x_values(observed).min() == -0.5
+    assert all(x_values(a).min() == -0.5 for a in artists(ax, GID_REPLICATE))
+    plt.close(fig)
+    # Without the threshold the same call warns, and replicates reach below the limit.
+    bc = censored_model()
+    with pytest.warns(UserWarning, match=r"\['b'\] have censored entries"):
+        fig = bc.plot_ppc("ecdf", random_seed=1)
+    assert any(x_values(a).min() < -0.5 for a in artists(panels(fig)[1], GID_REPLICATE))
+    plt.close(fig)
+    # A threshold that is unknown for some measured entries is not enough.
+    limit = np.full((60, 2), np.nan)
+    limit[:30, 1] = -0.5
+    with pytest.warns(UserWarning, match=r"\['b'\] have censored entries"):
+        fig = censored_model(detection_limit=limit).plot_ppc(random_seed=1)
+    plt.close(fig)
+
+
 def test_plot_ppc_rejects_other_trees():
     ppc = synthetic_ppc()
     with pytest.raises(ValueError, match="posterior_predictive/obs"):
