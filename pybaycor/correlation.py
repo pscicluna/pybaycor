@@ -6,6 +6,7 @@ backwards compatibility with pybaycor ≤ 0.2 and only pre-set its options.
 
 from __future__ import annotations
 
+import operator
 import warnings
 from typing import Any
 
@@ -538,8 +539,10 @@ class BayesianCorrelation:
             * ``posterior_predictive``: the variable ``obs`` with dims
               ``(chain, draw, point, feature)``, the replicated data sets;
             * ``observed_data``: the variable ``obs`` with dims ``(point, feature)``,
-              the input values, with censored entries recorded as described above and
-              missing entries ``NaN``;
+              the input as it is recorded for the comparison. This is the value of a
+              measured entry, the number described above for a censored entry (the
+              limit of an upper or a lower limit, not the value stored with it) and
+              ``NaN`` for a missing entry;
             * ``censoring``: boolean masks of the censored entries, ``predictive``
               with dims ``(chain, draw, point, feature)`` for the replicated data sets
               and ``observed`` with dims ``(point, feature)`` for the input.
@@ -553,7 +556,9 @@ class BayesianCorrelation:
         Raises
         ------
         ValueError
-            If ``draws`` is not a positive integer.
+            If ``draws`` is not a positive integer (a Python or NumPy integer, or a
+            zero-dimensional integer array; not a bool, a float or a string), or if a
+            posterior draw has non-finite population parameters.
 
         Notes
         -----
@@ -587,10 +592,18 @@ class BayesianCorrelation:
         """
         post = self._require_fit()["posterior"].to_dataset()
         if draws is not None:
-            # bool is a subclass of int, and int(1.9) would silently give 1.
-            if isinstance(draws, bool) or not isinstance(draws, (int, np.integer)) or draws < 1:
-                raise ValueError(f"draws must be a positive integer; got {draws!r}")
-            draws = int(draws)
+            # Anything that is an integer by operator.index, which leaves out floats
+            # (int(1.9) would silently give 1) and strings. bool is a subclass of int
+            # and is left out explicitly.
+            given = draws
+            try:
+                if isinstance(draws, (bool, np.bool_)):
+                    raise TypeError
+                draws = operator.index(draws)
+            except TypeError:
+                raise ValueError(f"draws must be a positive integer; got {given!r}") from None
+            if draws < 1:
+                raise ValueError(f"draws must be a positive integer; got {given!r}")
         rng = np.random.default_rng(random_seed)
         sample_dims = [dd for dd in ("chain", "draw") if dd in post["mu"].dims]
 
