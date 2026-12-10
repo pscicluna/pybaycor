@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import warnings
 
 import matplotlib
@@ -224,11 +225,12 @@ def synthetic_ppc(
     missing=None,
     censored=None,
     recensor=True,
+    limit=-0.5,
 ):
     """A tree like the result of ``sample_posterior_predictive``, from standard Normals.
 
     ``missing`` and ``censored`` map a column index to the rows that are missing or
-    upper limits (at -0.5) in the input. With ``recensor`` the replicates of the
+    upper limits (at ``limit``) in the input. With ``recensor`` the replicates of the
     censored entries are censored whenever they fall below the limit.
     """
     rng = np.random.default_rng(seed)
@@ -239,12 +241,12 @@ def synthetic_ppc(
     rep_flags = np.zeros(rep.shape, dtype=bool)
     for col, rows in (censored or {}).items():
         obs_flags[rows, col] = True
-        obs[rows, col] = -0.5
+        obs[rows, col] = limit
         if recensor:
             below = np.zeros(rep.shape, dtype=bool)
-            below[..., rows, col] = rep[..., rows, col] < -0.5
+            below[..., rows, col] = rep[..., rows, col] < limit
             rep_flags |= below
-            rep[below] = -0.5
+            rep[below] = limit
     for col, rows in (missing or {}).items():
         obs[rows, col] = np.nan
         rep[..., rows, col] = np.nan
@@ -297,6 +299,15 @@ def ppc_warnings(record):
     """The warnings pybaycor raises about a predictive check, among those recorded."""
     keys = ("censored entries", "recensor=False", "replicated data sets")
     return [w for w in record if any(key in str(w.message) for key in keys)]
+
+
+def without_recensor_attribute(ppc, censoring=None):
+    """A copy of a predictive tree whose censoring group does not say how it was made."""
+    flags = ppc["censoring"].to_dataset() if censoring is None else censoring
+    flags = flags.copy()
+    flags.attrs.clear()
+    groups = {name: ppc[name].to_dataset() for name in ("posterior_predictive", "observed_data")}
+    return xr.DataTree.from_dict({**groups, "censoring": flags})
 
 
 def unfitted_gaussian(n_chain=1, n_draw=1, *, n=30, names=("a", "b"), **kwargs):
@@ -386,9 +397,18 @@ def test_plot_ppc_pit_panels(tmp_path):
     assert all(ax.get_xlabel() == "PIT" for ax in axes)
     assert all(ax.get_legend() is None for ax in axes)
     for ax in axes:
-        # ArviZ annotates each panel with the p-value of its test of uniformity.
-        (text,) = [t.get_text() for t in ax.texts if t.get_text().startswith("p=")]
-        assert 0.0 <= float(text[2:6]) <= 1.0
+        # ArviZ annotates each panel with the result of its test of uniformity. The
+        # wording is ArviZ's; where it has the form "p=<number>" the number is a
+        # probability.
+        texts = [t.get_text() for t in ax.texts]
+        assert any(text.strip() for text in texts)
+        for text in texts:
+            for number in re.findall(r"p\s*=\s*([0-9.]+(?:[eE][-+]?[0-9]+)?)", text):
+                assert 0.0 <= float(number) <= 1.0
+        # The curve itself: the PIT values lie between 0 and 1.
+        assert ax.lines
+        x = np.concatenate([np.asarray(line.get_xdata(), dtype=float) for line in ax.lines])
+        assert np.nanmin(x) >= -1e-9 and np.nanmax(x) <= 1.0 + 1e-9
     plt.close(fig)
     fig = plot_ppc(ppc, "PIT", var_names="b")
     assert panel_titles(fig) == ["b"]
@@ -414,8 +434,15 @@ def test_plot_ppc_rejects_options_that_do_not_apply():
     ppc = synthetic_ppc(n_rep=120)
     with pytest.raises(ValueError, match="num_samples applies to the distribution kinds"):
         plot_ppc(ppc, "pit", num_samples=10)
-    with pytest.raises(ValueError, match="method='envelope' is not supported"):
-        plot_ppc(ppc, "pit", method="envelope")
+    for method in ("envelope", "Envelope", " ENVELOPE "):
+        with pytest.raises(ValueError, match="is not supported with the installed ArviZ") as err:
+            plot_ppc(ppc, "pit", method=method)
+        assert repr(method) in str(err.value)
+        assert "prit_c" not in str(err.value)
+    for option, value in (("sample_dims", ["draw"]), ("coords", {"point": [0, 1]})):
+        for kind in (None, "pit"):
+            with pytest.raises(ValueError, match=f"{option}= is not supported by plot_ppc"):
+                plot_ppc(ppc, kind, **{option: value})
     with pytest.raises(ValueError, match=r"Unknown kind 'violin'.*'kde'.*'pit'"):
         plot_ppc(ppc, "violin")
     with pytest.raises(ValueError, match="Unknown kind 3"):
@@ -425,6 +452,80 @@ def test_plot_ppc_rejects_options_that_do_not_apply():
             plot_ppc(ppc, num_samples=bad)
     with pytest.raises(ValueError, match="backend='bokeh'"):
         plot_ppc(ppc, backend="bokeh")
+
+
+def test_plot_ppc_rejects_options_before_warning():
+    # A tree that raises two warnings when drawn; an invalid option is reported first.
+    ppc = synthetic_ppc(n_rep=60, censored={1: [0, 1, 2]}, recensor=False)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="is not supported with the installed ArviZ"):
+            plot_ppc(ppc, "pit", method="Envelope")
+        with pytest.raises(ValueError, match="coords= is not supported"):
+            plot_ppc(ppc, coords={"point": [0]})
+    assert not record
+
+
+@pytest.mark.parametrize("kind", [None, "pit"])
+@pytest.mark.parametrize("backend", [None, "matplotlib"])
+def test_plot_ppc_accepts_the_default_backend(kind, backend):
+    # None is how ArviZ spells "the default backend"; so are None for the two options
+    # that are otherwise rejected.
+    ppc = synthetic_ppc(n_rep=120)
+    fig = plot_ppc(ppc, kind, backend=backend, coords=None, sample_dims=None)
+    assert panel_titles(fig) == ["a", "b"]
+    plt.close(fig)
+
+
+def test_plot_ppc_too_many_variables():
+    import arviz as az
+
+    names = tuple(f"v{i}" for i in range(5))
+    ppc = synthetic_ppc(n_rep=120, n=10, names=names)
+    with az.rc_context(rc={"plot.max_subplots": 4}):
+        for kind in (None, "pit"):
+            with pytest.raises(ValueError, match=r"5 variables are more than.*var_names="):
+                plot_ppc(ppc, kind)
+        fig = plot_ppc(ppc, var_names=names[:4])
+        assert panel_titles(fig) == list(names[:4])
+        plt.close(fig)
+    with az.rc_context(rc={"plot.max_subplots": None}):
+        fig = plot_ppc(ppc)
+        assert panel_titles(fig) == list(names)
+        plt.close(fig)
+
+
+@pytest.mark.parametrize("kind", ["ecdf", "pit"])
+def test_plot_ppc_without_titles(kind):
+    ppc = synthetic_ppc(n_rep=120)
+    fig = plot_ppc(ppc, kind, visuals={"title": False})
+    assert not panel_titles(fig)
+    drawn = [ax for ax in fig.axes if ax.lines]
+    assert len(drawn) == 2
+    if kind == "ecdf":  # the x label still names the variable
+        assert [ax.get_xlabel() for ax in drawn] == ["a", "b"]
+    plt.close(fig)
+
+
+@pytest.mark.parametrize("kind", ["ecdf", "kde"])
+def test_plot_ppc_legend_shows_the_curves_as_drawn(kind):
+    ppc = synthetic_ppc()
+    for visuals, expected in ((None, None), ({"predictive_dist": {"alpha": 0.8}}, 0.8)):
+        kwargs = {} if visuals is None else {"visuals": visuals}
+        fig = plot_ppc(ppc, kind, num_samples=5, **kwargs)
+        ax = panels(fig)[0]
+        (observed,) = artists(ax, GID_OBSERVED)
+        replicate = artists(ax, GID_REPLICATE)[0]
+        input_handle, replicate_handle = ax.get_legend().legend_handles
+        assert replicate_handle.get_alpha() == replicate.get_alpha()
+        assert input_handle.get_alpha() == observed.get_alpha()
+        if expected is not None:
+            assert replicate_handle.get_alpha() == pytest.approx(expected)
+        from matplotlib.colors import to_rgba
+
+        assert to_rgba(replicate_handle.get_color()) == to_rgba(replicate.get_color())
+        assert to_rgba(input_handle.get_color()) == to_rgba(observed.get_color())
+        plt.close(fig)
 
 
 def test_plot_ppc_var_names():
@@ -519,16 +620,22 @@ def test_plot_ppc_warns_about_censored_variables():
 def test_plot_ppc_warns_about_trees_without_recensoring(kind, with_attribute):
     ppc = synthetic_ppc(n_rep=120, censored={1: [0, 1, 2, 3]}, recensor=False)
     if not with_attribute:  # e.g. a tree written by hand: the masks are the evidence
-        flags = ppc["censoring"].to_dataset()
-        flags.attrs.clear()
-        groups = {
-            name: ppc[name].to_dataset() for name in ("posterior_predictive", "observed_data")
-        }
-        ppc = xr.DataTree.from_dict({**groups, "censoring": flags})
+        ppc = without_recensor_attribute(ppc)
     with pytest.warns(UserWarning, match="recensor=False") as record:
         fig = plot_ppc(ppc, kind)
     plt.close(fig)
-    assert len(ppc_warnings(record)) == 1
+    messages = [str(w.message) for w in ppc_warnings(record)]
+    if with_attribute:
+        # The tree says how it was made.
+        assert len(messages) == 1 and "was simulated with recensor=False" in messages[0]
+    else:
+        # The masks only suggest it, so the message says "may", and the warning about
+        # the distribution panels of censored variables is raised as well.
+        assert "may have been simulated with recensor=False" in messages[0]
+        assert "['b']" in messages[0]
+        assert len(messages) == (1 if kind == "pit" else 2)
+        if kind != "pit":
+            assert "['b'] have censored entries" in messages[1]
     # Without censored entries in the input, or in the panels shown, there is no issue.
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
@@ -537,6 +644,89 @@ def test_plot_ppc_warns_about_trees_without_recensoring(kind, with_attribute):
         fig = plot_ppc(synthetic_ppc(n_rep=120, recensor=False), kind)
         plt.close(fig)
     assert not ppc_warnings(record)
+
+
+@pytest.mark.parametrize("kind", [None, "pit"])
+def test_plot_ppc_recensor_hint_can_be_a_false_alarm(kind):
+    # Re-censored, but the one limit of 'b' lies 8 standard deviations below the mean
+    # and there are few replicated data sets, so no replicate is censored.
+    ppc = synthetic_ppc(n_rep=5 if kind is None else 120, censored={1: [0]}, limit=-8.0)
+    assert not ppc["censoring"]["predictive"].values.any()
+    ppc = without_recensor_attribute(ppc)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        fig = plot_ppc(ppc, kind)
+    plt.close(fig)
+    messages = [str(w.message) for w in ppc_warnings(record)]
+    assert "may have been simulated with recensor=False" in messages[0]
+    assert "was simulated" not in messages[0]
+    # The hint does not replace the warning about the distribution panels.
+    if kind is None:
+        assert len(messages) == 2 and "['b'] have censored entries" in messages[1]
+    else:
+        assert len(messages) == 1
+    assert all(w.filename == THIS_FILE for w in ppc_warnings(record))
+
+
+def test_plot_ppc_recensor_hint_looks_at_the_plotted_variables_only():
+    # 'b' and 'c' both have upper limits in the input. The replicates of 'b' are
+    # censored at times, those of 'c' never.
+    ppc = synthetic_ppc(n_rep=120, names=("a", "b", "c"), censored={1: [0, 1, 2], 2: [0, 1]})
+    flags = ppc["censoring"].to_dataset()
+    assert flags["predictive"].sel(feature="b").values.any()
+    predictive = flags["predictive"].copy(deep=True)
+    predictive.loc[{"feature": "c"}] = False
+    ppc = without_recensor_attribute(ppc, flags.assign(predictive=predictive))
+    for var_names, hinted in ((["a", "b"], None), (["c"], "['c']"), (None, "['c']")):
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            fig = plot_ppc(ppc, "pit", var_names=var_names)
+        plt.close(fig)
+        messages = [str(w.message) for w in ppc_warnings(record)]
+        if hinted is None:
+            assert not messages
+        else:
+            assert len(messages) == 1 and f"recensor=False: {hinted} have" in messages[0]
+
+
+@pytest.mark.parametrize("with_labels", [True, False])
+def test_plot_ppc_reads_the_censoring_flags_by_variable(with_labels):
+    # Only 'c' (the last of three variables) has censored entries. There are more
+    # points than variables, so a positional reading of a transposed mask would take
+    # points for variables.
+    ppc = synthetic_ppc(n_rep=120, n=12, names=("a", "b", "c"), censored={2: [0, 1, 2, 3]})
+    flags = ppc["censoring"].to_dataset()
+    transposed = flags.transpose("feature", "point", "draw", "chain")
+    assert transposed["observed"].dims == ("feature", "point")
+    variants = [transposed]
+    if with_labels:  # the variables in another order as well
+        variants.append(transposed.isel(feature=[2, 0, 1]))
+        variants.append(flags.isel(feature=[1, 2, 0]))
+    else:
+        variants = [v.drop_vars("feature") for v in variants]
+    groups = {name: ppc[name].to_dataset() for name in ("posterior_predictive", "observed_data")}
+    for variant in variants:
+        tree = xr.DataTree.from_dict({**groups, "censoring": variant})
+        with pytest.warns(UserWarning, match=r"\['c'\] have censored entries"):
+            fig = plot_ppc(tree)
+        plt.close(fig)
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            fig = plot_ppc(tree, var_names=["a", "b"])
+        plt.close(fig)
+        assert not ppc_warnings(record)
+
+
+def test_plot_ppc_rejects_a_censoring_group_of_other_variables():
+    ppc = synthetic_ppc(n_rep=120, names=("a", "b"), censored={1: [0, 1]})
+    groups = {name: ppc[name].to_dataset() for name in ("posterior_predictive", "observed_data")}
+    flags = ppc["censoring"].to_dataset()
+    renamed = flags.assign_coords(feature=["a", "z"])
+    with pytest.raises(ValueError, match="0 entries for the variable 'b'"):
+        plot_ppc(xr.DataTree.from_dict({**groups, "censoring": renamed}))
+    no_feature = flags.rename(feature="column")
+    with pytest.raises(ValueError, match="no 'feature' dimension"):
+        plot_ppc(xr.DataTree.from_dict({**groups, "censoring": no_feature}))
 
 
 def test_plot_ppc_rejects_other_trees():
@@ -590,12 +780,20 @@ def test_plot_ppc_uses_a_given_simulation(monkeypatch):
     assert not spy.calls  # nothing was simulated
     ax = panels(fig)[0]
     assert len(artists(ax, GID_REPLICATE)) == 8
-    # The curves are those of the given data sets: an ECDF spans the values of its set.
+    # The curves are those of the given data sets: an ECDF spans the values of its
+    # set. Compared to a relative 1e-6, in case the curve is not drawn at the exact
+    # values.
     rep = ppc["posterior_predictive"]["obs"].values[0, :, :, 0]
     spans = sorted(
-        (float(x_values(a).min()), float(x_values(a).max())) for a in artists(ax, GID_REPLICATE)
+        (float(np.nanmin(x_values(a))), float(np.nanmax(x_values(a))))
+        for a in artists(ax, GID_REPLICATE)
     )
-    assert spans == sorted(zip(rep.min(axis=1).tolist(), rep.max(axis=1).tolist(), strict=True))
+    expected = sorted(zip(rep.min(axis=1).tolist(), rep.max(axis=1).tolist(), strict=True))
+    np.testing.assert_allclose(spans, expected, rtol=1e-6, atol=1e-9)
+    # Data sets simulated with another seed span other values.
+    other = bc.sample_posterior_predictive(draws=8, random_seed=2)
+    other = other["posterior_predictive"]["obs"].values[0, :, :, 0]
+    assert not np.allclose(spans, sorted(zip(other.min(axis=1), other.max(axis=1), strict=True)))
     plt.close(fig)
 
 
@@ -611,6 +809,17 @@ def test_plot_ppc_seed_is_reproducible():
         plt.close(fig)
 
 
+def test_plot_ppc_without_a_seed_differs_between_calls():
+    bc = unfitted_gaussian(2, 50)
+    figures = [bc.plot_ppc("ecdf", num_samples=6) for _ in range(2)]
+    first, second = (curve_data(fig) for fig in figures)
+    assert len(first) == len(second) == 2 * (6 + 1)
+    # The input curve is the same; the replicated data sets are new each time.
+    assert any(not np.array_equal(a, b) for a, b in zip(first, second, strict=True))
+    for fig in figures:
+        plt.close(fig)
+
+
 def test_plot_ppc_validates_before_simulating(monkeypatch):
     bc = unfitted_gaussian()
     spy = SimulationSpy(monkeypatch)
@@ -620,6 +829,10 @@ def test_plot_ppc_validates_before_simulating(monkeypatch):
         bc.plot_ppc(num_samples=0)
     with pytest.raises(ValueError, match="num_samples applies to the distribution kinds"):
         bc.plot_ppc("pit", num_samples=5)
+    with pytest.raises(ValueError, match="is not supported with the installed ArviZ"):
+        bc.plot_ppc("pit", method="ENVELOPE")
+    with pytest.raises(ValueError, match="sample_dims= is not supported"):
+        bc.plot_ppc(sample_dims=["draw"])
     assert not spy.calls
 
 
