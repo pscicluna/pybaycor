@@ -47,7 +47,11 @@ These need maintainer access to the PyPI, TestPyPI, GitHub and Zenodo accounts.
      release, so this can be merged before tagging);
    - in `CHANGELOG.md`, replace `unreleased` in the `## [0.3.0]` heading with the
      release date (`## [0.3.0] - 2026-10-21`); this section becomes the GitHub Release
-     notes.
+     notes;
+   - make sure the `Slow tests` workflow has passed on the commit you are about to
+     tag. The release workflow itself runs only the fast tests. Pull requests that
+     touch the package or the tests run it; otherwise start it by hand: Actions tab →
+     Slow tests → Run workflow, or `gh workflow run slow-tests.yml --ref main`.
 2. **Dry run** (recommended for the first release, and after changes to the
    workflow): tag the merge commit as a release candidate and push the tag.
 
