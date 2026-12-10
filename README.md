@@ -99,6 +99,9 @@ Asymmetric uncertainties use a two-piece Normal error model:
 bc = pbc.BayesianCorrelation(data, sigma_lower=sigma_lower, sigma_upper=sigma_upper)
 ```
 
+They are read as a quoted value is: for `10 (+3, -1)`, `sigma_upper=3` and
+`sigma_lower=1`, and the true value plausibly lies between about 9 and 13.
+
 Both arrays follow the same shape rules as `sigma`; `sigma` and the asymmetric pair are
 mutually exclusive, so the choice of error model is always explicit. For two 1-D
 arrays, `BayesianCorrelation(x=x, y=y, x_err=..., y_err=...)` or
@@ -139,8 +142,11 @@ and as the trace variable `vals`.
 ### Missing data
 
 A `NaN` in `data` with no censoring bounds is treated as **missing at random** (MAR):
-its true value is inferred as a latent variable, and the filled-in values are
-available in the posterior `vals` and through `inferred_values()` after fitting. This
+its true value is inferred from the other variables of the same point, and the
+filled-in values are available in the posterior `vals` and through `inferred_values()`
+after fitting. (Where the rest of the point is exact, the missing value is integrated
+out of the model rather than sampled, which gives the same result with fewer
+parameters.) This
 assumption is important: **non-detections are censored measurements, not
 missing-at-random values**. Specify their limits using `censoring=` or
 `lower=`/`upper=` as above; leaving them as plain `NaN` will impute them and can bias

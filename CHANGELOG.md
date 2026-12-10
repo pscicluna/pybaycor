@@ -4,6 +4,86 @@ All notable changes to pybaycor are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - unreleased
+
+### Changed
+
+- Missing entries of rows whose other entries are all exact and uncensored are
+  integrated out of the model analytically instead of being sampled as one latent
+  parameter each ([#12](https://github.com/pscicluna/pybaycor/issues/12), first step).
+  Such a row contributes the marginal density of its observed entries, a multivariate
+  Normal or, with `robust=True`, a multivariate Student-t with the same `nu`; rows are
+  grouped by missingness pattern into observed variables `obs_marginal_<pattern>`.
+  The posterior is unchanged. Rows that contain an uncertain or censored entry keep
+  their latent values, including those of their missing entries, and so does every row
+  of a data set without any exact entry (`info.case == "latent"`, unchanged).
+  **This changes the variables of the trace, which matters to code that reads them:**
+  - Exact data with missing entries give a model without per-point parameters:
+    `info.case` is `"marginal"` (it was `"augmented"`) and the trace has no
+    `theta_free`.
+  - In mixed data (`"augmented"`), `theta_free` no longer has entries for the missing
+    values of rows that are otherwise exact, nor for rows in which every variable is
+    missing, so it is shorter and its positions shift.
+  - The names and the number of the observed variables depend on the data: one
+    `obs_marginal_<pattern>` per missingness pattern, with dimensions
+    `point_<pattern>` (the indices of its rows in the data) and `feature_<pattern>`
+    (the names of its observed variables). In the `"marginal"` case the complete rows
+    are `obs_marginal_11...1`; there is no `obs_z` with dimensions `(point, feature)`.
+
+  `vals`, `mu`, `chol_stds`, `chol_corr`, `cov` and `nu` keep their names, dimensions
+  and meaning. `marginalise_missing=False` restores the model of 0.3.
+- `vals` and `inferred_values()` still report the missing values. For the integrated-out
+  entries, `fit_model()` (and therefore `fit()`) adds one draw per posterior sample from
+  the conditional distribution of the missing entries given the observed ones (Normal,
+  or Student-t with `nu + n_observed` degrees of freedom), which has the same
+  distribution as sampling them; `method="map"` stores the conditional mean. The draws
+  use a random stream of their own derived from `random_seed`, so a fit with a fixed
+  integer seed is reproducible. If the draws fail (for instance when `var_names`
+  leaves `mu` or `cov` out of the trace), the fit is returned with a warning instead
+  of being lost.
+- `posterior["vals"].attrs["integrated_out_values"]` records whether those entries are
+  `"conditional_draw"` or `"conditional_mean"`. A model from `build_model` that is
+  sampled with PyMC directly, not with `fit_model`, holds unmarked conditional means,
+  whose posterior spread is too small; `plot_data`, `inferred_values()` and
+  `data_summary()` then draw the values for the call and warn.
+- The model has one observed variable per missingness pattern, and compiling it
+  takes time in proportion: 3 to 4.5 minutes in CI for 8 variables with 51 patterns,
+  against seconds with `marginalise_missing=False`. `build_model` warns when there are
+  more than 30 patterns.
+- `describe()` reports how many missing values are integrated out and no longer counts
+  them as latent values; `CorrelationData.n_latent` is documented as the number of
+  entries without a fixed true value, of which the integrated-out ones are not sampled.
+- A row in which every variable is missing no longer adds parameters, except in data
+  without any exact entry, whose model is unchanged. The warning about such rows no
+  longer says that they always add parameters.
+
+### Added
+
+- `marginalise_missing=` on `BayesianCorrelation` and `build_model` (default `True`);
+  `False` gives the latent formulation of 0.3 for comparison.
+- `pybaycor.impute_missing()`, which fills the integrated-out entries of `vals` in a
+  posterior, and `ModelInfo.marginalise_missing` / `ModelInfo.n_marginalised`.
+- `fit_model(..., impute=False)` skips the draws of the integrated-out values.
+
+## [0.3.2] - unreleased
+
+### Fixed
+
+- **Asymmetric uncertainties were applied to the wrong sides**
+  ([#35](https://github.com/pscicluna/pybaycor/issues/35)). For a quoted
+  `x (+sigma_upper, -sigma_lower)` the model allowed the true value to lie about
+  `sigma_lower` above and `sigma_upper` below the measurement, the mirror image of what
+  was quoted. The true value now lies about `sigma_lower` below to `sigma_upper` above
+  it. **Results change for every fit with `sigma_lower != sigma_upper`** (including
+  censored entries with asymmetric uncertainties, and `null_pvalue()` for such fits).
+  Versions 0.3.0rc1, 0.3.0 and 0.3.1 are affected, and fits made with them and
+  asymmetric uncertainties should be repeated; 0.2.x is not affected, because it had no
+  asymmetric uncertainties. The change shows mainly in `mu` and in the inferred true
+  values (`vals`, `inferred_values()`), which shift by up to about
+  `1.6 * (sigma_upper - sigma_lower)` per affected variable; the correlation usually
+  changes less. Fits with symmetric uncertainties, or none, are unchanged. The
+  convention is now stated in the documentation.
+
 ## [0.3.1] - 2026-12-10
 
 Documentation and housekeeping; the model and the results of default fits are unchanged.

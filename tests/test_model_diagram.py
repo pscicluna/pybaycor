@@ -58,8 +58,17 @@ def _every_channel():
     upper[6, 1] = 1.0
     lower[7, 1] = -1.0
     lower[8, 1], upper[8, 1] = -0.5, 0.5
-    values[9, 0] = np.nan  # missing
+    values[9, 0] = np.nan  # missing, in a row that is otherwise exact
+    values[1, 1] = np.nan  # missing, in a row with an uncertain entry
     return CorrelationData(values, sigma_lower=s_lo, sigma_upper=s_hi, lower=lower, upper=upper)
+
+
+def _exact_with_missing():
+    """Exact data in which every missingness pattern of two variables occurs."""
+    values = np.random.default_rng(4).normal(size=(N, D))
+    values[:2, 0] = np.nan
+    values[2:5, 1] = np.nan
+    return CorrelationData(values)
 
 
 # name: (data factory, build_model options)
@@ -69,8 +78,13 @@ CONFIGS = {
     "all uncertain, robust, error scale": (_all_uncertain, {"robust": True, "error_scale": True}),
     "every channel": (_every_channel, {}),
     "every channel, robust, error scale": (_every_channel, {"robust": True, "error_scale": True}),
+    "every channel, missing sampled": (_every_channel, {"marginalise_missing": False}),
+    "missing": (_exact_with_missing, {}),
+    "missing, robust": (_exact_with_missing, {"robust": True}),
+    "missing sampled": (_exact_with_missing, {"marginalise_missing": False}),
     "null model": (_exact, {"independent": True}),
     "null model, uncertain": (_all_uncertain, {"independent": True}),
+    "null model, missing": (_exact_with_missing, {"independent": True}),
 }
 
 
@@ -103,7 +117,10 @@ def _terms(key, info, names):
     if info.case == "observed":
         # Every entry is exact, so the true values are the data and "obs_z" is their density.
         return ("obs_z",) if key == "theta" else ()
-    return tuple(term for term in NODES[key].terms if term in names)
+    node = NODES[key]
+    return tuple(
+        name for name in sorted(names) if name in node.terms or name.startswith(node.term_prefixes)
+    )
 
 
 def _active(key, options):
@@ -131,21 +148,29 @@ def test_description_is_consistent():
 
 def test_every_model_variable_belongs_to_a_node():
     claimed = set()
+    prefixes = ()
     for node in diagram.NODES:
         claimed |= {*node.sources, *node.terms, *node.reported}
+        prefixes += node.term_prefixes
+
+    def unclaimed(names):
+        return {name for name in names - claimed if not name.startswith(prefixes)}
+
     seen = set()
     for name in CONFIGS:
         model, _, _ = _build(name)
         seen |= set(_graph(model))
-    assert seen - claimed == set(), "model variables missing from scripts/model_diagram.py"
+    assert unclaimed(seen) == set(), "model variables missing from scripts/model_diagram.py"
     assert claimed - seen == set(), "scripts/model_diagram.py names variables the model lacks"
+    for prefix in prefixes:
+        assert any(name.startswith(prefix) for name in seen), f"no variable named {prefix}*"
 
     # The data containers of the mutable models are the only variables without a node.
     mutable = set()
-    for name in ("exact", "every channel"):
+    for name in ("exact", "every channel", "missing"):
         model, _, _ = _build(name, mutable_values=True)
         mutable |= set(_graph(model))
-    assert mutable - claimed == set(diagram.NOT_SHOWN)
+    assert unclaimed(mutable) == set(diagram.NOT_SHOWN)
 
 
 @pytest.mark.parametrize("name", list(CONFIGS))
@@ -172,6 +197,19 @@ def test_every_channel_data_use_every_channel():
     model, info, _ = _build("every channel")
     assert info.case == "augmented"
     assert set(NODES["x"].terms) <= set(_graph(model))
+    # One missing entry is integrated out, the other is sampled with its row.
+    assert info.n_marginalised == 1
+    assert "obs_marginal_01" in _graph(model)
+
+
+def test_missing_data_cover_every_pattern():
+    model, info, _ = _build("missing")
+    assert info.case == "marginal"
+    assert {"obs_marginal_01", "obs_marginal_10", "obs_marginal_11"} <= set(_graph(model))
+    assert not {"theta_free", "latent_logp"} & set(_graph(model))
+    sampled, info, _ = _build("missing sampled")
+    assert info.case == "augmented"
+    assert {"theta_free", "latent_logp"} <= set(_graph(sampled))
 
 
 def test_quoted_priors_are_the_defaults():

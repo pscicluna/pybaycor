@@ -23,7 +23,7 @@ import xarray as xr
 from numpy.typing import NDArray
 
 from .data import CorrelationData
-from .model import ModelInfo
+from .model import ModelInfo, _reported_vals
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -502,7 +502,10 @@ def plot_data(
     the known coordinate: ticks, or open carets and dashed segments if that coordinate is
     censored. Rows with every variable missing are not drawn.
     For latent models the posterior mean and standard deviation of the inferred
-    true values are overlaid; connectors are drawn only for complete input pairs. The
+    true values are overlaid; connectors are drawn only for complete input pairs. If
+    ``idata`` holds conditional means for missing values that were integrated out (a
+    model that was sampled without :func:`pybaycor.fit_model`), they are drawn from
+    their conditional distribution for the plot, with a warning. The
     ellipse containing probability ``prob`` of the fitted Gaussian with the posterior
     mean ``mu`` and ``cov`` is shaded; for robust (Student-t) models this is the
     corresponding region of a Gaussian with the fitted scale matrix.
@@ -535,7 +538,10 @@ def plot_data(
         Colours of the input data and of the inferred values/ellipse. A ``color=`` entry
         in ``kwargs`` overrides ``color_input`` for the input points.
     random_seed : int, optional
-        Seed for the choice of posterior draws when ``n_ellipses > 0``.
+        Seed for the choice of posterior draws when ``n_ellipses > 0``, and for the
+        values drawn for the plot when ``idata`` holds conditional means (see above);
+        the latter use a separate random stream derived from this seed. With the
+        default, repeated calls draw the same plot.
     **kwargs
         Passed to :meth:`matplotlib.axes.Axes.scatter` for the input data.
 
@@ -549,6 +555,12 @@ def plot_data(
     n_dim = data.n_dim
     names = list(data.names)
     rng = np.random.default_rng(random_seed)
+    if plot_fitted and info.has_latent and "vals" in post:
+        # Draws, not conditional means, for missing values that were integrated out.
+        # They use a child stream of ``rng``: spawning does not advance ``rng``, so the
+        # choice of the ellipses below is the same with and without these draws, and
+        # the two do not consume the same random numbers.
+        post = post.assign(vals=_reported_vals(post, data, info, random_seed=rng.spawn(1)[0]))
     summ = _PosteriorSummary.from_posterior(
         post, with_vals=plot_fitted and info.has_latent, n_ellipses=n_ellipses, rng=rng
     )

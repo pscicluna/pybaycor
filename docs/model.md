@@ -15,7 +15,9 @@ data, squares are known inputs, and dashed parts exist only when the named optio
 switched on. Everything inside the box is repeated for each data point $i$, and each
 quantity there has one entry per variable. The distributions shown are the default
 priors, in standardised units. An entry that is exact and not censored has
-$\theta_{ij} = x_{ij}$, so it adds no parameter.
+$\theta_{ij} = x_{ij}$, so it adds no parameter. Neither does a missing entry of a
+data point whose other entries are all exact and not censored: it is integrated out
+(see [below](#missing-data-and-non-detections)).
 :::
 
 The sections below describe each part of the graph.
@@ -43,10 +45,11 @@ independently per entry from the inputs `sigma`, `sigma_lower`/`sigma_upper`,
 
 | Entry type | Input | Treatment |
 | --- | --- | --- |
-| missing (at random) | `NaN` in the data without censoring bounds | latent true value inferred from the joint model; non-detections must instead be marked as censored |
+| missing (at random), other entries of the row exact and not censored | `NaN` in the data without censoring bounds | integrated out analytically (no latent parameter): the row contributes the marginal density of its observed entries, and the missing value is drawn from its conditional distribution after the fit |
+| missing (at random), any other row | `NaN` in the data without censoring bounds | latent true value inferred from the joint model |
 | exact, observed | `sigma == 0` or `NaN`, not censored | $\theta_{ij} = x_{ij}$ fixed (no latent parameter) |
 | uncertain, observed | `sigma_ij > 0` | $x_{ij} \sim \mathcal N(\theta_{ij}, \sigma_{ij})$ |
-| uncertain, asymmetric | `sigma_lower=`, `sigma_upper=` | two-piece Normal with scales $\sigma^-_{ij}, \sigma^+_{ij}$ |
+| uncertain, asymmetric | `sigma_lower=`, `sigma_upper=` | two-piece Normal: as a function of $\theta_{ij}$ the likelihood has scale $\sigma^-_{ij}$ below $x_{ij}$ and $\sigma^+_{ij}$ above it (see below) |
 | uncertain, censored | limit and `sigma_ij > 0` | $P(x < U) = \Phi\big((U-\theta_{ij})/\sigma_{ij}\big)$, and the lower-limit and interval analogues |
 | exact, censored | limit and `sigma == 0` | $\theta_{ij}$ sampled as a latent parameter constrained to the censoring interval (data augmentation) |
 
@@ -56,11 +59,29 @@ point-dependent (heteroscedastic) uncertainties, missing entries, and arbitrary
 censoring: upper limits, lower limits or intervals, with different limits for every
 point and every variable.
 
+Asymmetric uncertainties are read as a quoted value is. For $x^{+\sigma^+}_{-\sigma^-}$,
+for example $10^{+3}_{-1}$, the true value plausibly lies between about $x - \sigma^-$
+and $x + \sigma^+$: as a function of $\theta$ the likelihood is a Normal with scale
+$\sigma^-$ for $\theta < x$ and $\sigma^+$ for $\theta > x$. Written as a distribution
+of the measurement given the true value, the sides swap: the measurement scatters below
+$\theta$ with scale $\sigma^+$ and above it with scale $\sigma^-$,
+
+$$
+p(x \mid \theta) = \frac{2}{\sigma^- + \sigma^+}\,
+\phi\!\left(\frac{x - \theta}{s}\right), \qquad
+s = \begin{cases}\sigma^+ & x < \theta \\ \sigma^- & x \ge \theta.\end{cases}
+$$
+
+As a function of $\theta$ the piecewise form is continuous and so is its first
+derivative, but the second derivative of its logarithm jumps at $\theta = x$, from
+$-1/(\sigma^-)^2$ to $-1/(\sigma^+)^2$. The same distribution gives the probabilities
+of censored entries with asymmetric uncertainties.
+
 Exact and uncensored entries are compiled into the model as constants. The classical
 case without uncertainties therefore has no per-point parameters, and the case where
 every entry is uncertain reproduces the hierarchical model of Matzke et al. (2017).
-Where some entries of a row are fixed and others are latent, the joint density is
-evaluated through a `pm.Potential`; the latent parameters carry a proper pseudo-prior
+Where some entries of a row are fixed and others are latent (uncertain or censored),
+the joint density is evaluated through a `pm.Potential`; the latent parameters carry a proper pseudo-prior
 that the potential cancels exactly, so prior-predictive sampling and SMC still work.
 
 ### Missing data and non-detections
@@ -70,6 +91,75 @@ is missing must not depend on its unobserved value. Its true value is then infer
 from the other variables of the same point through the joint model. A non-detection
 is not missing at random, because it is missing *because* the value is small. Give it
 an upper limit instead; leaving it as `NaN` can bias the correlation.
+
+**Rows that are otherwise exact.** Split the true values of data point $i$ into the
+observed entries $O$ and the missing entries $M$. If every observed entry is exact and
+not censored, the missing entries can be integrated out of the model in closed form,
+because the marginal distribution of a sub-vector of a multivariate Normal is the
+multivariate Normal of the corresponding sub-vector of $\boldsymbol\mu$ and sub-matrix
+of $\boldsymbol\Sigma$:
+
+$$\boldsymbol x_{i,O} \sim \mathcal{MVN}(\boldsymbol\mu_O, \boldsymbol\Sigma_{OO}).$$
+
+The same holds for the multivariate Student-t of `robust=True`, with the same $\nu$.
+pybaycor therefore samples no parameter for these missing entries. The rows are
+grouped by their pattern of missing entries, and each group is one observed variable
+`obs_marginal_<pattern>` of the PyMC model (`1` for an observed variable, `0` for a
+missing one; with three variables, `obs_marginal_101` holds the rows in which only the
+second is missing). A row in which every variable is missing contributes nothing.
+Each of these variables has its own dimensions, `point_<pattern>` and
+`feature_<pattern>`, whose coordinates are the indices of its rows in the data and the
+names of its observed variables, so the observed data in the trace (and a pointwise
+log-likelihood) can be mapped back to the data points.
+
+The number of these variables is the number of distinct patterns, at most
+$2^d - 1$ for $d$ variables, and each needs its own factorisation of a sub-matrix of
+$\boldsymbol\Sigma$. The size of the model, the time to compile it and the cost of a
+gradient evaluation therefore grow with the number of patterns, not with the number
+of rows that share a pattern. Compilation is what is felt: for 200 points in 8
+variables with 15% of the entries missing (51 patterns) it took 3 to 4.5 minutes on a
+CI machine, against a few seconds with `marginalise_missing=False`, which samples the
+239 missing values instead. `build_model` warns when there are more than 30 patterns.
+
+The missing values are still reported in `vals` and by `inferred_values()`. After the
+fit, each posterior draw of $(\boldsymbol\mu, \boldsymbol\Sigma, \nu)$ is completed
+by one draw of $\boldsymbol x_{i,M}$ from its conditional distribution given
+$\boldsymbol x_{i,O}$. With
+
+$$\boldsymbol m = \boldsymbol\mu_M + \boldsymbol\Sigma_{MO} \boldsymbol\Sigma_{OO}^{-1}
+(\boldsymbol x_{i,O} - \boldsymbol\mu_O), \qquad
+\mathbf C = \boldsymbol\Sigma_{MM} - \boldsymbol\Sigma_{MO} \boldsymbol\Sigma_{OO}^{-1}
+\boldsymbol\Sigma_{OM},$$
+
+that distribution is $\mathcal{MVN}(\boldsymbol m, \mathbf C)$ for the Normal model.
+For the Student-t model it is a multivariate Student-t with $\nu + |O|$ degrees of
+freedom, location $\boldsymbol m$ and scale matrix
+$\mathbf C\,(\nu + \delta)/(\nu + |O|)$, where
+$\delta = (\boldsymbol x_{i,O} - \boldsymbol\mu_O)^{\mathsf T} \boldsymbol\Sigma_{OO}^{-1}
+(\boldsymbol x_{i,O} - \boldsymbol\mu_O)$ is the squared Mahalanobis distance of the
+observed entries: the missing part of an outlying row is more uncertain. These draws
+have exactly the posterior distribution that sampling the missing values as
+parameters gives, so the mean and standard deviation of `vals` keep their meaning.
+
+The variable `vals` of the PyMC model itself can only hold the conditional mean
+$\boldsymbol m$, whose posterior spread leaves out $\mathbf C$ and so understates the
+uncertainty of a missing value. `pybaycor.impute_missing` replaces it by the draws,
+and `pybaycor.fit_model` (which `BayesianCorrelation.fit` uses) calls it after every
+fit of a model from `build_model`, whichever algorithm ran; a point estimate
+(`method="map"`) gets the conditional mean. What a trace holds is recorded in the
+attribute `integrated_out_values` of `vals` (`"conditional_draw"` or
+`"conditional_mean"`), which survives writing the trace to a NetCDF file. Only a model that
+is sampled by calling PyMC directly (`pymc.sample`) is left with unmarked conditional
+means: `plot_data`, `inferred_values()` and `data_summary()` then draw the values
+themselves and warn, and `pybaycor.impute_missing(idata, data, info)` stores them.
+
+**Other rows.** If a row also contains an uncertain or censored entry, its true values
+are latent parameters anyway, and its missing entries are sampled with them. The same
+holds for a data set without any exact entry, which keeps the classic hierarchical
+structure (`theta_z`) for all its rows.
+`marginalise_missing=False` samples every missing entry as a latent value, as pybaycor
+0.3 did. The posterior is the same either way; integrating out leaves fewer parameters
+to sample.
 
 ### Measurement uncertainties
 

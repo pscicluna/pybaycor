@@ -201,7 +201,7 @@ py313 = { features = ["py313", "dev"] }
 
 [tool.pixi.tasks]
 test = "pytest -m 'not slow'"
-test-all = "pytest"
+test-all = "pytest --durations=40"
 test-cov = "pytest -m 'not slow' --cov=pybaycor --cov-report=term-missing"
 lint = "ruff check ."
 fmt = "ruff format ."

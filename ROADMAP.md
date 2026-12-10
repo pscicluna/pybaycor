@@ -114,11 +114,17 @@ Data are standardised internally, and `fit()` dispatches to NUTS (`pymc`, `nutpi
 ## 5. Remaining work
 
 Every open issue is listed here once, under the release it is planned for. The
-GitHub milestones `0.3.1` and `0.4.0` hold the same issues; the items under "Later"
+GitHub milestones `0.3.1`, `0.3.2` and `0.4.0` hold the same issues; the items under "Later"
 and "Waiting on upstream" have no milestone. Issues
 opened before this document was reorganised refer to "section 6, item N" and to
 "section 3.1" of the earlier version: those items are the entries below, and the old
 section 3 is now the [model page](https://pybaycor.readthedocs.io/en/latest/model.html).
+
+### 0.3.2: bug fix
+
+* **Asymmetric uncertainties** ([#35](https://github.com/pscicluna/pybaycor/issues/35)):
+  `sigma_lower` and `sigma_upper` were applied to the wrong sides of the measurement.
+  Results change for fits with asymmetric uncertainties only.
 
 ### 0.3.1: documentation and housekeeping
 
@@ -166,12 +172,30 @@ No change to the model or to the results of default fits.
   observed variable to attach it to), and, where there are latent true values, whether
   the likelihood should be conditional on them or marginalised over them, which give
   different answers. This overlaps with #10, so the two are designed together.
-* **Marginalised likelihood** ([#12](https://github.com/pscicluna/pybaycor/issues/12)):
-  for Gaussian, uncensored rows with symmetric uncertainties the latent values can be
-  integrated out, $x_i \sim \mathcal N(\mu, \Sigma + \mathrm{diag}(\sigma_i^2))$, which
-  removes the per-entry parameters for large `n_points`. Missing entries can be
-  integrated out in the same way, row by row (see the discussion in the issue and the
-  deferred idea in #18).
+* **Marginalised likelihood** ([#12](https://github.com/pscicluna/pybaycor/issues/12)),
+  in two steps.
+  * *Done:* missing entries of rows whose other entries are exact and uncensored are
+    integrated out (the idea deferred from #18), for the Normal and the Student-t
+    model. Rows are grouped by missingness pattern (each group keeps the indices of
+    its rows as a coordinate, for #25), the imputed values in `vals` are drawn from
+    the conditional distribution after the fit by `fit_model`, and
+    `marginalise_missing=False` keeps the latent formulation for comparison. The model
+    has one observed variable per pattern, and the time to compile it grows with their
+    number: measured in CI for 200 points in 8 variables with 15% of the entries missing
+    (51 patterns), compiling the log-density and its gradient took 3 to 4.5 minutes,
+    against seconds with `marginalise_missing=False`, while evaluating the gradient was
+    fast with both (200 evaluations in a few seconds); `build_model` warns above 30
+    patterns. A remedy that is not implemented: evaluate the groups as one batched term
+    (covariances padded with an identity block on the missing variables, one batched
+    Cholesky factorisation), whose graph does not grow with the number of patterns, at
+    the price of losing the per-pattern observed variables.
+  * *Remaining:* for Gaussian, uncensored rows with symmetric uncertainties the latent
+    values can be integrated out as well,
+    $x_i \sim \mathcal N(\mu, \Sigma + \mathrm{diag}(\sigma_i^2))$, restricted to the
+    observed entries where some are missing. This removes the per-entry parameters for
+    large `n_points`. It does not apply to the Student-t model (a Student-t plus
+    Normal measurement error is not a Student-t), nor to censored or asymmetric
+    entries, and it needs the benchmark asked for in the issue.
 
 ### Later
 

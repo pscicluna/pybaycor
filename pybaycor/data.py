@@ -6,7 +6,8 @@ a data set into a single canonical form that the model builder consumes:
 * ``values``: ``(n_points, n_dim)`` observed values (``NaN`` for fully missing
   entries; censored entries may use ``NaN`` with explicit limits),
 * ``sigma_lower`` / ``sigma_upper``: ``(n_points, n_dim)`` measurement uncertainties
-  below and above the value (equal for symmetric errors; ``0`` means *exact*),
+  below and above the value, as in a quoted ``x (+sigma_upper, -sigma_lower)`` (equal
+  for symmetric errors; ``0`` means *exact*),
 * ``lower`` / ``upper``: ``(n_points, n_dim)`` censoring bounds (``-inf``/``+inf`` when
   unbounded).
 
@@ -247,9 +248,11 @@ class CorrelationData:
         When ``n_points == n_dim`` a 1-D input is ambiguous and a 2-D
         array is required.
     sigma_lower, sigma_upper : array_like, optional
-        Asymmetric uncertainties below and above the value (two-piece Normal errors),
-        with the same shape rules as ``sigma``. Both must be given together and cannot
-        be combined with ``sigma``.
+        Asymmetric uncertainties below and above the value, as in a quoted
+        ``x (+sigma_upper, -sigma_lower)``: the true value is taken to lie about
+        ``sigma_lower`` below to ``sigma_upper`` above the measurement (two-piece
+        Normal errors). Same shape rules as ``sigma``. Both must be given together and
+        cannot be combined with ``sigma``.
     censoring : array_like, optional
         Per-entry censoring flags with the same shape as ``data`` (or a scalar applied
         to everything). Each flag is one of ``0``/``"observed"``; ``-1``/``"upper"``
@@ -420,8 +423,9 @@ class CorrelationData:
         if n_empty:
             warnings.warn(
                 f"{n_empty} data point(s) have every variable missing; they carry no "
-                "information and only add parameters to the model, so consider removing "
-                "them",
+                "information, so consider removing them (their values are sampled, which "
+                "adds parameters to the model, only with marginalise_missing=False or "
+                "when no entry of the data is exact)",
                 UserWarning,
                 skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
             )
@@ -519,7 +523,15 @@ class CorrelationData:
 
     @property
     def n_latent(self) -> int:
-        """Number of latent true values the model must sample."""
+        """Number of entries whose true value is not fixed by the data.
+
+        These are the uncertain, censored and missing entries (:attr:`is_latent`). It is
+        an upper bound on the number of latent values the model samples: by default the
+        missing entries of rows whose other entries are all exact and uncensored are
+        integrated out instead (``ModelInfo.n_marginalised`` of them, see
+        :func:`~pybaycor.model.build_model`), and
+        :meth:`pybaycor.BayesianCorrelation.describe` reports the number that is sampled.
+        """
         return int(self.is_latent.sum())
 
     @property
@@ -607,9 +619,12 @@ class CorrelationData:
             Symmetric uncertainties on ``x`` and ``y``; scalar or ``(n_points,)``.
             ``None`` means exact.
         x_err_lower, x_err_upper, y_err_lower, y_err_upper : array_like, optional
-            Asymmetric uncertainties (below and above the value) on ``x`` and ``y``;
-            scalar or ``(n_points,)``. Lower and upper must be given together for a
-            variable and cannot be combined with that variable's symmetric ``*_err``.
+            Asymmetric uncertainties below and above the value of ``x`` and of ``y``, as
+            in a quoted ``x (+x_err_upper, -x_err_lower)``: the true value is taken to
+            lie about ``x_err_lower`` below to ``x_err_upper`` above the measurement
+            (two-piece Normal errors). Scalar or ``(n_points,)``. Lower and upper must
+            be given together for a variable and cannot be combined with that
+            variable's symmetric ``*_err``.
         x_censoring, y_censoring : array_like, optional
             Per-point censoring flags (see :class:`CorrelationData`).
         names : list of str, optional
