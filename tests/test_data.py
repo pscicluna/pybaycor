@@ -379,6 +379,13 @@ class TestCensoring:
             warnings.simplefilter("error")
             CorrelationData(np.arange(12.0).reshape(6, 2))
 
+    def test_rows_with_nothing_observed_warn(self, x):
+        xx = x.copy()
+        xx[[2, 5], :] = np.nan
+        with pytest.warns(UserWarning, match="2 data point.s. have every variable missing"):
+            cd = CorrelationData(xx)
+        assert cd.n_missing == 2 * x.shape[1]
+
     def test_few_missing_entries_do_not_warn(self, x):
         xx = x.copy()
         xx[0, 0] = xx[3, 1] = xx[7, 2] = np.nan

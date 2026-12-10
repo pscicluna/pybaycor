@@ -416,6 +416,15 @@ class CorrelationData:
                     # arrive through BayesianCorrelation.
                     skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
                 )
+        n_empty = int((~present).all(axis=1).sum())
+        if n_empty:
+            warnings.warn(
+                f"{n_empty} data point(s) have every variable missing; they carry no "
+                "information and only add parameters to the model, so consider removing "
+                "them",
+                UserWarning,
+                skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
+            )
 
     # ------------------------------------------------------------------ properties
     @property

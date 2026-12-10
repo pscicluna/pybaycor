@@ -374,12 +374,22 @@ def build_model(
         """Return the named data array, as a :func:`pymc.Data` container when mutable."""
         return pm.Data(name, values[name]) if mutable_values else values[name]
 
+    # In standardised units the default starting point (means 0, scales of order 1) is
+    # already close to the data. In raw units it can be many orders of magnitude away,
+    # which gives the sampler a hopeless starting density, so start at the centre and
+    # spread of the data instead.
+    init_mu = init_stds = init_chol = None
+    if not standardize:
+        raw = Standardisation.from_data(z)
+        init_mu, init_stds = raw.loc, raw.scale
+        init_chol = np.diag(raw.scale)[np.tril_indices(d)]  # packed, zero correlation
+
     with pm.Model(coords=coords) as model:
         # ---- population-level parameters (standardised units) -------------------
         mu_mean, mu_sd = hp["mu"]
-        mu_z = pm.Normal("mu_z", mu=mu_mean, sigma=mu_sd, dims="feature")
+        mu_z = pm.Normal("mu_z", mu=mu_mean, sigma=mu_sd, dims="feature", initval=init_mu)
         if independent:
-            stds_z = pm.HalfCauchy("stds_z", beta=hp["sigma"], dims="feature")
+            stds_z = pm.HalfCauchy("stds_z", beta=hp["sigma"], dims="feature", initval=init_stds)
             chol = pt.diag(stds_z)
             corr = pt.eye(d)
         else:
@@ -390,6 +400,7 @@ def build_model(
                 sd_dist=pm.HalfCauchy.dist(beta=hp["sigma"], shape=(d,)),
                 compute_corr=True,
                 store_in_trace=False,
+                initval=init_chol,
             )
         cov_z = chol.dot(chol.T)
 

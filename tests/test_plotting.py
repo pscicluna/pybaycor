@@ -116,15 +116,82 @@ def test_missing_coordinates_have_axis_rugs():
         color_fitted="blue",
         scatter_kwargs={},
     )
-    rugs = {line.get_label(): line for line in ax.lines}
-    assert {"missing x", "missing y"} <= set(rugs)
-    # Tick markers that point into the panel, so the edge of the axes does not cut them.
-    assert rugs["missing x"].get_marker() == 1  # TICKRIGHT, on the y axis
-    assert rugs["missing y"].get_marker() == 2  # TICKUP, on the x axis
-    assert all(rugs[label].get_clip_on() for label in ("missing x", "missing y"))
+    # Tick markers that point into the panel, so the edge of the axes does not cut them:
+    # TICKRIGHT (1) on the y axis where x is missing, TICKUP (2) on the x axis where y is.
+    rugs = {line.get_marker(): line for line in ax.lines}
+    assert {1, 2} <= set(rugs)
+    assert rugs[1].get_clip_on() and rugs[2].get_clip_on()
+    # One legend entry for both, with a label that does not depend on the panel.
+    labels = [line.get_label() for line in ax.lines]
+    assert labels.count("one coordinate missing") == 1
     for collection in ax.collections:
         if isinstance(collection, LineCollection):
             assert all(np.isfinite(segment).all() for segment in collection.get_segments())
+    plt.close(fig)
+
+
+@pytest.mark.filterwarnings("ignore:.*weakly identified:UserWarning")
+@pytest.mark.filterwarnings("ignore:.*every variable missing:UserWarning")
+def test_censored_or_empty_rows_with_missing_coordinates():
+    from pybaycor import CorrelationData, Standardisation
+    from pybaycor.model import ModelInfo
+    from pybaycor.plotting import _draw_panel, _PosteriorSummary
+
+    nan = np.nan
+    values = np.array(
+        [
+            [1.0, 1.2],
+            [1.5, 1.0],
+            [nan, 0.5],  # x missing, y observed: tick on the y axis
+            [nan, nan],  # x an upper limit, y missing: caret on the x axis
+            [nan, nan],  # x missing, y interval-censored: dashed segment on the y axis
+            [nan, nan],  # nothing observed: not drawn at all
+        ]
+    )
+    lower = np.full(values.shape, nan)
+    upper = np.full(values.shape, nan)
+    upper[3, 0] = 0.8
+    lower[4, 1], upper[4, 1] = 0.2, 0.9
+    data = CorrelationData(values, lower=lower, upper=upper)
+    assert data.is_missing.all(axis=1).sum() == 1
+    summary = _PosteriorSummary(
+        mu=np.zeros(2),
+        cov=np.eye(2),
+        vals_mean=np.nan_to_num(values),
+        vals_sd=np.full(values.shape, 0.1),
+        mu_draws=None,
+        cov_draws=None,
+    )
+    info = ModelInfo(
+        transform=Standardisation.identity(2), robust=False, error_scale=False, case="augmented"
+    )
+    fig, ax = plt.subplots()
+    _draw_panel(
+        ax,
+        data,
+        summary,
+        info,
+        0,
+        1,
+        plot_input=True,
+        plot_fitted=True,
+        prob=0.95,
+        color_input="black",
+        color_fitted="blue",
+        scatter_kwargs={},
+    )
+    markers = [line.get_marker() for line in ax.lines]
+    assert 1 in markers  # TICKRIGHT: the plain rug
+    assert 4 in markers  # CARETLEFT: an upper limit on x, true value to the left
+    dashed = [line for line in ax.lines if line.get_linestyle() == "--"]
+    assert len(dashed) == 1
+    np.testing.assert_allclose(dashed[0].get_ydata(), [0.2, 0.9])
+    labels = [line.get_label() for line in ax.lines]
+    assert labels.count("one coordinate missing") == 1
+    assert labels.count("limit, other coordinate missing") == 1
+    # The inferred values of rows 2, 3 and 4 are overlaid; the empty row 5 is not.
+    (inferred,) = [c for c in ax.containers if c.get_label() == "inferred true values"]
+    assert len(inferred.lines[0].get_xdata()) == 3
     plt.close(fig)
 
 

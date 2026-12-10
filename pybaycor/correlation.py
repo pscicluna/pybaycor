@@ -573,11 +573,10 @@ class BayesianCorrelation:
             # ...and its missing pattern.
             sim = np.where(d.is_missing, np.nan, sim)
             with warnings.catch_warnings():
-                # The real data already raised the pairwise identifiability warning;
-                # do not repeat it for every simulated data set.
-                warnings.filterwarnings(
-                    "ignore", message=".*weakly identified", category=UserWarning
-                )
+                # The real data already raised the warnings about its missing pattern;
+                # do not repeat them for every simulated data set.
+                for pattern in (".*weakly identified", ".*every variable missing"):
+                    warnings.filterwarnings("ignore", message=pattern, category=UserWarning)
                 sim_data = CorrelationData(
                     sim,
                     sigma_lower=d.sigma_lower,

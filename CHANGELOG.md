@@ -6,7 +6,7 @@ All notable changes to pybaycor are documented here. The format follows
 
 ## [0.3.1] - unreleased
 
-Documentation and housekeeping; the model and its results are unchanged.
+Documentation and housekeeping; the model and the results of default fits are unchanged.
 
 ### Added
 
@@ -33,9 +33,26 @@ Documentation and housekeeping; the model and its results are unchanged.
   inwards from the axis, so they are no longer cut in half by the edge of the panel
   ([#18](https://github.com/pscicluna/pybaycor/issues/18)).
 - README: the "Missing data" section follows "Censored data", which it refers to.
+- `CorrelationData` warns about data points in which every variable is missing: they
+  carry no information and only add parameters. `plot_data` no longer draws their
+  inferred values ([#18](https://github.com/pscicluna/pybaycor/issues/18)).
+- `plot_data`: a row whose known coordinate is censored and whose other coordinate is
+  missing is drawn on the axis as an open caret pointing towards the allowed values,
+  or as a dashed segment for an interval, instead of a plain tick. The legend entries
+  for these marks are "one coordinate missing" and "limit, other coordinate missing",
+  which read correctly in every panel of a multi-panel figure
+  ([#18](https://github.com/pscicluna/pybaycor/issues/18)).
 - The slow MCMC recovery tests and the JAX and nutpie back-end tests run in CI on pull
   requests that change the package or the tests, weekly, and on demand
   (`.github/workflows/slow-tests.yml`); before, they only ran locally.
+
+### Fixed
+
+- With `standardize=False`, sampling starts at the centre and spread of the data
+  instead of at means of 0 and scales of order 1. For data far from zero the old
+  starting point had a log-density of about -1e10
+  ([#18](https://github.com/pscicluna/pybaycor/issues/18)). The default, standardised
+  fits are unaffected.
 
 ## [0.3.0] - 2026-10-21
 

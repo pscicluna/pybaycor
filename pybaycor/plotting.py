@@ -293,6 +293,64 @@ class _PosteriorSummary:
         return cls(mu, cov, vals_mean, vals_sd, mu_draws, cov_draws)
 
 
+# Markers of the axis rugs: (plain tick, upper limit, lower limit), all drawn inwards.
+_RUG_ON_X = (2, 4, 5)  # TICKUP, CARETLEFT, CARETRIGHT: the x coordinate is known
+_RUG_ON_Y = (1, 7, 6)  # TICKRIGHT, CARETDOWN, CARETUP: the y coordinate is known
+_RUG_LABEL = "one coordinate missing"
+_RUG_CENSORED_LABEL = "limit, other coordinate missing"
+_RUG_INSET = 0.03  # axes fraction at which the marks for censored entries sit
+
+
+def _draw_missing_rugs(ax: Axes, data: CorrelationData, i: int, j: int, color: str) -> None:
+    """Mark rows with exactly one of the two coordinates missing on the axes.
+
+    A row whose ``y`` is missing is marked on the x axis at its ``x`` value, and vice
+    versa. If the known coordinate is observed the mark is a tick; if it is a limit it is
+    an open caret pointing towards the allowed values; if it is interval-censored it is a
+    dashed segment spanning the interval.
+    """
+    labelled: set[str] = set()
+
+    def draw(on_x: bool, along: Any, across: float, label: str, **kw: Any) -> None:
+        along = np.asarray(along, dtype=float)
+        fixed = np.full(along.shape, across)
+        transform = ax.get_xaxis_transform() if on_x else ax.get_yaxis_transform()
+        # One legend entry per kind of mark, however many artists draw it.
+        kw["label"] = "_nolegend_" if label in labelled else label
+        labelled.add(label)
+        ax.plot(
+            *((along, fixed) if on_x else (fixed, along)), transform=transform, color=color, **kw
+        )
+
+    for known, other, on_x in ((i, j, True), (j, i, False)):
+        rows = data.is_missing[:, other] & ~data.is_missing[:, known]
+        if not rows.any():
+            continue
+        pos = _plot_positions(data, known)
+        tick, caret_upper, caret_lower = _RUG_ON_X if on_x else _RUG_ON_Y
+        plain = rows & ~data.is_censored[:, known]
+        if plain.any():
+            draw(on_x, pos[plain], 0.0, _RUG_LABEL, marker=tick, markersize=8, linestyle="none")
+        for mask, marker in (
+            (rows & data.is_upper_limit[:, known], caret_upper),
+            (rows & data.is_lower_limit[:, known], caret_lower),
+        ):
+            if mask.any():
+                draw(
+                    on_x,
+                    pos[mask],
+                    _RUG_INSET,
+                    _RUG_CENSORED_LABEL,
+                    marker=marker,
+                    markersize=7,
+                    markerfacecolor="none",
+                    linestyle="none",
+                )
+        for k in np.nonzero(rows & data.is_interval[:, known])[0]:
+            span = [data.lower[k, known], data.upper[k, known]]
+            draw(on_x, span, _RUG_INSET, _RUG_CENSORED_LABEL, linestyle="--", lw=1.0)
+
+
 def _draw_panel(
     ax: Axes,
     data: CorrelationData,
@@ -349,35 +407,13 @@ def _draw_panel(
             )
         if data.has_censoring:
             _draw_censoring(ax, data, i, j, color_input)
-        missing_x = data.is_missing[:, i] & ~data.is_missing[:, j]
-        missing_y = data.is_missing[:, j] & ~data.is_missing[:, i]
-        if np.any(missing_x):
-            ax.plot(
-                np.zeros(int(missing_x.sum())),
-                y[missing_x],
-                marker=1,  # matplotlib.markers.TICKRIGHT: drawn inwards from the axis
-                markersize=8,
-                linestyle="none",
-                transform=ax.get_yaxis_transform(),
-                color=color_input,
-                label="missing x",
-            )
-        if np.any(missing_y):
-            ax.plot(
-                x[missing_y],
-                np.zeros(int(missing_y.sum())),
-                marker=2,  # matplotlib.markers.TICKUP: drawn inwards from the axis
-                markersize=8,
-                linestyle="none",
-                transform=ax.get_xaxis_transform(),
-                color=color_input,
-                label="missing y",
-            )
+        _draw_missing_rugs(ax, data, i, j, color_input)
 
     if plot_fitted and info.has_latent and summ.vals_mean is not None:
         mean = summ.vals_mean
         sd = summ.vals_sd
-        latent = data.is_latent[:, i] | data.is_latent[:, j]
+        # Rows with every variable missing only reproduce the population distribution.
+        latent = (data.is_latent[:, i] | data.is_latent[:, j]) & ~data.is_missing.all(axis=1)
         if np.any(latent):
             mx, my = mean[latent, i], mean[latent, j]
             connectors = latent & visible
@@ -462,7 +498,9 @@ def plot_data(
     uncertain entries; censored entries are drawn as open markers with an arrow pointing
     in the direction of the allowed values (down for a *y* upper limit, up for a lower
     limit, left/right for *x*) or, for interval censoring, a dashed segment spanning the
-    interval. Missing entries with one available coordinate appear as axis rugs.
+    interval. Rows with one of the two coordinates missing appear as marks on the axis of
+    the known coordinate: ticks, or open carets and dashed segments if that coordinate is
+    censored. Rows with every variable missing are not drawn.
     For latent models the posterior mean and standard deviation of the inferred
     true values are overlaid; connectors are drawn only for complete input pairs. The
     ellipse containing probability ``prob`` of the fitted Gaussian with the posterior
