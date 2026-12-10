@@ -484,7 +484,7 @@ class BayesianCorrelation:
         *,
         n_sim: int = 50,
         statistic: str = "mean",
-        random_seed: int | None = None,
+        random_seed: int | np.random.Generator | None = None,
         draws: int = 300,
         tune: int = 300,
         chains: int = 2,
@@ -512,8 +512,8 @@ class BayesianCorrelation:
             Number of simulated data sets.
         statistic : {"mean", "median"}
             Posterior statistic of ``|rho|`` to compare.
-        random_seed : int, optional
-            Seed.
+        random_seed : int or numpy.random.Generator, optional
+            Seed, or a generator to draw from.
         draws, tune, chains, method, nuts_sampler, progressbar
             Settings for the fits of the simulated data sets.
         return_null_distribution : bool
