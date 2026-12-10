@@ -14,6 +14,7 @@ import pandas as pd
 import xarray as xr
 from numpy.typing import ArrayLike
 
+from ._simulate import simulate_data
 from .data import CorrelationData, Standardisation
 from .inference import Method, NutsSampler, fit_model
 from .model import ModelInfo, build_model, set_model_values
@@ -553,42 +554,20 @@ class BayesianCorrelation:
         nu_s = post["nu"].stack(sample=sample_dims).to_numpy() if "nu" in post else None
         n_samp = mu_s.shape[0]
 
-        d = self.data
-        n, k = d.shape
         stats = np.empty(n_sim)
         sim_model: Any = None
         sim_info: ModelInfo | None = None
         for s in range(n_sim):
             idx = int(rng.integers(n_samp))
-            true = rng.normal(size=(n, k)) * sd_s[idx] + mu_s[idx]
-            if nu_s is not None:
-                w = np.sqrt(nu_s[idx] / rng.chisquare(nu_s[idx], size=(n, 1)))
-                true = mu_s[idx] + (true - mu_s[idx]) * w
-            # Two-piece Normal measurement noise (reduces to Normal for symmetric errors).
-            # As in the model, the measurement scatters below the true value with the
-            # scale sigma_upper and above it with sigma_lower.
-            below = rng.uniform(size=(n, k)) < d.sigma_upper / np.maximum(
-                d.sigma_lower + d.sigma_upper, 1e-300
+            # Independent variables (the null), with the measurement noise, censoring
+            # pattern and missing pattern of the real data set.
+            sim_data = simulate_data(
+                self.data,
+                mu_s[idx],
+                rng,
+                stds=sd_s[idx],
+                nu=None if nu_s is None else nu_s[idx],
             )
-            noise = np.abs(rng.normal(size=(n, k)))
-            sim = true + np.where(below, -noise * d.sigma_upper, noise * d.sigma_lower)
-            # Keep the censoring pattern of the real data set...
-            sim = np.where(d.is_censored, d.values, sim)
-            # ...and its missing pattern.
-            sim = np.where(d.is_missing, np.nan, sim)
-            with warnings.catch_warnings():
-                # The real data already raised the warnings about its missing pattern;
-                # do not repeat them for every simulated data set.
-                for pattern in (".*weakly identified", ".*every variable missing"):
-                    warnings.filterwarnings("ignore", message=pattern, category=UserWarning)
-                sim_data = CorrelationData(
-                    sim,
-                    sigma_lower=d.sigma_lower,
-                    sigma_upper=d.sigma_upper,
-                    lower=np.where(np.isfinite(d.lower), d.lower, np.nan),
-                    upper=np.where(np.isfinite(d.upper), d.upper, np.nan),
-                    names=d.names,
-                )
             if sim_model is None:
                 # The simulated data sets share the uncertainty and censoring pattern of
                 # the real data, so one model with mutable values serves all of them.
