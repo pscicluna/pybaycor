@@ -9,7 +9,11 @@ a data set into a single canonical form that the model builder consumes:
   below and above the value, as in a quoted ``x (+sigma_upper, -sigma_lower)`` (equal
   for symmetric errors; ``0`` means *exact*),
 * ``lower`` / ``upper``: ``(n_points, n_dim)`` censoring bounds (``-inf``/``+inf`` when
-  unbounded).
+  unbounded),
+* ``detection_limit`` / ``saturation_limit``: ``(n_points, n_dim)`` optional thresholds
+  beyond which a measurement of the entry would have been reported as a limit (``NaN``
+  when unknown). They describe how the data were taken, are used when replicated data
+  sets are simulated, and do not enter the likelihood.
 
 Each entry is classified as exact, uncertain or missing, and non-missing entries
 may be observed or censored (upper limit, lower limit or interval).
@@ -266,6 +270,14 @@ class CorrelationData:
         the most general way of specifying arbitrary per-point, per-variable censoring.
     names : sequence of str, optional
         Variable names, used for labelling. Defaults to ``x0, x1, ...``.
+    detection_limit : array_like, optional
+        For each entry, the value below which a measurement would have been reported
+        as an upper limit (at that value) instead of as a measurement. Same shape rules
+        as ``sigma``: a scalar, one value per variable, or an ``(n_points, n_dim)``
+        array; ``NaN`` means unknown. See the Notes.
+    saturation_limit : array_like, optional
+        The counterpart for lower limits: the value above which a measurement would
+        have been reported as a lower limit (at that value). Same rules.
 
     Attributes
     ----------
@@ -273,6 +285,31 @@ class CorrelationData:
         Canonical arrays described in the module docstring.
     censoring : ndarray of int, shape (n_points, n_dim)
         ``0`` observed, ``-1`` upper limit, ``1`` lower limit, ``2`` interval.
+    detection_limit, saturation_limit : ndarray of shape (n_points, n_dim)
+        The thresholds after the rules in the Notes were applied; ``NaN`` where
+        unknown.
+
+    Notes
+    -----
+    ``detection_limit`` and ``saturation_limit`` do not change the model or the fit:
+    with a known limit for every censored entry, the likelihood of censored data is
+    the one the model already uses (the density of a measurement, and the probability
+    of lying beyond its limit for a censored entry). They say how the data were taken,
+    which is what a simulation of replicated data sets needs to know in order to
+    censor entries that happen to be measurements in the input; see
+    :meth:`pybaycor.BayesianCorrelation.sample_posterior_predictive`.
+
+    The thresholds are completed and checked as follows:
+
+    * an upper limit is its own detection limit and a lower limit its own saturation
+      limit, whatever was given for them. If a finite threshold was given for such an
+      entry and differs from its limit, a ``UserWarning`` says so and the entry's own
+      limit is used; pass ``NaN`` for the censored entries to say nothing about them;
+    * a measured value below its detection limit, or above its saturation limit,
+      contradicts the threshold and raises a ``ValueError``;
+    * where both thresholds of an entry are known, the detection limit must be below
+      the saturation limit (``ValueError`` otherwise);
+    * the thresholds of interval-censored entries are not used and are set to ``NaN``.
 
     Examples
     --------
@@ -291,6 +328,8 @@ class CorrelationData:
     lower: NDArray[np.float64] = field(repr=False)
     upper: NDArray[np.float64] = field(repr=False)
     censoring: NDArray[np.int_] = field(repr=False)
+    detection_limit: NDArray[np.float64] = field(repr=False)
+    saturation_limit: NDArray[np.float64] = field(repr=False)
     names: list[str] = field(default_factory=list)
 
     # ------------------------------------------------------------------ construction
@@ -305,6 +344,8 @@ class CorrelationData:
         *,
         sigma_lower: ArrayLike | None = None,
         sigma_upper: ArrayLike | None = None,
+        detection_limit: ArrayLike | None = None,
+        saturation_limit: ArrayLike | None = None,
     ) -> None:
         values = np.asarray(data, dtype=float)
         if values.ndim == 1:
@@ -403,6 +444,9 @@ class CorrelationData:
             self.names = [str(v) for v in names]
             if len(self.names) != d:
                 raise ValueError(f"names has {len(self.names)} entries but data has {d} variables")
+        self.detection_limit, self.saturation_limit = self._thresholds(
+            detection_limit, saturation_limit
+        )
         present = ~missing
         for j, name in enumerate(self.names):
             if not present[:, j].any():
@@ -428,6 +472,54 @@ class CorrelationData:
                 UserWarning,
                 skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
             )
+
+    def _thresholds(
+        self, detection_limit: ArrayLike | None, saturation_limit: ArrayLike | None
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Complete and check the thresholds; see the Notes of the class."""
+        shape = self.values.shape
+        given = {
+            "detection_limit": (detection_limit, self.censoring == UPPER_LIMIT, self.upper),
+            "saturation_limit": (saturation_limit, self.censoring == LOWER_LIMIT, self.lower),
+        }
+        out = {}
+        for name, (threshold, own, limit) in given.items():
+            arr = np.full(shape, np.nan) if threshold is None else _as_2d(name, threshold, shape)
+            if np.isinf(arr).any():
+                raise ValueError(f"{name} must be finite; use NaN where it is unknown")
+            differs = own & np.isfinite(arr) & ~np.isclose(arr, limit, rtol=1e-9, atol=0.0)
+            if differs.any():
+                kind = "upper" if name == "detection_limit" else "lower"
+                idx = tuple(int(i) for i in np.argwhere(differs)[0])
+                warnings.warn(
+                    f"{name} differs from the limit of {int(differs.sum())} {kind} "
+                    f"limit(s) (first at {idx}: {arr[idx]:g} against a limit of "
+                    f"{limit[idx]:g}); a censored entry is censored at its own limit, which "
+                    f"is used instead. Pass NaN in {name} for the censored entries to "
+                    "avoid this warning",
+                    UserWarning,
+                    skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
+                )
+            arr = np.where(own, limit, arr)
+            arr[self.censoring == INTERVAL] = np.nan
+            out[name] = arr
+        detection, saturation = out["detection_limit"], out["saturation_limit"]
+        if np.any(detection >= saturation):
+            raise ValueError("detection_limit must be below saturation_limit")
+        measured = self.is_observed
+        for name, beyond, word in (
+            ("detection_limit", measured & (self.values < detection), "below"),
+            ("saturation_limit", measured & (self.values > saturation), "above"),
+        ):
+            if beyond.any():
+                idx = tuple(int(i) for i in np.argwhere(beyond)[0])
+                raise ValueError(
+                    f"{int(beyond.sum())} measured value(s) lie {word} their {name} (first "
+                    f"at {idx}: {self.values[idx]:g} against {out[name][idx]:g}); such a "
+                    "measurement would have been reported as a limit, so mark the entry "
+                    f"as censored or correct its {name}"
+                )
+        return detection, saturation
 
     # ------------------------------------------------------------------ properties
     @property
@@ -535,6 +627,41 @@ class CorrelationData:
         """Whether any entry is censored."""
         return bool(self.is_censored.any())
 
+    @property
+    def thresholds_known(self) -> NDArray[np.bool_]:
+        """Per variable: whether a replicated data set can reproduce its censoring.
+
+        ``True`` for a variable without censored entries. For a variable with upper
+        limits, every measured entry needs a known ``detection_limit``; with lower
+        limits, a known ``saturation_limit``. A variable with interval-censored
+        entries is ``False``: nothing says when a measurement becomes an interval.
+        Where this is ``True``, the censored entries of a replicated data set are
+        drawn from the model like everything else, and the distribution of the
+        variable in the input can be compared with its distribution in replicated
+        data sets.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from pybaycor import CorrelationData
+        >>> x = np.array([[1.0, 2.0], [2.0, 3.5], [0.5, 1.0], [1.5, 1.0]])
+        >>> censoring = [[0, 0], [0, 0], [0, "upper"], [0, "upper"]]
+        >>> CorrelationData(x, censoring=censoring).thresholds_known
+        array([ True, False])
+        >>> cd = CorrelationData(x, censoring=censoring, detection_limit=[np.nan, 1.0])
+        >>> cd.thresholds_known
+        array([ True,  True])
+        """
+        measured = self.is_observed
+        no_detection = measured & ~np.isfinite(self.detection_limit)
+        no_saturation = measured & ~np.isfinite(self.saturation_limit)
+        unknown = (
+            (self.is_upper_limit.any(axis=0) & no_detection.any(axis=0))
+            | (self.is_lower_limit.any(axis=0) & no_saturation.any(axis=0))
+            | self.is_interval.any(axis=0)
+        )
+        return ~unknown
+
     # ------------------------------------------------------------------ helpers
     def describe(self) -> str:
         """Return a short human-readable description of the data set.
@@ -569,6 +696,16 @@ class CorrelationData:
                 bits.append(f"{lo} lower limits")
             if iv:
                 bits.append(f"{iv} interval-censored")
+            measured = self.is_observed[:, j]
+            for label, threshold in (
+                ("detection", self.detection_limit),
+                ("saturation", self.saturation_limit),
+            ):
+                known = int((measured & np.isfinite(threshold[:, j])).sum())
+                if known:
+                    bits.append(
+                        f"{label} limit known for {known} of {int(measured.sum())} measured"
+                    )
             lines.append(f"  {name}: " + ", ".join(bits))
         return "\n".join(lines)
 
@@ -582,6 +719,8 @@ class CorrelationData:
         new.upper = transform.forward(self.upper)
         new.censoring = self.censoring.copy()
         new.names = list(self.names)
+        new.detection_limit = transform.forward(self.detection_limit)
+        new.saturation_limit = transform.forward(self.saturation_limit)
         return new
 
     @classmethod

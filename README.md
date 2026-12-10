@@ -142,6 +142,12 @@ measurement would fall below (above, between) the limit(s); a censored entry wit
 The inferred true values of all latent entries are available as `bc.inferred_values()`
 and as the trace variable `vals`.
 
+If the limit that applied to the measured entries is known as well (the value below
+which a measurement would have been reported as an upper limit), it can be given with
+`detection_limit=` (and `saturation_limit=` for lower limits). This does not change
+the fit; it makes the posterior predictive checks of censored variables valid, because
+replicated data sets can then be censored like the real one.
+
 ### Missing data
 
 A `NaN` in `data` with no censoring bounds is treated as **missing at random** (MAR):

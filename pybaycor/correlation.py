@@ -66,6 +66,13 @@ class BayesianCorrelation:
     lower, upper : array_like of shape (n_points, n_dim), optional
         Explicit censoring bounds (``NaN``/``±inf`` = unbounded); any finite bound makes
         the entry censored.
+    detection_limit, saturation_limit : array_like, optional
+        For each entry, the value below which a measurement would have been reported
+        as an upper limit, and the value above which it would have been reported as a
+        lower limit: a scalar, one value per variable, or ``(n_points, n_dim)``;
+        ``NaN`` = unknown. They do not change the model or the fit. They are used by
+        :meth:`sample_posterior_predictive`, where they let any entry of a replicated
+        data set be censored; see :class:`~pybaycor.data.CorrelationData`.
     robust : bool, default False
         Use the multivariate Student-t likelihood (recommended in the presence of
         outliers); adds the ``nu`` parameter.
@@ -132,6 +139,8 @@ class BayesianCorrelation:
         censoring: ArrayLike | None = None,
         lower: ArrayLike | None = None,
         upper: ArrayLike | None = None,
+        detection_limit: ArrayLike | None = None,
+        saturation_limit: ArrayLike | None = None,
         robust: bool = False,
         names: list[str] | None = None,
         priors: dict[str, Any] | None = None,
@@ -153,6 +162,8 @@ class BayesianCorrelation:
                 "censoring": censoring,
                 "lower": lower,
                 "upper": upper,
+                "detection_limit": detection_limit,
+                "saturation_limit": saturation_limit,
                 "names": names,
             }
             given = [k for k, v in extras.items() if v is not None]
@@ -195,6 +206,8 @@ class BayesianCorrelation:
                 lower=lower,
                 upper=upper,
                 names=names,
+                detection_limit=detection_limit,
+                saturation_limit=saturation_limit,
             )
 
         priors = dict(priors or {})
@@ -502,10 +515,21 @@ class BayesianCorrelation:
           the entry's quoted uncertainties (times the error-scale factor, if inferred);
         * an entry that is censored in the input is simulated in the same way and then
           compared with the limits of that entry. Inside the censoring interval it is
-          censored again; outside, it is a measurement and keeps the simulated value.
-          Entries that are measured in the input have no known limit and are never
-          censored;
+          censored again; outside, it is a measurement and keeps the simulated value;
+        * an entry that is measured in the input is censored in a replicated data set
+          if its simulated measurement falls below its ``detection_limit`` (an upper
+          limit, recorded at that threshold) or above its ``saturation_limit`` (a
+          lower limit). Where the threshold is unknown, which is the default, it has
+          no limit to compare with and is never censored;
         * an entry that is missing in the input is missing (``NaN``).
+
+        With the thresholds of the measured entries (see
+        :class:`~pybaycor.data.CorrelationData`), the censoring pattern of a
+        replicated data set is drawn from the model like the values: the number of
+        censored entries and the distribution of the values on either side of the
+        limits can then be compared with the input. Without them, only the entries
+        that are censored in the input can be censored, and those comparisons are not
+        valid (see the Notes).
 
         A censored entry is recorded by one number, in the replicated data sets and in
         the ``observed_data`` group alike, so that the two are compared like for like:
@@ -545,7 +569,13 @@ class BayesianCorrelation:
               ``NaN`` for a missing entry;
             * ``censoring``: boolean masks of the censored entries, ``predictive``
               with dims ``(chain, draw, point, feature)`` for the replicated data sets
-              and ``observed`` with dims ``(point, feature)`` for the input.
+              and ``observed`` with dims ``(point, feature)`` for the input; the
+              thresholds used, ``detection_limit`` and ``saturation_limit`` with dims
+              ``(point, feature)`` (``NaN`` = unknown; the own limit of an upper or
+              lower limit); and ``thresholds_known`` with dim ``feature``, whether the
+              censoring of each variable could be reproduced
+              (:attr:`CorrelationData.thresholds_known
+              <pybaycor.data.CorrelationData.thresholds_known>`).
 
             The groups have the names ArviZ uses, but the tree is not meant to be
             passed to the ``arviz.plot_ppc_*`` functions as it is: they would pool
@@ -573,11 +603,12 @@ class BayesianCorrelation:
         hundred replicated data sets are enough for most checks, so pass ``draws``
         for large data sets or long chains.
 
-        Because only the entries that are censored in the input can be censored in a
-        replicated data set, the input has the largest possible number of censored
-        entries. That number is therefore not a valid check, and with many censored
-        entries the replicated data contain somewhat more values beyond the limits
-        than the input does.
+        Without ``detection_limit``/``saturation_limit`` for the measured entries,
+        only the entries that are censored in the input can be censored in a
+        replicated data set, so the input has the largest possible number of censored
+        entries. That number is then not a valid check, and the replicated data
+        contain more values beyond the limits than the input does. With the
+        thresholds of every measured entry of a variable both become valid checks.
 
         Examples
         --------
@@ -658,6 +689,9 @@ class BayesianCorrelation:
                     {
                         "predictive": (predictive_dims, censored.reshape(shape)),
                         "observed": (("point", "feature"), d.is_censored.copy()),
+                        "detection_limit": (("point", "feature"), d.detection_limit.copy()),
+                        "saturation_limit": (("point", "feature"), d.saturation_limit.copy()),
+                        "thresholds_known": (("feature",), d.thresholds_known),
                     },
                     coords=sample,
                     # plot_ppc reads this to tell recensor=False from "no entry was
@@ -912,10 +946,13 @@ class BayesianCorrelation:
         limits, the stored value for an interval).
 
         The distribution panels are not a valid check for a variable with censored
-        entries, and a warning says so: only the entries that are censored in the
-        input can be censored in a replicated data set, so for a correct model the
-        input has a peak at the limits that the replicated data sets lack. The PIT
-        check remains valid for such variables.
+        entries whose measured entries have no known ``detection_limit`` (or
+        ``saturation_limit``, for lower limits), and a warning says so: only the
+        entries that are censored in the input can then be censored in a replicated
+        data set, so for a correct model the input has a peak at the limits that the
+        replicated data sets lack. The PIT check remains valid for such variables.
+        With the thresholds given to the data, the panels are valid and nothing is
+        warned.
 
         Parameters
         ----------

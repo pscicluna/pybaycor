@@ -30,7 +30,19 @@ All notable changes to pybaycor are documented here. The format follows
   ([#10](https://github.com/pscicluna/pybaycor/issues/10)). The distribution panels
   are not a valid check for variables with censored entries, because entries that
   were measured in the input are replicated freely beyond the limits; `plot_ppc()`
-  warns in that case, and the PIT check remains valid.
+  warns in that case, and the PIT check remains valid. Detection limits (next item)
+  remove the restriction.
+- Optional `detection_limit=` and `saturation_limit=` arguments of `CorrelationData`
+  and `BayesianCorrelation`: per entry, the value below (above) which a measurement
+  would have been reported as an upper (lower) limit; a scalar, one value per
+  variable or a full array, `NaN` where unknown. They do not enter the likelihood and
+  do not change any fit. `sample_posterior_predictive()` uses them to censor any
+  entry of a replicated data set whose simulated measurement falls beyond its
+  threshold, so that the censoring pattern is drawn from the model: the number of
+  censored entries and the distribution panels of `plot_ppc()` then become valid
+  checks for censored variables. `CorrelationData.thresholds_known` reports the
+  variables for which this holds. `null_pvalue()` does not use the thresholds
+  ([#37](https://github.com/pscicluna/pybaycor/issues/37)).
 
 ### Changed
 

@@ -726,3 +726,206 @@ class TestStandardisation:
         z.censoring[0, 0] = -1
         assert cd.values[0, 0] != 123.0
         assert cd.censoring[0, 0] == OBSERVED
+
+
+# ------------------------------------------------------------------- thresholds
+class TestThresholds:
+    """``detection_limit`` and ``saturation_limit``."""
+
+    @pytest.fixture
+    def values(self):
+        return np.arange(1.0, 37.0).reshape(12, 3)  # 12 points, all values >= 1
+
+    def test_default_is_unknown(self, values):
+        cd = CorrelationData(values)
+        assert cd.detection_limit.shape == (12, 3) and cd.saturation_limit.shape == (12, 3)
+        assert np.isnan(cd.detection_limit).all() and np.isnan(cd.saturation_limit).all()
+        assert cd.thresholds_known.all()  # nothing is censored
+
+    def test_shapes(self, values):
+        cd = CorrelationData(values, detection_limit=0.5, saturation_limit=100.0)
+        assert (cd.detection_limit == 0.5).all() and (cd.saturation_limit == 100.0).all()
+        cd = CorrelationData(values, detection_limit=[0.5, np.nan, -1.0])
+        np.testing.assert_array_equal(cd.detection_limit[:, 0], 0.5)
+        assert np.isnan(cd.detection_limit[:, 1]).all()
+        np.testing.assert_array_equal(cd.detection_limit[:, 2], -1.0)
+        full = np.full((12, 3), np.nan)
+        full[4, 1] = 2.0
+        cd = CorrelationData(values, saturation_limit=full + 100.0, detection_limit=full)
+        assert cd.detection_limit[4, 1] == 2.0 and np.isnan(cd.detection_limit[0, 0])
+        assert cd.saturation_limit[4, 1] == 102.0
+        # The arrays are copies.
+        full[4, 1] = -5.0
+        assert cd.detection_limit[4, 1] == 2.0
+
+    @pytest.mark.parametrize("name", ["detection_limit", "saturation_limit"])
+    def test_shape_errors(self, values, name):
+        with pytest.raises(ValueError, match=f"{name} has length 2"):
+            CorrelationData(values, **{name: [0.0, 0.0]})
+        with pytest.raises(ValueError, match=f"{name} has shape"):
+            CorrelationData(values, **{name: np.zeros((3, 12))})
+        with pytest.raises(ValueError, match=f"{name} is 1-D but data has as many points"):
+            CorrelationData(values[:3], **{name: [0.0, 0.0, 0.0]})
+        with pytest.raises(ValueError, match=f"{name} must be finite"):
+            CorrelationData(values, **{name: [0.0, np.inf, 0.0]})
+
+    def test_censored_entries_default_to_their_own_limit(self, values):
+        censoring = np.zeros((12, 3), dtype=int)
+        censoring[:2, 0] = -1  # upper limits at 1 and 4
+        censoring[2:4, 1] = 1  # lower limits at 8 and 11
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            cd = CorrelationData(values, censoring=censoring)
+        np.testing.assert_array_equal(cd.detection_limit[:2, 0], [1.0, 4.0])
+        np.testing.assert_array_equal(cd.saturation_limit[2:4, 1], [8.0, 11.0])
+        own = np.zeros((12, 3), dtype=bool)
+        own[:2, 0] = True
+        assert np.isnan(cd.detection_limit[~own]).all()
+        # The limit of an explicit bound, not the stored value.
+        upper = np.full((12, 3), np.nan)
+        upper[5, 2] = 3.0
+        cd = CorrelationData(values, upper=upper)
+        assert cd.values[5, 2] == 18.0 and cd.detection_limit[5, 2] == 3.0
+
+    def test_agreeing_threshold_is_silent(self, values):
+        censoring = np.zeros((12, 3), dtype=int)
+        censoring[:2, 0] = -1
+        data = values.copy()
+        data[:2, 0] = 2.0  # a common detection limit of 2; the measured values are >= 7
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            cd = CorrelationData(data, censoring=censoring, detection_limit=[2.0, np.nan, np.nan])
+        np.testing.assert_array_equal(cd.detection_limit[:, 0], 2.0)
+        assert cd.thresholds_known.all()
+
+    def test_disagreeing_threshold_warns_and_the_limit_wins(self, values):
+        censoring = np.zeros((12, 3), dtype=int)
+        censoring[:2, 0] = -1  # upper limits at 1 and 4
+        censoring[2, 1] = 1  # lower limit at 8
+        with pytest.warns(UserWarning) as record:
+            cd = CorrelationData(
+                values, censoring=censoring, detection_limit=0.5, saturation_limit=50.0
+            )
+        messages = [str(w.message) for w in record]
+        assert any(
+            "detection_limit differs from the limit of 2 upper limit(s)" in m for m in messages
+        )
+        assert any(
+            "saturation_limit differs from the limit of 1 lower limit(s)" in m for m in messages
+        )
+        assert all(w.filename == __file__ for w in record)  # attributed to the caller
+        np.testing.assert_array_equal(cd.detection_limit[:2, 0], [1.0, 4.0])
+        np.testing.assert_array_equal(cd.detection_limit[2:, 0], 0.5)
+        assert cd.saturation_limit[2, 1] == 8.0 and cd.saturation_limit[3, 1] == 50.0
+        # NaN for the censored entries says nothing about them, without a warning.
+        limit = np.where(censoring == -1, np.nan, 0.5)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            quiet = CorrelationData(values, censoring=censoring, detection_limit=limit)
+        np.testing.assert_array_equal(quiet.detection_limit, cd.detection_limit)
+
+    def test_measured_value_beyond_its_threshold_is_an_error(self, values):
+        with pytest.raises(ValueError, match=r"1 measured value\(s\) lie below their detection"):
+            CorrelationData(values, detection_limit=[1.5, np.nan, np.nan])
+        with pytest.raises(ValueError, match=r"2 measured value\(s\) lie above their saturation"):
+            CorrelationData(values, saturation_limit=[np.nan, np.nan, 31.0])
+        # On the threshold is allowed, and missing or censored entries are not checked.
+        data = values.copy()
+        data[0, 0] = np.nan
+        censoring = np.zeros((12, 3), dtype=int)
+        censoring[1, 0] = -1  # value 4: an upper limit below the detection limit of others
+        limit = np.full((12, 3), np.nan)
+        limit[:, 0] = 7.0
+        limit[1, 0] = np.nan
+        cd = CorrelationData(data, censoring=censoring, detection_limit=limit)
+        assert cd.detection_limit[1, 0] == 4.0 and cd.detection_limit[2, 0] == 7.0
+
+    def test_detection_must_be_below_saturation(self, values):
+        with pytest.raises(ValueError, match="detection_limit must be below saturation_limit"):
+            CorrelationData(values + 100.0, detection_limit=50.0, saturation_limit=50.0)
+        # Also against the own limit of a censored entry.
+        censoring = np.zeros((12, 3), dtype=int)
+        censoring[0, 0] = -1  # upper limit at 101
+        limit = np.full((12, 3), np.nan)
+        limit[0, 0] = 90.0
+        with pytest.raises(ValueError, match="detection_limit must be below saturation_limit"):
+            CorrelationData(values + 100.0, censoring=censoring, saturation_limit=limit)
+
+    def test_intervals_have_no_thresholds(self, values):
+        lower = np.full((12, 3), np.nan)
+        upper = np.full((12, 3), np.nan)
+        lower[0, 0], upper[0, 0] = 0.0, 2.0
+        cd = CorrelationData(
+            values, lower=lower, upper=upper, detection_limit=0.5, saturation_limit=99.0
+        )
+        assert np.isnan(cd.detection_limit[0, 0]) and np.isnan(cd.saturation_limit[0, 0])
+        assert cd.detection_limit[1, 0] == 0.5
+        np.testing.assert_array_equal(cd.thresholds_known, [False, True, True])
+
+    def test_thresholds_known(self, values):
+        censoring = np.zeros((12, 3), dtype=int)
+        censoring[0, 0] = -1  # upper limit at 1 in the first variable
+        censoring[11, 1] = 1  # lower limit at 35 in the second
+        np.testing.assert_array_equal(
+            CorrelationData(values, censoring=censoring).thresholds_known, [False, False, True]
+        )
+        cd = CorrelationData(values, censoring=censoring, detection_limit=[1.0, np.nan, np.nan])
+        np.testing.assert_array_equal(cd.thresholds_known, [True, False, True])
+        # The side matters: a detection limit does not cover lower limits.
+        limit = np.full((12, 3), np.nan)
+        limit[:11, 1] = 0.0
+        cd = CorrelationData(values, censoring=censoring, detection_limit=limit)
+        np.testing.assert_array_equal(cd.thresholds_known, [False, False, True])
+        cd = CorrelationData(
+            values,
+            censoring=censoring,
+            detection_limit=[1.0, np.nan, np.nan],
+            saturation_limit=[np.nan, 35.0, np.nan],
+        )
+        assert cd.thresholds_known.all()
+        # One measured entry without the threshold is enough to lose it; missing
+        # entries do not count.
+        limit = np.full((12, 3), 1.0)
+        limit[5, 0] = np.nan
+        partial = CorrelationData(values, censoring=censoring, detection_limit=limit)
+        assert not partial.thresholds_known[0]
+        data = values.copy()
+        data[5, 0] = np.nan
+        assert CorrelationData(data, censoring=censoring, detection_limit=limit).thresholds_known[0]
+
+    def test_describe(self, values):
+        censoring = np.zeros((12, 3), dtype=int)
+        censoring[0, 0] = -1
+        cd = CorrelationData(
+            values,
+            censoring=censoring,
+            detection_limit=[1.0, np.nan, np.nan],
+            saturation_limit=[np.nan, np.nan, 99.0],
+            names=["a", "b", "c"],
+        )
+        text = cd.describe()
+        assert "a: 0 uncertain, 1 upper limits, detection limit known for 11 of 11 measured" in text
+        assert "b: 0 uncertain\n" in text
+        assert text.endswith("c: 0 uncertain, saturation limit known for 12 of 12 measured")
+
+    def test_standardised(self, values):
+        censoring = np.zeros((12, 3), dtype=int)
+        censoring[0, 0] = -1
+        cd = CorrelationData(
+            values,
+            censoring=censoring,
+            detection_limit=[1.0, np.nan, 0.5],
+            saturation_limit=[np.nan, 99.0, np.nan],
+        )
+        st = Standardisation(np.array([1.0, -2.0, 0.5]), np.array([2.0, 4.0, 0.5]))
+        z = cd.standardised(st)
+        np.testing.assert_allclose(z.detection_limit[:, 0], 0.0)
+        np.testing.assert_allclose(z.detection_limit[:, 2], 0.0)
+        assert np.isnan(z.detection_limit[:, 1]).all()
+        np.testing.assert_allclose(z.saturation_limit[:, 1], (99.0 + 2.0) / 4.0)
+        assert np.isnan(z.saturation_limit[:, 0]).all()
+        np.testing.assert_array_equal(z.thresholds_known, cd.thresholds_known)
+        # An upper limit is still its own detection limit, and the original is untouched.
+        assert z.detection_limit[0, 0] == z.upper[0, 0]
+        z.detection_limit[0, 0] = 123.0
+        assert cd.detection_limit[0, 0] == 1.0

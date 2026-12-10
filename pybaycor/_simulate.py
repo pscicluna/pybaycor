@@ -210,9 +210,15 @@ def apply_pattern(
     it would again have been reported as censored, and it is recorded as
     :func:`recorded_values` records the censored entries of ``data``: an upper or a
     lower limit by its limit, an interval by the value stored for it. Otherwise it
-    would have been reported as a measurement and keeps its simulated value. Entries
-    that are observed in ``data`` have no known limit and always keep their simulated
-    value. Missing entries become ``NaN``.
+    would have been reported as a measurement and keeps its simulated value.
+
+    An entry that is measured in ``data`` is treated in the same way where its
+    thresholds are known: a simulated measurement below ``data.detection_limit`` becomes
+    an upper limit and one above ``data.saturation_limit`` a lower limit, each recorded
+    at the threshold. (For the censored entries of ``data`` these thresholds are their
+    own limits, so this is one rule.) Where a threshold is unknown (``NaN``) the entry
+    cannot be censored on that side and keeps its simulated value. Missing entries
+    become ``NaN``.
 
     Parameters
     ----------
@@ -221,9 +227,9 @@ def apply_pattern(
     sim : array_like of shape (n_points, n_dim)
         Simulated measurements, e.g. from :func:`simulate_values`.
     recensor : bool, default True
-        Compare the entries that are censored in ``data`` with their limits. With
-        ``False`` they keep their simulated values and only the missing pattern is
-        applied.
+        Compare the simulated measurements with the limits and thresholds of ``data``.
+        With ``False`` every entry keeps its simulated value and only the missing
+        pattern is applied.
 
     Returns
     -------
@@ -252,13 +258,34 @@ def apply_pattern(
            [3.1, 1.7]])
     >>> censored[:, 1]
     array([False, False,  True, False])
+
+    With a detection limit of 0.5 for the measured entries of the second variable, any
+    of its entries can be censored:
+
+    >>> limit = np.where(np.array(censoring) == -1, np.nan, [np.nan, 0.5])
+    >>> cd = CorrelationData(values, censoring=censoring, detection_limit=limit)
+    >>> cd.detection_limit[:, 1]  # an upper limit is its own detection limit
+    array([0.5, 0.5, 1. , 1. ])
+    >>> sim = np.array([[0.1, 0.3], [1.1, 0.9], [2.1, 0.4], [3.1, 1.7]])
+    >>> rep, censored = apply_pattern(cd, sim)
+    >>> rep[:, 1]
+    array([0.5, nan, 1. , 1.7])
+    >>> censored[:, 1]
+    array([ True, False,  True, False])
     """
     sim = np.asarray(sim, dtype=float)
     if sim.shape != data.shape:
         raise ValueError(f"sim must have shape {data.shape}; got {sim.shape}")
     if recensor:
-        censored = data.is_censored & (sim > data.lower) & (sim < data.upper)
-        sim = np.where(censored, recorded_values(data), sim)
+        interval = data.is_interval & (sim > data.lower) & (sim < data.upper)
+        # The thresholds of upper and lower limits are their own limits, those of
+        # intervals are NaN, and a comparison with an unknown (NaN) threshold is False.
+        low = sim < data.detection_limit
+        high = sim > data.saturation_limit
+        censored = (interval | low | high) & ~data.is_missing
+        sim = np.where(interval, data.values, sim)
+        sim = np.where(low, data.detection_limit, sim)
+        sim = np.where(high, data.saturation_limit, sim)
     else:
         censored = np.zeros(data.shape, dtype=bool)
     return np.where(data.is_missing, np.nan, sim), censored
@@ -280,6 +307,10 @@ def simulate_data(
     Missing entries stay missing (``NaN``). The result therefore differs from ``data``
     only in the values of its observed entries, which is what
     :func:`~pybaycor.model.set_model_values` requires.
+
+    The thresholds ``data.detection_limit`` and ``data.saturation_limit`` are not used
+    and not passed on: the simulated measurements are not compared with them, so they
+    may lie beyond them.
 
     Parameters
     ----------

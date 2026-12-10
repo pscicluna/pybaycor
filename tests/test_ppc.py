@@ -450,6 +450,131 @@ def test_explicit_limits_that_differ_from_the_values():
     np.testing.assert_array_equal(free["observed_data"]["obs"].values, obs)
 
 
+# ------------------------------------------------------------- detection limits
+def censored_sample(n, limit, seed, *, sigma=0.3):
+    """Data from a known model with a common detection limit on the second variable.
+
+    Returns the data set and the parameters it was drawn from. The second variable is
+    measured with Normal noise ``sigma`` and reported as an upper limit at ``limit``
+    whenever the measurement falls below it.
+    """
+    rng = np.random.default_rng(seed)
+    mu = np.array([1.0, 0.0])
+    cov = np.array([[1.0, 0.6], [0.6, 1.0]])
+    values = rng.multivariate_normal(mu, cov, size=n)
+    values[:, 1] += rng.normal(scale=sigma, size=n)
+    below = values[:, 1] < limit
+    values[below, 1] = limit
+    censoring = np.zeros((n, 2), dtype=int)
+    censoring[below, 1] = -1
+    uncertainty = np.zeros((n, 2))
+    uncertainty[:, 1] = sigma
+    return values, uncertainty, censoring, mu, cov
+
+
+def test_detection_limit_reproduces_the_censoring_of_a_correct_model():
+    """With the detection limit, replicates of a correct model are censored like the input."""
+    from scipy import stats as sps
+
+    n, sigma = 400, 0.3
+    # The measurement is Normal with variance 1 + sigma^2; 40% of it lies below the limit.
+    limit = float(sps.norm.ppf(0.4, scale=np.sqrt(1.0 + sigma**2)))
+    values, uncertainty, censoring, mu, cov = censored_sample(n, limit, seed=41, sigma=sigma)
+    trace = posterior_tree(mu, cov)
+    bc = unfitted(
+        values,
+        trace,
+        sigma=uncertainty,
+        censoring=censoring,
+        detection_limit=[np.nan, limit],
+        names=["a", "b"],
+    )
+    assert bc.data.thresholds_known.all()
+    observed_fraction = censoring[:, 1].astype(bool).mean()
+    assert observed_fraction == pytest.approx(0.4, abs=0.08)
+
+    ppc = bc.sample_posterior_predictive(draws=400, random_seed=42)
+    rep = ppc["posterior_predictive"]["obs"].values[0]
+    flags = ppc["censoring"]["predictive"].values[0]
+    np.testing.assert_array_equal(ppc["censoring"]["thresholds_known"].values, [True, True])
+    np.testing.assert_array_equal(ppc["censoring"]["detection_limit"].values[:, 1], limit)
+    assert not flags[..., 0].any()  # no threshold on the first variable
+
+    # The censored fraction of the replicates is the model's, and the input is one of
+    # them: any entry can be censored, not only those censored in the input.
+    fractions = flags[..., 1].mean(axis=1)
+    assert fractions.mean() == pytest.approx(0.4, abs=0.01)
+    lo, hi = np.quantile(fractions, [0.005, 0.995])
+    assert lo < observed_fraction < hi
+    assert flags[:, censoring[:, 1] == 0, 1].any()
+    # Below the limit there is nothing but the limit itself, as in the input.
+    assert (rep[..., 1] >= limit).all()
+    np.testing.assert_array_equal(rep[..., 1][flags[..., 1]], limit)
+    # Above it, the detected values of the input are distributed like those of a
+    # replicate: their quartiles lie within the spread of the replicated quartiles.
+    detected = values[censoring[:, 1] == 0, 1]
+    for q in (0.25, 0.5, 0.75):
+        pairs = zip(rep[..., 1], flags[..., 1], strict=True)
+        replicated = np.array([np.quantile(r[~f], q) for r, f in pairs])
+        lo, hi = np.quantile(replicated, [0.005, 0.995])
+        assert lo < np.quantile(detected, q) < hi, q
+    # The same for the whole variable, limits included (what a distribution panel shows).
+    for q in (0.5, 0.75, 0.9):
+        replicated = np.quantile(rep[..., 1], q, axis=1)
+        lo, hi = np.quantile(replicated, [0.005, 0.995])
+        assert lo < np.quantile(values[:, 1], q) < hi, q
+
+
+def test_without_detection_limit_the_censored_fraction_is_too_small():
+    """The contrast: without the threshold only the input's limits can be censored again."""
+    from scipy import stats as sps
+
+    n, sigma = 400, 0.3
+    limit = float(sps.norm.ppf(0.4, scale=np.sqrt(1.0 + sigma**2)))
+    values, uncertainty, censoring, mu, cov = censored_sample(n, limit, seed=41, sigma=sigma)
+    bc = unfitted(values, posterior_tree(mu, cov), sigma=uncertainty, censoring=censoring)
+    np.testing.assert_array_equal(bc.data.thresholds_known, [True, False])
+    ppc = bc.sample_posterior_predictive(draws=200, random_seed=42)
+    flags = ppc["censoring"]["predictive"].values[0]
+    np.testing.assert_array_equal(ppc["censoring"]["thresholds_known"].values, [True, False])
+    fractions = flags[..., 1].mean(axis=1)
+    observed_fraction = censoring[:, 1].astype(bool).mean()
+    # About 0.4 * 0.4: every replicate has fewer limits than the input.
+    assert fractions.mean() == pytest.approx(0.4 * observed_fraction, abs=0.02)
+    assert fractions.max() < observed_fraction
+    assert not flags[:, censoring[:, 1] == 0, 1].any()
+    # And values below the limit, which the input cannot have.
+    rep = ppc["posterior_predictive"]["obs"].values[0]
+    assert (rep[..., 1] < limit).mean() > 0.15
+
+
+def test_saturation_limit_and_recensor_false():
+    n = 300
+    rng = np.random.default_rng(43)
+    values = rng.normal(size=(n, 2))
+    above = values[:, 0] > 1.0
+    values[above, 0] = 1.0
+    censoring = np.zeros((n, 2), dtype=int)
+    censoring[above, 0] = 1  # lower limits at the saturation limit
+    bc = unfitted(
+        values,
+        posterior_tree([0.0, 0.0], np.eye(2)),
+        censoring=censoring,
+        saturation_limit=[1.0, np.nan],
+    )
+    ppc = bc.sample_posterior_predictive(draws=200, random_seed=44)
+    rep = ppc["posterior_predictive"]["obs"].values[0]
+    flags = ppc["censoring"]["predictive"].values[0]
+    assert flags[..., 0].mean() == pytest.approx(0.1587, abs=0.01)  # P(z > 1)
+    assert (rep[..., 0] <= 1.0).all()
+    np.testing.assert_array_equal(rep[..., 0][flags[..., 0]], 1.0)
+    assert not flags[..., 1].any()
+    np.testing.assert_array_equal(ppc["censoring"]["saturation_limit"].values[:, 0], 1.0)
+    free = bc.sample_posterior_predictive(draws=200, random_seed=44, recensor=False)
+    assert not free["censoring"]["predictive"].values.any()
+    assert (free["posterior_predictive"]["obs"].values[0][..., 0] > 1.0).mean() > 0.1
+
+
 def test_requires_fit(xy):
     with pytest.raises(RuntimeError, match="run fit\\(\\)"):
         BayesianCorrelation(xy).sample_posterior_predictive()

@@ -654,3 +654,39 @@ def test_null_pvalue_simulates_asymmetric_noise_on_the_quoted_sides(monkeypatch)
     # of 4000 values is 0.0099. The mirrored model gives +0.718.
     expected_mean = np.sqrt(2.0 / np.pi) * (s_minus - s_plus)
     assert np.mean(noise) == pytest.approx(expected_mean, abs=0.05)
+
+
+# ------------------------------------------------------------- detection limits
+def test_thresholds_reach_the_data_and_leave_the_model_alone():
+    data = make_gaussian_data(N, RHO, seed=2)
+    limit = float(np.quantile(data[:, 1], 0.3))
+    below = data[:, 1] < limit
+    data[below, 1] = limit
+    censoring = np.zeros(data.shape, dtype=int)
+    censoring[below, 1] = -1
+    kwargs = {"sigma": [0.1, 0.2], "censoring": censoring, "names": ["a", "b"]}
+    plain = BayesianCorrelation(data, **kwargs)
+    bc = BayesianCorrelation(data, detection_limit=[np.nan, limit], saturation_limit=1e3, **kwargs)
+    np.testing.assert_array_equal(bc.data.detection_limit[:, 1], limit)
+    assert np.isnan(bc.data.detection_limit[:, 0]).all()
+    assert (bc.data.saturation_limit == 1e3).all()
+    assert bc.data.thresholds_known.all() and not plain.data.thresholds_known.all()
+    measured = int((~below).sum())
+    text = bc.describe()
+    assert f"b: {N} uncertain, {int(below.sum())} upper limits, detection limit known for " in text
+    assert f"saturation limit known for {measured} of {measured} measured" in text
+    assert "limit known" not in plain.describe()
+    # The thresholds are not part of the model: same variables, same log-probability.
+    assert bc.info.case == plain.info.case
+    assert [rv.name for rv in bc.model.free_RVs] == [rv.name for rv in plain.model.free_RVs]
+    point = plain.model.initial_point()
+    with pytensor.config.change_flags(mode="FAST_COMPILE"):
+        assert bc.model.compile_logp()(point) == plain.model.compile_logp()(point)
+
+
+def test_thresholds_cannot_be_added_to_existing_data():
+    cd = CorrelationData(make_gaussian_data(N, RHO, seed=2))
+    with pytest.raises(ValueError, match=r"would be ignored.*detection_limit"):
+        BayesianCorrelation(cd, detection_limit=-10.0)
+    with pytest.raises(ValueError, match=r"would be ignored.*saturation_limit"):
+        BayesianCorrelation(cd, saturation_limit=10.0)

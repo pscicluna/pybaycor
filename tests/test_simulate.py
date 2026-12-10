@@ -407,6 +407,57 @@ def test_recensored_entries_record_the_limit_not_the_stored_value():
     np.testing.assert_array_equal(rep, sim)
 
 
+def thresholded_data():
+    """Exact data in two variables; the second has both thresholds and one limit of each kind."""
+    values = np.zeros((8, 2))
+    values[:, 1] = [0.0, 0.5, -0.5, 1.0, -1.0, 0.2, np.nan, 0.3]
+    censoring = np.zeros((8, 2), dtype=int)
+    censoring[3, 1] = 1  # lower limit at 1.0 = the saturation limit
+    censoring[4, 1] = -1  # upper limit at -1.0 = the detection limit
+    return CorrelationData(
+        values,
+        censoring=censoring,
+        detection_limit=[np.nan, -1.0],
+        saturation_limit=[np.nan, 1.0],
+    )
+
+
+def test_apply_pattern_censors_any_entry_beyond_its_threshold():
+    d = thresholded_data()
+    sim = np.zeros((8, 2))
+    sim[:, 0] = np.linspace(-50.0, 50.0, 8)  # no thresholds: never censored
+    sim[:, 1] = [-1.5, 1.5, 0.9, 0.0, 0.0, -1.0, -3.0, 1.0]
+    rep, censored = apply_pattern(d, sim)
+    assert not censored[:, 0].any()
+    np.testing.assert_array_equal(rep[:, 0], sim[:, 0])
+    # Measured entries become limits, limits become measurements, and a simulated value
+    # on the threshold itself is a measurement. The missing entry stays missing.
+    np.testing.assert_array_equal(
+        censored[:, 1], [True, True, False, False, False, False, False, False]
+    )
+    np.testing.assert_array_equal(rep[:, 1], [-1.0, 1.0, 0.9, 0.0, 0.0, -1.0, np.nan, 1.0])
+    # A limit of one kind can come back as a limit of the other kind.
+    sim[3, 1], sim[4, 1] = -2.0, 2.0
+    rep, censored = apply_pattern(d, sim)
+    assert censored[3, 1] and censored[4, 1]
+    assert rep[3, 1] == -1.0 and rep[4, 1] == 1.0
+    # Without recensoring the thresholds are not applied.
+    rep, censored = apply_pattern(d, sim, recensor=False)
+    assert not censored.any()
+    np.testing.assert_array_equal(rep[~d.is_missing], sim[~d.is_missing])
+
+
+def test_simulate_data_ignores_the_thresholds():
+    """``null_pvalue`` keeps the pattern of the data; its values may lie beyond the thresholds."""
+    d = thresholded_data()
+    sim = simulate_data(d, [0.0, 0.0], np.random.default_rng(3), stds=[1.0, 50.0])
+    measured = d.is_observed[:, 1]
+    assert (np.abs(sim.values[measured, 1]) > 1.0).any()
+    np.testing.assert_array_equal(sim.censoring, d.censoring)
+    assert np.isnan(sim.detection_limit[d.is_observed]).all()
+    assert np.isnan(sim.saturation_limit[d.is_observed]).all()
+
+
 def test_apply_pattern_without_recensoring():
     d = mixed_data()
     sim = simulate_values(d, np.zeros(3), np.random.default_rng(13), stds=np.ones(3))
