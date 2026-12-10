@@ -1,11 +1,12 @@
 """Plotting helpers for :class:`~pybaycor.BayesianCorrelation`.
 
-Three public functions are provided, each returning a :class:`matplotlib.figure.Figure`:
+Four public functions are provided, each returning a :class:`matplotlib.figure.Figure`:
 
 * :func:`plot_trace`: trace and marginal plots of the population parameters,
 * :func:`plot_data`: scatter plots of every pair of variables with the input data (error
   bars, censoring arrows), the inferred true values and the posterior density ellipse,
-* :func:`plot_corner`: a corner (pair) plot of the correlation coefficients.
+* :func:`plot_corner`: a corner (pair) plot of the correlation coefficients,
+* :func:`plot_ppc`: posterior predictive checks of each variable.
 
 The ArviZ-based functions use the ArviZ 1.x plotting API (``arviz_plots``), whose plotting
 functions return a ``PlotCollection``/``PlotMatrix`` rather than matplotlib axes; the
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
     from matplotlib.axes import Axes
     from matplotlib.figure import Figure
 
-__all__ = ["plot_corner", "plot_data", "plot_trace"]
+__all__ = ["plot_corner", "plot_data", "plot_ppc", "plot_trace"]
 
 _SAMPLE_DIMS = ("chain", "draw")
 
@@ -682,4 +683,126 @@ def plot_corner(
                 pc = az.plot_pair(ds, visuals={"point_estimate": True, **visuals}, **kwargs)
             except (TypeError, ValueError, KeyError):  # marker unsupported by this ArviZ
                 pc = az.plot_pair(ds, visuals=visuals or None, **kwargs)
+    return _finish(_figure_from(pc), plotfile, show)
+
+
+# --------------------------------------------------------------------------- predictive check
+def _ppc_per_variable(ppc: xr.DataTree, var_names: Sequence[str] | None) -> xr.DataTree:
+    """Split the ``obs`` array of a predictive tree into one variable per data variable.
+
+    ArviZ draws one panel per variable and cannot handle ``NaN``, so every selected
+    column of ``obs`` becomes a variable of its own, named after the data variable, in
+    which the missing entries are dropped. A variable with missing entries gets its own
+    point dimension (``point_<name>``), because its length differs from the others.
+    """
+    for group in ("posterior_predictive", "observed_data"):
+        if group not in ppc.children or "obs" not in ppc[group].data_vars:
+            raise ValueError(
+                f"ppc has no '{group}/obs' variable; pass the result of "
+                "BayesianCorrelation.sample_posterior_predictive()"
+            )
+    predictive = ppc["posterior_predictive"]["obs"]
+    observed = ppc["observed_data"]["obs"]
+    names = [str(v) for v in observed["feature"].to_numpy()]
+    if var_names is None:
+        selected = names
+    else:
+        selected = [str(v) for v in ([var_names] if isinstance(var_names, str) else var_names)]
+        unknown = [v for v in selected if v not in names]
+        if unknown:
+            raise KeyError(f"Unknown variable(s) {unknown}; the data variables are {names}")
+
+    pred_vars: dict[str, xr.DataArray] = {}
+    obs_vars: dict[str, xr.DataArray] = {}
+    for name in selected:
+        k = names.index(name)
+        obs = observed.isel(feature=k, drop=True)
+        pred = predictive.isel(feature=k, drop=True)
+        present = np.isfinite(obs.to_numpy())
+        if not present.all():
+            dim = f"point_{name}"
+            obs = obs.isel(point=present).rename(point=dim)
+            pred = pred.isel(point=present).rename(point=dim)
+        obs_vars[name] = obs
+        pred_vars[name] = pred
+    return xr.DataTree.from_dict(
+        {"posterior_predictive": xr.Dataset(pred_vars), "observed_data": xr.Dataset(obs_vars)}
+    )
+
+
+def plot_ppc(
+    ppc: xr.DataTree,
+    kind: str | None = None,
+    *,
+    var_names: Sequence[str] | None = None,
+    plotfile: str | None = None,
+    show: bool = False,
+    **kwargs: Any,
+) -> Figure:
+    """Posterior predictive check of each variable, one panel per variable.
+
+    The replicated data sets from
+    :meth:`~pybaycor.BayesianCorrelation.sample_posterior_predictive` are compared with
+    the input data, variable by variable. Two kinds of check are available:
+
+    * the distribution of each variable over the data points, for a number of
+      replicated data sets and for the input (:func:`arviz.plot_ppc_dist`). The input
+      should look like one of the replicated data sets;
+    * ``kind="pit"``: for every entry, the fraction of replicated values below the
+      observed one (the probability integral transform, PIT). For a model that
+      describes the data these fractions are uniformly distributed, and the panel shows
+      the difference between their empirical distribution and the uniform one
+      (:func:`arviz.plot_ppc_pit`).
+
+    Missing entries are left out. A censored entry enters through its stored value (the
+    limit), in the input and in the replicated data alike; see
+    :meth:`~pybaycor.BayesianCorrelation.sample_posterior_predictive` for what that
+    implies.
+
+    Parameters
+    ----------
+    ppc : xarray.DataTree
+        The result of :meth:`~pybaycor.BayesianCorrelation.sample_posterior_predictive`.
+    kind : {"kde", "hist", "ecdf", "dot", "pit"}, optional
+        ``"pit"`` draws the PIT check. Any other value is the representation of the
+        distributions; the default is ArviZ's (``rcParams["plot.density_kind"]``).
+    var_names : sequence of str, optional
+        Names of the data variables to show; all of them by default.
+    plotfile : str, optional
+        Save the figure to this path.
+    show : bool, default False
+        Call :func:`matplotlib.pyplot.show`.
+    **kwargs
+        Passed to :func:`arviz.plot_ppc_dist` or :func:`arviz.plot_ppc_pit`, e.g.
+        ``num_samples`` (the number of replicated data sets drawn, 50 by default) or
+        ``coverage=True`` for the PIT check.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+
+    Notes
+    -----
+    Both checks look at one variable at a time, so they test the marginal distributions
+    and the measurement model, not the correlation itself.
+    """
+    import arviz as az
+
+    dt = _ppc_per_variable(ppc, var_names)
+    predictive = dt["posterior_predictive"].to_dataset()
+    n_rep = int(np.prod([predictive.sizes[d] for d in _SAMPLE_DIMS if d in predictive.sizes]))
+    kwargs.setdefault("backend", "matplotlib")
+    if kind == "pit":
+        if n_rep < 2:
+            raise ValueError(
+                "The PIT check needs many replicated data sets but ppc holds only "
+                f"{n_rep}; use sample_posterior_predictive(draws=...)"
+            )
+        pc = az.plot_ppc_pit(dt, **kwargs)
+    else:
+        if kind is not None:
+            kwargs["kind"] = kind
+        # ArviZ warns when asked for more replicated data sets than there are.
+        kwargs["num_samples"] = min(int(kwargs.get("num_samples", 50)), n_rep)
+        pc = az.plot_ppc_dist(dt, **kwargs)
     return _finish(_figure_from(pc), plotfile, show)

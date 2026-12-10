@@ -25,7 +25,12 @@ All notable changes to pybaycor are documented here. The format follows
   posterior draw each replicated data set was simulated from, which with `draws=`
   cannot be read from its labels. It is not meant to be passed to the
   `arviz.plot_ppc_*` functions as it is, because they would pool the variables into
-  one distribution.
+  one distribution; `plot_ppc()` does the splitting.
+- `BayesianCorrelation.plot_ppc()` (and `pybaycor.plotting.plot_ppc`) draws posterior
+  predictive checks, one panel per variable: the distribution of each variable in the
+  replicated data sets and in the input (ArviZ `plot_ppc_dist`), or, with
+  `kind="pit"`, the probability integral transform (ArviZ `plot_ppc_pit`)
+  ([#10](https://github.com/pscicluna/pybaycor/issues/10)).
 
 ### Changed
 
