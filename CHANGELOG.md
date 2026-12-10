@@ -46,6 +46,10 @@ All notable changes to pybaycor are documented here. The format follows
   sampled with PyMC directly, not with `fit_model`, holds unmarked conditional means,
   whose posterior spread is too small; `plot_data`, `inferred_values()` and
   `data_summary()` then draw the values for the call and warn.
+- The model has one observed variable per missingness pattern, and compiling it
+  takes time in proportion: 3 to 4.5 minutes in CI for 8 variables with 51 patterns,
+  against seconds with `marginalise_missing=False`. `build_model` warns when there are
+  more than 30 patterns.
 - `describe()` reports how many missing values are integrated out and no longer counts
   them as latent values; `CorrelationData.n_latent` is documented as the number of
   entries without a fixed true value, of which the integrated-out ones are not sampled.

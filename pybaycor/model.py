@@ -693,11 +693,11 @@ def build_model(
         of a sub-matrix of the covariance. The size of the graph and the time to
         compile it therefore grow with the number of patterns, not with the number of
         rows: for 200 points in 8 variables with 15% of the entries missing (51
-        patterns), compiling the log-density and its gradient took about 4.5 minutes on
-        a CI machine, against seconds with ``marginalise_missing=False`` (whose graph
-        does not depend on the patterns, but which samples 239 more parameters); an
-        evaluation of the compiled gradient takes well under a millisecond per pattern.
-        A warning is issued for more than 30 patterns.
+        patterns), compiling the log-density and its gradient took 3 to 4.5 minutes on
+        a CI machine, against a few seconds with ``marginalise_missing=False`` (whose
+        graph does not depend on the patterns, but which samples 239 more parameters).
+        Once compiled, an evaluation of the gradient took less than 35 ms. A warning is
+        issued for more than 30 patterns.
 
     Returns
     -------

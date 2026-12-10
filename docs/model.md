@@ -113,8 +113,11 @@ log-likelihood) can be mapped back to the data points.
 The number of these variables is the number of distinct patterns, at most
 $2^d - 1$ for $d$ variables, and each needs its own factorisation of a sub-matrix of
 $\boldsymbol\Sigma$. The size of the model, the time to compile it and the cost of a
-gradient evaluation therefore grow linearly with the number of patterns, not with the
-number of rows that share a pattern.
+gradient evaluation therefore grow with the number of patterns, not with the number
+of rows that share a pattern. Compilation is what is felt: for 200 points in 8
+variables with 15% of the entries missing (51 patterns) it took 3 to 4.5 minutes on a
+CI machine, against a few seconds with `marginalise_missing=False`, which samples the
+239 missing values instead. `build_model` warns when there are more than 30 patterns.
 
 The missing values are still reported in `vals` and by `inferred_values()`. After the
 fit, each posterior draw of $(\boldsymbol\mu, \boldsymbol\Sigma, \nu)$ is completed
