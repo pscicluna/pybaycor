@@ -15,6 +15,8 @@ figure is extracted from that object with :func:`_figure_from`.
 
 from __future__ import annotations
 
+import os
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -687,13 +689,81 @@ def plot_corner(
 
 
 # --------------------------------------------------------------------------- predictive check
-def _ppc_per_variable(ppc: xr.DataTree, var_names: Sequence[str] | None) -> xr.DataTree:
+_PPC_DIST_KINDS = ("kde", "hist", "ecdf", "dot", "auto")
+_PPC_KINDS = (*_PPC_DIST_KINDS, "pit")
+
+#: Number of replicated data sets drawn in a distribution panel unless ``num_samples``
+#: says otherwise (the default of :func:`arviz.plot_ppc_dist`).
+PPC_NUM_SAMPLES = 50
+#: Number of replicated data sets :meth:`pybaycor.BayesianCorrelation.plot_ppc` simulates
+#: for the PIT check unless ``draws`` says otherwise.
+PPC_PIT_DRAWS = 500
+#: Below this number of replicated data sets the PIT check warns. The PIT of an entry is
+#: the fraction of replicates below it, so it is known in steps of ``1 / n_rep``, and
+#: ArviZ's test of uniformity treats it as a continuous number. In a trial with a
+#: correct model (100 data points, arviz-stats 1.3) the test rejected at p < 0.05 every
+#: time with 20 replicates, and at about the nominal rate with 50, 100 and 500; 100
+#: leaves a margin and keeps the steps at 0.01.
+PPC_PIT_MIN_DRAWS = 100
+
+_GID_OBSERVED = "pybaycor-ppc-observed"
+_GID_REPLICATE = "pybaycor-ppc-replicate"
+
+
+def _ppc_options(kind: Any, kwargs: dict[str, Any]) -> tuple[str | None, int | None]:
+    """Validate ``kind`` and the keyword arguments that depend on it.
+
+    Returns the normalised kind (lower case, ``None`` for ArviZ's default) and, for the
+    distribution kinds, the number of replicated data sets to draw.
+    """
+    if kind is not None:
+        key = kind.strip().lower() if isinstance(kind, str) else kind
+        if key not in _PPC_KINDS:
+            raise ValueError(
+                f"Unknown kind {kind!r}; use 'kde', 'hist', 'ecdf', 'dot' or 'auto' for the "
+                "distribution of each variable, or 'pit' for the PIT check"
+            )
+        kind = key
+    backend = kwargs.get("backend", "matplotlib")
+    if backend != "matplotlib":
+        raise ValueError(f"plot_ppc returns a matplotlib figure; backend={backend!r} is not usable")
+    if kind == "pit":
+        if "num_samples" in kwargs:
+            raise ValueError(
+                "num_samples applies to the distribution kinds only; the PIT check uses "
+                "every replicated data set (choose their number with draws=)"
+            )
+        if kwargs.get("method") == "envelope":
+            raise ValueError(
+                "method='envelope' is not supported: it raises a TypeError inside ArviZ "
+                "(arviz-plots 1.3), which is also deprecating it; use 'pot_c' (the "
+                "default), 'prit_c' or 'piet_c'"
+            )
+        return kind, None
+    num_samples = kwargs.get("num_samples", PPC_NUM_SAMPLES)
+    if (
+        isinstance(num_samples, bool)
+        or not isinstance(num_samples, (int, np.integer))
+        or num_samples < 1
+    ):
+        raise ValueError(f"num_samples must be a positive integer; got {num_samples!r}")
+    return kind, int(num_samples)
+
+
+def _ppc_per_variable(
+    ppc: xr.DataTree, var_names: Sequence[str] | str | None
+) -> tuple[xr.DataTree, dict[str, str], list[int]]:
     """Split the ``obs`` array of a predictive tree into one variable per data variable.
 
     ArviZ draws one panel per variable and cannot handle ``NaN``, so every selected
-    column of ``obs`` becomes a variable of its own, named after the data variable, in
-    which the missing entries are dropped. A variable with missing entries gets its own
-    point dimension (``point_<name>``), because its length differs from the others.
+    column of ``obs`` becomes a variable of its own in which the missing entries are
+    dropped. The variables and their point dimensions get internal names
+    (``__pybaycor_var_<k>__`` and ``__pybaycor_point_<k>__`` for column ``k``), because a
+    data variable may have any name, including the names of dimensions that xarray and
+    ArviZ use (``point``, ``chain``, ``draw``, ``sample``).
+
+    Returns the tree for ArviZ, the mapping from the internal names to the names of the
+    data variables (in the order of the panels), and the selected column indices.
     """
     for group in ("posterior_predictive", "observed_data"):
         if group not in ppc.children or "obs" not in ppc[group].data_vars:
@@ -704,37 +774,138 @@ def _ppc_per_variable(ppc: xr.DataTree, var_names: Sequence[str] | None) -> xr.D
     predictive = ppc["posterior_predictive"]["obs"]
     observed = ppc["observed_data"]["obs"]
     names = [str(v) for v in observed["feature"].to_numpy()]
+    duplicated = sorted({v for v in names if names.count(v) > 1})
+    if duplicated:
+        raise ValueError(
+            f"The variable names are not unique ({duplicated} occur more than once), so "
+            "the panels could not be told apart; give the data distinct names="
+        )
     if var_names is None:
         selected = names
     else:
         selected = [str(v) for v in ([var_names] if isinstance(var_names, str) else var_names)]
+        if not selected:
+            raise ValueError("var_names is empty; omit it to show every variable")
         unknown = [v for v in selected if v not in names]
         if unknown:
             raise KeyError(f"Unknown variable(s) {unknown}; the data variables are {names}")
+        repeated = sorted({v for v in selected if selected.count(v) > 1})
+        if repeated:
+            raise ValueError(f"var_names lists {repeated} more than once")
 
+    labels: dict[str, str] = {}
     pred_vars: dict[str, xr.DataArray] = {}
     obs_vars: dict[str, xr.DataArray] = {}
-    for name in selected:
-        k = names.index(name)
+    columns = [names.index(name) for name in selected]
+    for k, name in zip(columns, selected, strict=True):
         obs = observed.isel(feature=k, drop=True)
         pred = predictive.isel(feature=k, drop=True)
         present = np.isfinite(obs.to_numpy())
-        if not present.all():
-            dim = f"point_{name}"
-            obs = obs.isel(point=present).rename(point=dim)
-            pred = pred.isel(point=present).rename(point=dim)
-        obs_vars[name] = obs
-        pred_vars[name] = pred
-    return xr.DataTree.from_dict(
+        dim = f"__pybaycor_point_{k}__"
+        key = f"__pybaycor_var_{k}__"
+        obs_vars[key] = obs.isel(point=present).rename(point=dim)
+        pred_vars[key] = pred.isel(point=present).rename(point=dim)
+        labels[key] = name
+    tree = xr.DataTree.from_dict(
         {"posterior_predictive": xr.Dataset(pred_vars), "observed_data": xr.Dataset(obs_vars)}
     )
+    return tree, labels, columns
+
+
+def _ppc_censoring_warnings(
+    ppc: xr.DataTree, names: Sequence[str], columns: Sequence[int], pit: bool
+) -> None:
+    """Warn where the plotted comparison is not valid because of censored entries."""
+    if "censoring" not in ppc.children:
+        return
+    flags = ppc["censoring"].to_dataset()
+    if "observed" not in flags.data_vars:
+        return
+    observed = np.asarray(flags["observed"].to_numpy(), dtype=bool)[:, list(columns)]
+    affected = [name for name, column in zip(names, observed.T, strict=True) if column.any()]
+    if not affected:
+        return
+    # Attribute the warnings to the caller's code, also when the call comes through
+    # BayesianCorrelation.plot_ppc.
+    skip = (os.path.dirname(__file__) + os.sep,)
+    recensor = flags.attrs.get("recensor")
+    if recensor is None and "predictive" in flags.data_vars:
+        # A tree without the attribute: no censored replicate at all means recensor=False.
+        recensor = bool(flags["predictive"].to_numpy().any())
+    if recensor is not None and not recensor:
+        warnings.warn(
+            f"ppc was simulated with recensor=False, but {affected} have censored entries "
+            "in the input: the replicated data hold simulated measurements where the "
+            "input holds limits, so the two are not comparable. Use the default "
+            "recensor=True for plot_ppc.",
+            UserWarning,
+            skip_file_prefixes=skip,
+        )
+        return
+    if pit:
+        return
+    warnings.warn(
+        f"{affected} have censored entries. Only the entries that are censored in the "
+        "input can be censored in a replicated data set; the measured ones are replicated "
+        "freely, also beyond the limits. For a correct model the input therefore shows a "
+        "peak at the limits that the replicated data sets lack, and they show a tail "
+        "beyond the limits that the input cannot have: the distribution panels of these "
+        "variables are not a valid check. kind='pit' remains valid.",
+        UserWarning,
+        skip_file_prefixes=skip,
+    )
+
+
+def _legend_proxy(artist: Any, label: str, alpha: float | None = None) -> Any:
+    """Return a legend handle with the colour of ``artist`` (a line or a set of dots)."""
+    from matplotlib.lines import Line2D
+
+    if isinstance(artist, Line2D):
+        return Line2D([], [], color=artist.get_color(), alpha=alpha, label=label)
+    try:
+        color = np.atleast_2d(artist.get_facecolor())[0][:3]
+    except (AttributeError, IndexError):
+        color = "C0"
+    return Line2D([], [], color=color, marker="o", linestyle="none", alpha=alpha, label=label)
+
+
+def _label_ppc_panels(pc: Any, labels: dict[str, str], distributions: bool) -> None:
+    """Title the panels with the names of the data variables; label and explain the curves."""
+    viz = pc.viz
+    legend_done = False
+    for key, name in labels.items():
+        ax = viz["plot"][key].item()
+        ax.set_title(name)
+        if not distributions:
+            continue
+        ax.set_xlabel(name)
+        try:
+            observed = viz["observed_dist"][key].item()
+            replicates = list(np.ravel(viz["predictive_dist"][key].to_numpy()))
+        except (KeyError, ValueError):  # a visual switched off through visuals=
+            continue
+        observed.set_gid(_GID_OBSERVED)
+        for artist in replicates:
+            artist.set_gid(_GID_REPLICATE)
+        if not legend_done and replicates:
+            n_rep = len(replicates)
+            handles = [
+                _legend_proxy(observed, "input data"),
+                _legend_proxy(
+                    replicates[0],
+                    f"replicated data ({n_rep} set{'s' if n_rep != 1 else ''})",
+                    alpha=0.6,
+                ),
+            ]
+            ax.legend(handles=handles, loc="best", fontsize="small", frameon=False)
+            legend_done = True
 
 
 def plot_ppc(
     ppc: xr.DataTree,
     kind: str | None = None,
     *,
-    var_names: Sequence[str] | None = None,
+    var_names: Sequence[str] | str | None = None,
     plotfile: str | None = None,
     show: bool = False,
     **kwargs: Any,
@@ -746,63 +917,123 @@ def plot_ppc(
     the input data, variable by variable. Two kinds of check are available:
 
     * the distribution of each variable over the data points, for a number of
-      replicated data sets and for the input (:func:`arviz.plot_ppc_dist`). The input
-      should look like one of the replicated data sets;
+      replicated data sets and for the input (:func:`arviz.plot_ppc_dist`). For a
+      variable without censored entries, the input should look like one more
+      replicated data set;
     * ``kind="pit"``: for every entry, the fraction of replicated values below the
-      observed one (the probability integral transform, PIT). For a model that
-      describes the data these fractions are uniformly distributed, and the panel shows
-      the difference between their empirical distribution and the uniform one
-      (:func:`arviz.plot_ppc_pit`).
+      observed one (the probability integral transform, PIT). Replicated values equal
+      to the observed one, which occur for censored entries recorded at their limit,
+      count with a random weight between 0 and 1, and ArviZ smooths the values in the
+      tails. For a model that describes the data the PIT values are uniformly
+      distributed, and the panel shows the difference between their empirical
+      distribution and the uniform one (:func:`arviz.plot_ppc_pit`).
 
-    Missing entries are left out. A censored entry enters through its stored value (the
-    limit), in the input and in the replicated data alike; see
-    :meth:`~pybaycor.BayesianCorrelation.sample_posterior_predictive` for what that
-    implies.
+    Missing entries are left out. A censored entry is recorded by one number, in the
+    input and in the replicated data alike (a limit for upper and lower limits, the
+    stored value for an interval); see
+    :meth:`~pybaycor.BayesianCorrelation.sample_posterior_predictive`.
 
     Parameters
     ----------
     ppc : xarray.DataTree
         The result of :meth:`~pybaycor.BayesianCorrelation.sample_posterior_predictive`.
-    kind : {"kde", "hist", "ecdf", "dot", "pit"}, optional
-        ``"pit"`` draws the PIT check. Any other value is the representation of the
-        distributions; the default is ArviZ's (``rcParams["plot.density_kind"]``).
-    var_names : sequence of str, optional
+    kind : {"kde", "hist", "ecdf", "dot", "auto", "pit"}, optional
+        ``"pit"`` draws the PIT check. The others draw the distributions, as kernel
+        density estimates, histograms, empirical distribution functions or quantile dot
+        plots; ``"auto"`` leaves the choice to ArviZ, which draws an empirical
+        distribution function for a variable with fewer than 100 entries and a kernel
+        density estimate otherwise. The default is ArviZ's
+        ``rcParams["plot.density_kind"]``, which is ``"auto"`` unless changed. Upper and
+        lower case are not distinguished.
+    var_names : str or sequence of str, optional
         Names of the data variables to show; all of them by default.
     plotfile : str, optional
         Save the figure to this path.
     show : bool, default False
         Call :func:`matplotlib.pyplot.show`.
     **kwargs
-        Passed to :func:`arviz.plot_ppc_dist` or :func:`arviz.plot_ppc_pit`, e.g.
-        ``num_samples`` (the number of replicated data sets drawn, 50 by default) or
-        ``coverage=True`` for the PIT check.
+        Passed to :func:`arviz.plot_ppc_dist` or :func:`arviz.plot_ppc_pit`. For the
+        distributions, ``num_samples`` is the number of replicated data sets drawn (50
+        by default, and at most the number in ``ppc``); it is not accepted for the PIT
+        check, which uses all of them.
 
     Returns
     -------
     matplotlib.figure.Figure
 
+    Raises
+    ------
+    ValueError
+        For an unknown ``kind``, variable names that are not unique, an empty
+        ``var_names``, an invalid ``num_samples``, ``num_samples`` or
+        ``method="envelope"`` with the PIT check, a PIT check of fewer than two
+        replicated data sets, and ``kind="dot"`` for variables with different numbers of
+        non-missing entries.
+    KeyError
+        For a name in ``var_names`` that is not a data variable.
+
+    Warns
+    -----
+    UserWarning
+        * A distribution kind is used for a variable with censored entries. Only the
+          entries that are censored in the input can be censored in a replicated data
+          set, so the input has a peak at the limits that the replicates lack, also for
+          a correct model. The PIT check is not affected.
+        * ``ppc`` was made with ``recensor=False`` and the input has censored entries.
+        * The PIT check has fewer than 100 replicated data sets: the PIT values are then
+          known in steps of more than 0.01, and with a few tens of replicated data sets
+          ArviZ's test rejects a correct model.
+
     Notes
     -----
     Both checks look at one variable at a time, so they test the marginal distributions
     and the measurement model, not the correlation itself.
+
+    The PIT panels are annotated by ArviZ with the p-value of a test of uniformity.
+    ``coverage=True`` (an option of :func:`arviz.plot_ppc_pit`) is not recommended here:
+    it replaces each PIT value ``p`` by ``2 * abs(p - 0.5)``, an entry with exactly half
+    of an even number of replicates below it gets exactly 0, and the test, which assumes
+    continuous values, then reports ``p=0.00`` for a correct model.
     """
     import arviz as az
 
-    dt = _ppc_per_variable(ppc, var_names)
-    predictive = dt["posterior_predictive"].to_dataset()
+    kind, num_samples = _ppc_options(kind, kwargs)
+    tree, labels, columns = _ppc_per_variable(ppc, var_names)
+    predictive = tree["posterior_predictive"].to_dataset()
     n_rep = int(np.prod([predictive.sizes[d] for d in _SAMPLE_DIMS if d in predictive.sizes]))
-    kwargs.setdefault("backend", "matplotlib")
+    kwargs["backend"] = "matplotlib"
+    skip = (os.path.dirname(__file__) + os.sep,)
     if kind == "pit":
         if n_rep < 2:
             raise ValueError(
-                "The PIT check needs many replicated data sets but ppc holds only "
-                f"{n_rep}; use sample_posterior_predictive(draws=...)"
+                f"The PIT check needs many replicated data sets but ppc holds only {n_rep}. "
+                'Simulate more: bc.plot_ppc("pit", draws=500), or '
+                "ppc = bc.sample_posterior_predictive(draws=500) before passing ppc="
             )
-        pc = az.plot_ppc_pit(dt, **kwargs)
+        if n_rep < PPC_PIT_MIN_DRAWS:
+            warnings.warn(
+                f"The PIT check uses only {n_rep} replicated data sets, so the PIT values "
+                f"are known in steps of {1 / n_rep:.2g}; the curve and the p-value are "
+                f"unreliable below about {PPC_PIT_MIN_DRAWS}. Simulate more: "
+                'bc.plot_ppc("pit", draws=500), or '
+                "ppc = bc.sample_posterior_predictive(draws=500) before passing ppc=",
+                UserWarning,
+                skip_file_prefixes=skip,
+            )
+        _ppc_censoring_warnings(ppc, list(labels.values()), columns, pit=True)
+        pc = az.plot_ppc_pit(tree, **kwargs)
     else:
-        if kind is not None:
-            kwargs["kind"] = kind
+        sizes = {name: tree["observed_data"][key].size for key, name in labels.items()}
+        if kind == "dot" and len(set(sizes.values())) > 1:
+            raise ValueError(
+                "kind='dot' needs the same number of non-missing entries in every panel "
+                f"(an ArviZ limitation), but the variables have {sizes}; draw them one "
+                "at a time with var_names=, or use another kind"
+            )
+        _ppc_censoring_warnings(ppc, list(labels.values()), columns, pit=False)
+        assert num_samples is not None
         # ArviZ warns when asked for more replicated data sets than there are.
-        kwargs["num_samples"] = min(int(kwargs.get("num_samples", 50)), n_rep)
-        pc = az.plot_ppc_dist(dt, **kwargs)
+        kwargs["num_samples"] = min(num_samples, n_rep)
+        pc = az.plot_ppc_dist(tree, kind=kind, **kwargs)
+    _label_ppc_panels(pc, labels, distributions=kind != "pit")
     return _finish(_figure_from(pc), plotfile, show)

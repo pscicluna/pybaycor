@@ -27,7 +27,10 @@ All notable changes to pybaycor are documented here. The format follows
   predictive checks, one panel per variable: the distribution of each variable in the
   replicated data sets and in the input (ArviZ `plot_ppc_dist`), or, with
   `kind="pit"`, the probability integral transform (ArviZ `plot_ppc_pit`)
-  ([#10](https://github.com/pscicluna/pybaycor/issues/10)).
+  ([#10](https://github.com/pscicluna/pybaycor/issues/10)). The distribution panels
+  are not a valid check for variables with censored entries, because entries that
+  were measured in the input are replicated freely beyond the limits; `plot_ppc()`
+  warns in that case, and the PIT check remains valid.
 
 ### Changed
 
