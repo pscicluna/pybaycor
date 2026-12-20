@@ -99,6 +99,9 @@ Asymmetric uncertainties use a two-piece Normal error model:
 bc = pbc.BayesianCorrelation(data, sigma_lower=sigma_lower, sigma_upper=sigma_upper)
 ```
 
+They are read as a quoted value is: for `10 (+3, -1)`, `sigma_upper=3` and
+`sigma_lower=1`, and the true value plausibly lies between about 9 and 13.
+
 Both arrays follow the same shape rules as `sigma`; `sigma` and the asymmetric pair are
 mutually exclusive, so the choice of error model is always explicit. For two 1-D
 arrays, `BayesianCorrelation(x=x, y=y, x_err=..., y_err=...)` or

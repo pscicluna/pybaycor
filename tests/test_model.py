@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 import pymc as pm
 import pytensor
 import pytest
+from scipy import integrate
 from scipy import stats as sps
 
 from conftest import eval_at_point, free_rv_names, make_gaussian_data
@@ -531,18 +534,19 @@ class TestAugmentedDensity:
 
 
 # ----------------------------------------------------------- two-piece Normal
-TP_MU, TP_S_LO, TP_S_HI = 0.5, 1.0, 2.0
+# Location, and the scales where x is below and above it.
+TP_MU, TP_S_BELOW, TP_S_ABOVE = 0.5, 1.0, 2.0
 
 
 @pytest.fixture(scope="module")
 def grid():
     x = np.linspace(-25.0, 25.0, 100_001)
-    lp = twopiece_logp(x, TP_MU, TP_S_LO, TP_S_HI).eval()
+    lp = twopiece_logp(x, TP_MU, TP_S_BELOW, TP_S_ABOVE).eval()
     return x, lp
 
 
 class TestTwoPiece:
-    MU, S_LO, S_HI = TP_MU, TP_S_LO, TP_S_HI
+    MU, S_BELOW, S_ABOVE = TP_MU, TP_S_BELOW, TP_S_ABOVE
 
     def test_integrates_to_one(self, grid):
         x, lp = grid
@@ -550,8 +554,8 @@ class TestTwoPiece:
 
     def test_continuous_at_mode(self):
         eps = 1e-9
-        below = twopiece_logp(self.MU - eps, self.MU, self.S_LO, self.S_HI).eval()
-        above = twopiece_logp(self.MU + eps, self.MU, self.S_LO, self.S_HI).eval()
+        below = twopiece_logp(self.MU - eps, self.MU, self.S_BELOW, self.S_ABOVE).eval()
+        above = twopiece_logp(self.MU + eps, self.MU, self.S_BELOW, self.S_ABOVE).eval()
         assert below == pytest.approx(above, abs=1e-8)
 
     def test_reduces_to_normal(self):
@@ -568,32 +572,49 @@ class TestTwoPiece:
         x, lp = grid
         cdf = np.cumsum(np.exp(lp)) * (x[1] - x[0])
         pts = np.array([-4.0, -1.0, 0.0, self.MU, 1.0, 3.0, 8.0])
-        lc = twopiece_logcdf(pts, self.MU, self.S_LO, self.S_HI).eval()
+        lc = twopiece_logcdf(pts, self.MU, self.S_BELOW, self.S_ABOVE).eval()
         np.testing.assert_allclose(np.exp(lc), np.interp(pts, x, cdf), atol=2e-4)
-        # Analytic value at the mode: mass below mu is s_lo / (s_lo + s_hi).
-        at_mode = twopiece_logcdf(self.MU, self.MU, self.S_LO, self.S_HI).eval()
-        assert np.exp(at_mode) == pytest.approx(self.S_LO / (self.S_LO + self.S_HI))
+        # Analytic value at the mode: mass below mu is s_below / (s_below + s_above).
+        at_mode = twopiece_logcdf(self.MU, self.MU, self.S_BELOW, self.S_ABOVE).eval()
+        assert np.exp(at_mode) == pytest.approx(self.S_BELOW / (self.S_BELOW + self.S_ABOVE))
 
     def test_logsf_is_log1m_cdf(self):
         pts = np.linspace(-5.0, 8.0, 27)
-        lc = twopiece_logcdf(pts, self.MU, self.S_LO, self.S_HI).eval()
-        ls = twopiece_logsf(pts, self.MU, self.S_LO, self.S_HI).eval()
+        lc = twopiece_logcdf(pts, self.MU, self.S_BELOW, self.S_ABOVE).eval()
+        ls = twopiece_logsf(pts, self.MU, self.S_BELOW, self.S_ABOVE).eval()
         np.testing.assert_allclose(ls, np.log1p(-np.exp(lc)), rtol=1e-7, atol=1e-9)
         np.testing.assert_allclose(np.exp(lc) + np.exp(ls), 1.0, rtol=1e-10)
 
     def test_monotone_cdf(self):
         pts = np.linspace(-6.0, 8.0, 200)
-        lc = twopiece_logcdf(pts, self.MU, self.S_LO, self.S_HI).eval()
+        lc = twopiece_logcdf(pts, self.MU, self.S_BELOW, self.S_ABOVE).eval()
         assert (np.diff(lc) > 0).all()
 
     def test_broadcasts_over_arrays(self):
         x = np.array([-1.0, 0.0, 2.0])
         mu = np.array([0.0, 0.5, 1.0])
-        s_lo = np.array([1.0, 0.5, 2.0])
-        s_hi = np.array([2.0, 0.5, 1.0])
-        lp = twopiece_logp(x, mu, s_lo, s_hi).eval()
-        expected = [twopiece_logp(x[i], mu[i], s_lo[i], s_hi[i]).eval() for i in range(3)]
+        s_below = np.array([1.0, 0.5, 2.0])
+        s_above = np.array([2.0, 0.5, 1.0])
+        lp = twopiece_logp(x, mu, s_below, s_above).eval()
+        expected = [twopiece_logp(x[i], mu[i], s_below[i], s_above[i]).eval() for i in range(3)]
         np.testing.assert_allclose(lp, expected)
+
+    def test_scales_are_named_by_the_side_of_x(self):
+        # s_below applies where x < mu, s_above where x > mu, in all three helpers.
+        kw = {"s_below": 0.5, "s_above": 2.0}
+        norm = np.log(2.0 / 2.5)
+        assert twopiece_logp(-1.0, 0.0, **kw).eval() == pytest.approx(
+            norm + sps.norm.logpdf(-1.0 / 0.5)
+        )
+        assert twopiece_logp(1.0, 0.0, **kw).eval() == pytest.approx(
+            norm + sps.norm.logpdf(1.0 / 2.0)
+        )
+        assert np.exp(twopiece_logcdf(-1.0, 0.0, **kw).eval()) == pytest.approx(
+            2 * 0.5 / 2.5 * sps.norm.cdf(-1.0 / 0.5)
+        )
+        assert np.exp(twopiece_logsf(1.0, 0.0, **kw).eval()) == pytest.approx(
+            2 * 2.0 / 2.5 * sps.norm.sf(1.0 / 2.0)
+        )
 
 
 # -------------------------------------------------- censored likelihood terms
@@ -660,8 +681,110 @@ class TestCensoredLikelihood:
         point = model.initial_point()
         point["theta_z"] = xdata + rng.normal(scale=0.5, size=xdata.shape)
         got = self._potential(model, "obs_asym_logp", point)
-        expected = twopiece_logp(xdata, point["theta_z"], lo_s, hi_s).eval().sum()
+        # The measurement scatters below the true value with the upper uncertainty.
+        expected = twopiece_logp(xdata, point["theta_z"], s_below=hi_s, s_above=lo_s).eval().sum()
         assert got == pytest.approx(expected, rel=1e-8)
+
+    def test_asymmetric_uncertainties_follow_the_quoted_convention(self, xdata):
+        # x (+0.6, -0.2): a true value 0.5 above the measurement is far more likely
+        # than one 0.5 below it, and each side is a Normal with the quoted scale.
+        lo_s = np.full(xdata.shape, 0.2)
+        hi_s = np.full(xdata.shape, 0.6)
+        model, _ = build_model(
+            CorrelationData(xdata, sigma_lower=lo_s, sigma_upper=hi_s), standardize=False
+        )
+        point = model.initial_point()
+
+        def logp(offset):
+            point["theta_z"] = xdata + offset
+            return self._potential(model, "obs_asym_logp", point)
+
+        n = xdata.size
+        assert logp(0.5) - logp(0.0) == pytest.approx(-0.5 * n * (0.5 / 0.6) ** 2, rel=1e-8)
+        assert logp(-0.5) - logp(0.0) == pytest.approx(-0.5 * n * (0.5 / 0.2) ** 2, rel=1e-8)
+
+    # Quoted uncertainties of the censored tests below: x (+0.6, -0.2).
+    S_MINUS, S_PLUS = 0.2, 0.6
+
+    def _asymmetric_censored_model(self, xdata, **censoring):
+        cd = CorrelationData(
+            xdata,
+            sigma_lower=np.full(xdata.shape, self.S_MINUS),
+            sigma_upper=np.full(xdata.shape, self.S_PLUS),
+            **censoring,
+        )
+        model, _ = build_model(cd, standardize=False)  # data units == model units
+        return cd, model, model.initial_point()
+
+    def test_asymmetric_upper_limit_uses_the_quoted_sides(self, xdata):
+        # The measurement lies below the true value with probability
+        # s_plus / (s_minus + s_plus) = 0.75, so an upper limit U with the true value
+        # exactly at U has P(measurement < U) = 0.75. The mirrored model gives 0.25.
+        cens = _cens_upper(3, 1, xdata.shape)
+        cd, model, point = self._asymmetric_censored_model(xdata, censoring=cens)
+        theta = xdata.copy()
+        theta[:3, 1] = cd.upper[:3, 1]
+        point["theta_z"] = theta
+        got = self._potential(model, "obs_upper_logp", point)
+        assert got == pytest.approx(3 * np.log(0.75), rel=1e-6)
+        # Away from the limit each side has its own scale: for a true value above U
+        # the measurement has to scatter down, with the scale s_plus.
+        point["theta_z"] = theta + 0.5
+        got = self._potential(model, "obs_upper_logp", point)
+        expected = 3 * np.log(1.5 * sps.norm.cdf(-0.5 / self.S_PLUS))
+        assert got == pytest.approx(expected, rel=1e-6)
+
+    def test_asymmetric_lower_limit_uses_the_quoted_sides(self, xdata):
+        # A lower limit L with the true value at L: P(measurement > L) = 0.25.
+        cens = -_cens_upper(3, 0, xdata.shape)
+        cd, model, point = self._asymmetric_censored_model(xdata, censoring=cens)
+        assert cd.is_lower_limit[:3, 0].all()
+        theta = xdata.copy()
+        theta[:3, 0] = cd.lower[:3, 0]
+        point["theta_z"] = theta
+        got = self._potential(model, "obs_lower_logp", point)
+        assert got == pytest.approx(3 * np.log(0.25), rel=1e-6)
+        # A true value below L: the measurement scatters up with the scale s_minus.
+        point["theta_z"] = theta - 0.3
+        got = self._potential(model, "obs_lower_logp", point)
+        expected = 3 * np.log(0.5 * sps.norm.sf(0.3 / self.S_MINUS))
+        assert got == pytest.approx(expected, rel=1e-6)
+
+    def test_asymmetric_interval_matches_the_integrated_density(self, xdata):
+        # The probability of an interval, by numerical integration of the density of
+        # the measurement given the true value, written out here without the helpers.
+        s_minus, s_plus = self.S_MINUS, self.S_PLUS
+        lo = np.full(xdata.shape, np.nan)
+        hi = np.full(xdata.shape, np.nan)
+        lo[:4, 1] = xdata[:4, 1] - 0.5
+        hi[:4, 1] = xdata[:4, 1] + 0.8
+        _, model, point = self._asymmetric_censored_model(xdata, lower=lo, upper=hi)
+        # True values inside the interval on both sides of its middle, and outside it.
+        offsets = np.array([-0.3, 0.1, 0.4, 1.0])
+        theta = xdata.copy()
+        theta[:4, 1] += offsets
+        point["theta_z"] = theta
+        got = self._potential(model, "obs_interval_logp", point)
+
+        def density(m, true):
+            scale = s_plus if m < true else s_minus
+            return 2.0 / (s_minus + s_plus) * sps.norm.pdf((m - true) / scale)
+
+        probs = []
+        for low, high, true in zip(lo[:4, 1], hi[:4, 1], theta[:4, 1], strict=True):
+            # Split the integral at the true value, where the scale changes.
+            edges = [low, *([true] if low < true < high else []), high]
+            probs.append(
+                sum(
+                    integrate.quad(density, a, b, args=(true,), epsabs=1e-13, epsrel=1e-13)[0]
+                    for a, b in itertools.pairwise(edges)
+                )
+            )
+        # Worked out separately with scipy (offset: quoted sides, mirrored sides):
+        # -0.3: 0.4458, 0.8706;  0.1: 0.7619, 0.8168;  0.4: 0.8884, 0.6213;
+        # 1.0: 0.5448, 0.0793.
+        np.testing.assert_allclose(probs, [0.4458, 0.7619, 0.8884, 0.5448], atol=5e-5)
+        assert got == pytest.approx(np.log(probs).sum(), rel=1e-6)
 
     def test_censoring_is_informative(self, xdata):
         # Moving a latent value far above its upper limit must lower the likelihood.

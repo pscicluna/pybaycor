@@ -49,8 +49,10 @@ class BayesianCorrelation:
         or ``(n_points, n_dim)``. ``0``/``NaN`` entries are exact. Omit for data without
         measurement errors.
     sigma_lower, sigma_upper : array_like, optional
-        Asymmetric uncertainties below and above each value (two-piece Normal errors),
-        same shape rules as ``sigma``; give both, and not ``sigma``.
+        Asymmetric uncertainties below and above each value, as in a quoted
+        ``x (+sigma_upper, -sigma_lower)``: the true value is taken to lie about
+        ``sigma_lower`` below to ``sigma_upper`` above the measurement (two-piece
+        Normal errors). Same shape rules as ``sigma``; give both, and not ``sigma``.
     x_err, y_err : array_like, optional
         With ``x``/``y``: symmetric uncertainties per axis (scalar or ``(n_points,)``).
         For asymmetric per-axis errors build the data with
@@ -563,11 +565,13 @@ class BayesianCorrelation:
                 w = np.sqrt(nu_s[idx] / rng.chisquare(nu_s[idx], size=(n, 1)))
                 true = mu_s[idx] + (true - mu_s[idx]) * w
             # Two-piece Normal measurement noise (reduces to Normal for symmetric errors).
-            below = rng.uniform(size=(n, k)) < d.sigma_lower / np.maximum(
+            # As in the model, the measurement scatters below the true value with the
+            # scale sigma_upper and above it with sigma_lower.
+            below = rng.uniform(size=(n, k)) < d.sigma_upper / np.maximum(
                 d.sigma_lower + d.sigma_upper, 1e-300
             )
             noise = np.abs(rng.normal(size=(n, k)))
-            sim = true + np.where(below, -noise * d.sigma_lower, noise * d.sigma_upper)
+            sim = true + np.where(below, -noise * d.sigma_upper, noise * d.sigma_lower)
             # Keep the censoring pattern of the real data set...
             sim = np.where(d.is_censored, d.values, sim)
             # ...and its missing pattern.

@@ -114,11 +114,17 @@ Data are standardised internally, and `fit()` dispatches to NUTS (`pymc`, `nutpi
 ## 5. Remaining work
 
 Every open issue is listed here once, under the release it is planned for. The
-GitHub milestones `0.3.1` and `0.4.0` hold the same issues; the items under "Later"
+GitHub milestones `0.3.1`, `0.3.2` and `0.4.0` hold the same issues; the items under "Later"
 and "Waiting on upstream" have no milestone. Issues
 opened before this document was reorganised refer to "section 6, item N" and to
 "section 3.1" of the earlier version: those items are the entries below, and the old
 section 3 is now the [model page](https://pybaycor.readthedocs.io/en/latest/model.html).
+
+### 0.3.2: bug fix
+
+* **Asymmetric uncertainties** ([#35](https://github.com/pscicluna/pybaycor/issues/35)):
+  `sigma_lower` and `sigma_upper` were applied to the wrong sides of the measurement.
+  Results change for fits with asymmetric uncertainties only.
 
 ### 0.3.1: documentation and housekeeping
 

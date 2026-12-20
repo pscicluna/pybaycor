@@ -46,7 +46,7 @@ independently per entry from the inputs `sigma`, `sigma_lower`/`sigma_upper`,
 | missing (at random) | `NaN` in the data without censoring bounds | latent true value inferred from the joint model; non-detections must instead be marked as censored |
 | exact, observed | `sigma == 0` or `NaN`, not censored | $\theta_{ij} = x_{ij}$ fixed (no latent parameter) |
 | uncertain, observed | `sigma_ij > 0` | $x_{ij} \sim \mathcal N(\theta_{ij}, \sigma_{ij})$ |
-| uncertain, asymmetric | `sigma_lower=`, `sigma_upper=` | two-piece Normal with scales $\sigma^-_{ij}, \sigma^+_{ij}$ |
+| uncertain, asymmetric | `sigma_lower=`, `sigma_upper=` | two-piece Normal: as a function of $\theta_{ij}$ the likelihood has scale $\sigma^-_{ij}$ below $x_{ij}$ and $\sigma^+_{ij}$ above it (see below) |
 | uncertain, censored | limit and `sigma_ij > 0` | $P(x < U) = \Phi\big((U-\theta_{ij})/\sigma_{ij}\big)$, and the lower-limit and interval analogues |
 | exact, censored | limit and `sigma == 0` | $\theta_{ij}$ sampled as a latent parameter constrained to the censoring interval (data augmentation) |
 
@@ -55,6 +55,24 @@ and without uncertainties, points with and without uncertainties within a variab
 point-dependent (heteroscedastic) uncertainties, missing entries, and arbitrary
 censoring: upper limits, lower limits or intervals, with different limits for every
 point and every variable.
+
+Asymmetric uncertainties are read as a quoted value is. For $x^{+\sigma^+}_{-\sigma^-}$,
+for example $10^{+3}_{-1}$, the true value plausibly lies between about $x - \sigma^-$
+and $x + \sigma^+$: as a function of $\theta$ the likelihood is a Normal with scale
+$\sigma^-$ for $\theta < x$ and $\sigma^+$ for $\theta > x$. Written as a distribution
+of the measurement given the true value, the sides swap: the measurement scatters below
+$\theta$ with scale $\sigma^+$ and above it with scale $\sigma^-$,
+
+$$
+p(x \mid \theta) = \frac{2}{\sigma^- + \sigma^+}\,
+\phi\!\left(\frac{x - \theta}{s}\right), \qquad
+s = \begin{cases}\sigma^+ & x < \theta \\ \sigma^- & x \ge \theta.\end{cases}
+$$
+
+As a function of $\theta$ the piecewise form is continuous and so is its first
+derivative, but the second derivative of its logarithm jumps at $\theta = x$, from
+$-1/(\sigma^-)^2$ to $-1/(\sigma^+)^2$. The same distribution gives the probabilities
+of censored entries with asymmetric uncertainties.
 
 Exact and uncensored entries are compiled into the model as constants. The classical
 case without uncertainties therefore has no per-point parameters, and the case where
