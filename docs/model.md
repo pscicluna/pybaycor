@@ -15,9 +15,9 @@ data, squares are known inputs, and dashed parts exist only when the named optio
 switched on. Everything inside the box is repeated for each data point $i$, and each
 quantity there has one entry per variable. The distributions shown are the default
 priors, in standardised units. An entry that is exact and not censored has
-$\theta_{ij} = x_{ij}$, so it adds no parameter. Neither does a missing entry of a
-data point whose other entries are all exact and not censored: it is integrated out
-(see [below](#missing-data-and-non-detections)).
+$\theta_{ij} = x_{ij}$, so it adds no parameter. Neither, by default, does a missing
+entry of a data point whose other entries are all exact and not censored: it is
+integrated out (see [below](#missing-data-and-non-detections)).
 :::
 
 The sections below describe each part of the graph.
@@ -45,7 +45,7 @@ independently per entry from the inputs `sigma`, `sigma_lower`/`sigma_upper`,
 
 | Entry type | Input | Treatment |
 | --- | --- | --- |
-| missing (at random), other entries of the row exact and not censored | `NaN` in the data without censoring bounds | integrated out analytically (no latent parameter): the row contributes the marginal density of its observed entries, and the missing value is drawn from its conditional distribution after the fit |
+| missing (at random), other entries of the row exact and not censored | `NaN` in the data without censoring bounds | by default integrated out analytically (no latent parameter): the row contributes the marginal density of its observed entries, and the missing value is drawn from its conditional distribution after the fit. With more than 10 distinct missingness patterns, or `marginalise_missing=False`: a latent true value, as in the next row |
 | missing (at random), any other row | `NaN` in the data without censoring bounds | latent true value inferred from the joint model |
 | exact, observed | `sigma == 0` or `NaN`, not censored | $\theta_{ij} = x_{ij}$ fixed (no latent parameter) |
 | uncertain, observed | `sigma_ij > 0` | $x_{ij} \sim \mathcal N(\theta_{ij}, \sigma_{ij})$ |
@@ -82,7 +82,8 @@ case without uncertainties therefore has no per-point parameters, and the case w
 every entry is uncertain reproduces the hierarchical model of Matzke et al. (2017).
 Where some entries of a row are fixed and others are latent (uncertain or censored),
 the joint density is evaluated through a `pm.Potential`; the latent parameters carry a proper pseudo-prior
-that the potential cancels exactly, so prior-predictive sampling and SMC still work.
+that the potential cancels exactly, so prior-predictive sampling and SMC still work
+(with one exception for SMC, noted under [inference](#inference)).
 
 ### Missing data and non-detections
 
@@ -102,7 +103,7 @@ of $\boldsymbol\Sigma$:
 $$\boldsymbol x_{i,O} \sim \mathcal{MVN}(\boldsymbol\mu_O, \boldsymbol\Sigma_{OO}).$$
 
 The same holds for the multivariate Student-t of `robust=True`, with the same $\nu$.
-pybaycor therefore samples no parameter for these missing entries. The rows are
+pybaycor then samples no parameter for these missing entries. The rows are
 grouped by their pattern of missing entries, and each group is one observed variable
 `obs_marginal_<pattern>` of the PyMC model (`1` for an observed variable, `0` for a
 missing one; with three variables, `obs_marginal_101` holds the rows in which only the
@@ -114,12 +115,33 @@ log-likelihood) can be mapped back to the data points.
 
 The number of these variables is the number of distinct patterns, at most
 $2^d - 1$ for $d$ variables, and each needs its own factorisation of a sub-matrix of
-$\boldsymbol\Sigma$. The size of the model, the time to compile it and the cost of a
-gradient evaluation therefore grow with the number of patterns, not with the number
-of rows that share a pattern. Compilation is what is felt: for 200 points in 8
-variables with 15% of the entries missing (51 patterns) it took 3 to 4.5 minutes on a
-CI machine, against a few seconds with `marginalise_missing=False`, which samples the
-239 missing values instead. `build_model` warns when there are more than 30 patterns.
+$\boldsymbol\Sigma$. The size of the model and the time to compile it therefore grow
+with the number of patterns, not with the number of rows that share a pattern.
+Measured on a CI machine, for the log-density and its gradient including the first
+call:
+
+| Patterns | Integrated out | Missing values sampled |
+| --- | --- | --- |
+| 3 | 7 s (4 variables), 12 s (8 variables) | 3 to 4 s |
+| 7 | 13 s, 14 s | 4 s |
+| 10 | 16 s, 21 s | 6 s |
+| 20 | 38 s (8 variables) | 4 s |
+| 50 | 158 s (8 variables; 165 to 267 s in five earlier runs) | 4 s |
+
+These are single measurements, and a fit compiles more than these two functions, so
+they show the scaling and not what `fit()` will take. Once compiled, both formulations
+evaluate quickly (200 gradients of the 50-pattern model took 0.1 s).
+
+For this reason `marginalise_missing="auto"`, the default, integrates the missing
+entries out only when these rows have at most 10 distinct patterns (rows in which
+nothing is observed are not counted), which keeps the compilation at about 20 s. With
+more patterns it samples the missing values as latent parameters, as described under
+"Other rows" below, and says so in a message. `marginalise_missing=True` integrates
+out whatever the number of patterns, with a warning above 10, and `False` never does.
+The choice changes the variables of the trace (`obs_marginal_*` or `theta_free`) but
+not the posterior, nor `vals` and the other reported quantities. A formulation with a
+single term for all patterns, whose cost does not grow with their number, is planned
+([#41](https://github.com/pscicluna/pybaycor/issues/41)).
 
 The missing values are still reported in `vals` and by `inferred_values()`. After the
 fit, each posterior draw of $(\boldsymbol\mu, \boldsymbol\Sigma, \nu)$ is completed
@@ -141,25 +163,38 @@ observed entries: the missing part of an outlying row is more uncertain. These d
 have exactly the posterior distribution that sampling the missing values as
 parameters gives, so the mean and standard deviation of `vals` keep their meaning.
 
-The variable `vals` of the PyMC model itself can only hold the conditional mean
-$\boldsymbol m$, whose posterior spread leaves out $\mathbf C$ and so understates the
-uncertainty of a missing value. `pybaycor.impute_missing` replaces it by the draws,
-and `pybaycor.fit_model` (which `BayesianCorrelation.fit` uses) calls it after every
-fit of a model from `build_model`, whichever algorithm ran; a point estimate
-(`method="map"`) gets the conditional mean. What a trace holds is recorded in the
+The integrated-out entries are not part of the PyMC model. The model records which
+they are in the constant data `integrated_out` (dimensions `point` and `feature`, 1 for
+an integrated-out entry), which every sampler stores in the `constant_data` group of
+the trace, and the variable `vals` of the model is `NaN` for them: a number there could
+be mistaken for an inferred value. `pybaycor.impute_missing(idata)` fills them with the
+draws above. It reads the mask, the observed entries (from `vals`) and the parameters
+from the trace and needs nothing else, so it works for a copy of the model, for a model
+changed with `pymc.do` or `pymc.observe`, and for a trace read from a file.
+`pybaycor.fit_model` (which `BayesianCorrelation.fit` uses) calls it after every fit of
+a model that has the mask, whichever algorithm ran; a point estimate (`method="map"`)
+gets the conditional mean $\boldsymbol m$. What was filled in is recorded in the
 attribute `integrated_out_values` of `vals` (`"conditional_draw"` or
-`"conditional_mean"`), which survives writing the trace to a NetCDF file. Only a model that
-is sampled by calling PyMC directly (`pymc.sample`) is left with unmarked conditional
-means: `plot_data`, `inferred_values()` and `data_summary()` then draw the values
-themselves and warn, and `pybaycor.impute_missing(idata, data, info)` stores them.
+`"conditional_mean"`), which survives writing the trace to a NetCDF file.
+
+Only a model that is sampled by calling PyMC directly (`pymc.sample`), or fitted with
+`fit_model(..., impute=False)`, is left with the `NaN`: `plot_data`,
+`inferred_values()` and `data_summary()` then draw the values themselves and warn, and
+`pybaycor.impute_missing(idata)` stores them. If the draws fail for a numerical reason
+after a fit (for example because `var_names` left `cov` out of the trace), the fit is
+returned with a warning and the entries stay `NaN`. A trace in which the missing values
+were sampled, such as one made with pybaycor 0.3, has neither the mask nor `NaN` and is
+read as it is.
 
 **Other rows.** If a row also contains an uncertain or censored entry, its true values
 are latent parameters anyway, and its missing entries are sampled with them. The same
 holds for a data set without any exact entry, which keeps the classic hierarchical
 structure (`theta_z`) for all its rows.
 `marginalise_missing=False` samples every missing entry as a latent value, as pybaycor
-0.3 did. The posterior is the same either way; integrating out leaves fewer parameters
-to sample.
+0.3 did, and so does the default when there are more than 10 patterns. The posterior is
+the same either way; integrating out leaves fewer parameters to sample.
+`ModelInfo.marginalise_missing` (`bc.info.marginalise_missing`) records which
+formulation a model uses and `ModelInfo.n_patterns` the number of patterns counted.
 
 ### Measurement uncertainties
 
@@ -199,7 +234,7 @@ $\eta$. This matters for the Bayes factor below.
 | --- | --- | --- |
 | `"nuts"` (default) | `nuts_sampler="pymc"`, `"nutpie"`, `"numpyro"`, `"blackjax"` | `nutpie` is the default when installed; `numpyro` runs through JAX on CPU, GPU or TPU; `blackjax` is experimental ([#13](https://github.com/pscicluna/pybaycor/issues/13)) |
 | `"advi"`, `"fullrank_advi"` | PyMC variational inference | fast approximations; mean-field ADVI under-estimates correlations |
-| `"smc"` | sequential Monte Carlo | useful for multimodal posteriors |
+| `"smc"` | sequential Monte Carlo | useful for multimodal posteriors; fails for the Normal model on data that mix exact and uncertain entries ([#40](https://github.com/pscicluna/pybaycor/issues/40)): use `robust=True` or NUTS there |
 | `"pathfinder"` | `pymc-extras` | fast quasi-Newton variational approximation; needs the `extras` extra |
 | `"map"` | optimisation | point estimate for quick checks |
 

@@ -360,7 +360,7 @@ def _resolve_marginalise(data: CorrelationData, setting: Any) -> tuple[bool, int
             "latent values and not integrated out (the posterior is the same). "
             "marginalise_missing=False chooses this without the message; "
             "marginalise_missing=True integrates them out, which samples fewer parameters "
-            "but takes several seconds per pattern to compile.",
+            "but takes about 2 to 3 seconds per pattern to compile.",
             UserWarning,
             skip_file_prefixes=(_PACKAGE_DIR,),
         )
@@ -369,10 +369,10 @@ def _resolve_marginalise(data: CorrelationData, setting: Any) -> tuple[bool, int
         warnings.warn(
             f"The rows whose missing entries are integrated out have {n_patterns} "
             "distinct patterns of missing entries, and the model has one observed "
-            "variable for each. Compiling it takes time in proportion (several seconds "
-            "per pattern, minutes for about 50 patterns of 8 variables); once compiled it "
-            "is fast. marginalise_missing=False gives a model that compiles in seconds but "
-            "samples one parameter per missing entry.",
+            "variable for each. Compiling it takes time in proportion (about 2 to 3 "
+            "seconds per pattern, minutes for about 50 patterns of 8 variables); once "
+            "compiled it is fast. marginalise_missing=False gives a model that compiles in "
+            "seconds but samples one parameter per missing entry.",
             UserWarning,
             skip_file_prefixes=(_PACKAGE_DIR,),
         )
@@ -892,7 +892,11 @@ def build_model(
         number. ``info.marginalise_missing`` says which formulation the model uses, and
         ``info.n_patterns`` how many patterns were counted.
 
-        COMPILE_NUMBERS
+        Measured on a CI machine, compiling the log-density and its gradient
+        (including the first call) took about 7 to 12 s for 3 patterns, 13 s for 7,
+        16 to 21 s for 10, 38 s for 20 and 2.5 to 4.5 minutes for 50 (data in 4 and in
+        8 variables; the 50 patterns in 8 variables), against 3 to 6 s for the latent
+        formulation whatever the number of patterns. Once compiled, both are fast.
 
         The integrated-out entries are ``NaN`` in ``vals`` as the model computes it,
         and the model stores which they are in the constant data ``integrated_out``.

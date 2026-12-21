@@ -144,9 +144,10 @@ and as the trace variable `vals`.
 A `NaN` in `data` with no censoring bounds is treated as **missing at random** (MAR):
 its true value is inferred from the other variables of the same point, and the
 filled-in values are available in the posterior `vals` and through `inferred_values()`
-after fitting. (Where the rest of the point is exact, the missing value is integrated
-out of the model rather than sampled, which gives the same result with fewer
-parameters.) This
+after fitting. (Where the rest of the point is exact, the missing value is by default
+integrated out of the model rather than sampled, which gives the same result with
+fewer parameters; data with more than 10 distinct patterns of missing entries are
+sampled as before, because the model would take long to compile.) This
 assumption is important: **non-detections are censored measurements, not
 missing-at-random values**. Specify their limits using `censoring=` or
 `lower=`/`upper=` as above; leaving them as plain `NaN` will impute them and can bias

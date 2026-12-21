@@ -8,9 +8,10 @@ All notable changes to pybaycor are documented here. The format follows
 
 ### Changed
 
-- Missing entries of rows whose other entries are all exact and uncensored are
-  integrated out of the model analytically instead of being sampled as one latent
-  parameter each ([#12](https://github.com/pscicluna/pybaycor/issues/12), first step).
+- Missing entries of rows whose other entries are all exact and uncensored are, by
+  default, integrated out of the model analytically instead of being sampled as one
+  latent parameter each, when those rows have at most 10 distinct patterns of missing
+  entries ([#12](https://github.com/pscicluna/pybaycor/issues/12), first step).
   Such a row contributes the marginal density of its observed entries, a multivariate
   Normal or, with `robust=True`, a multivariate Student-t with the same `nu`; rows are
   grouped by missingness pattern into observed variables `obs_marginal_<pattern>`.
@@ -29,41 +30,75 @@ All notable changes to pybaycor are documented here. The format follows
     `point_<pattern>` (the indices of its rows in the data) and `feature_<pattern>`
     (the names of its observed variables). In the `"marginal"` case the complete rows
     are `obs_marginal_11...1`; there is no `obs_z` with dimensions `(point, feature)`.
+  - The model has the constant data `integrated_out` (dimensions `point`, `feature`),
+    the mask of the integrated-out entries, and every trace carries it in its
+    `constant_data` group.
 
   `vals`, `mu`, `chol_stds`, `chol_corr`, `cov` and `nu` keep their names, dimensions
-  and meaning. `marginalise_missing=False` restores the model of 0.3.
+  and meaning, and the methods of `BayesianCorrelation` give the same results with
+  either formulation.
+- **Which formulation is used depends on the data.** The model has one observed
+  variable per missingness pattern, and the time to compile it grows in proportion:
+  in CI, compiling the log-density and its gradient took about 7 to 12 s for 3
+  patterns, 16 to 21 s for 10, 38 s for 20 and 2.5 to 4.5 minutes for 50 (8 variables),
+  against 3 to 6 s when the missing values are sampled.
+  With the default, `marginalise_missing="auto"`, data whose otherwise exact rows have
+  more than 10 distinct patterns therefore keep the model of 0.3, in which every
+  missing value is sampled, and a message says so. `marginalise_missing=True` and
+  `False` force either formulation (`True` warns above 10 patterns), and
+  `info.marginalise_missing` and `info.n_patterns` record what was used. Adding a data
+  point with a new pattern can move a data set across the threshold: the posterior
+  does not change, the layout of the trace does. A formulation whose cost does not
+  grow with the number of patterns is planned
+  ([#41](https://github.com/pscicluna/pybaycor/issues/41)).
 - `vals` and `inferred_values()` still report the missing values. For the integrated-out
   entries, `fit_model()` (and therefore `fit()`) adds one draw per posterior sample from
   the conditional distribution of the missing entries given the observed ones (Normal,
   or Student-t with `nu + n_observed` degrees of freedom), which has the same
   distribution as sampling them; `method="map"` stores the conditional mean. The draws
   use a random stream of their own derived from `random_seed`, so a fit with a fixed
-  integer seed is reproducible. If the draws fail (for instance when `var_names`
-  leaves `mu` or `cov` out of the trace), the fit is returned with a warning instead
-  of being lost.
-- `posterior["vals"].attrs["integrated_out_values"]` records whether those entries are
-  `"conditional_draw"` or `"conditional_mean"`. A model from `build_model` that is
-  sampled with PyMC directly, not with `fit_model`, holds unmarked conditional means,
-  whose posterior spread is too small; `plot_data`, `inferred_values()` and
-  `data_summary()` then draw the values for the call and warn.
-- The model has one observed variable per missingness pattern, and compiling it
-  takes time in proportion: 3 to 4.5 minutes in CI for 8 variables with 51 patterns,
-  against seconds with `marginalise_missing=False`. `build_model` warns when there are
-  more than 30 patterns.
+  integer seed is reproducible.
+- The integrated-out entries are not part of the PyMC model: `vals` as the model
+  computes it is `NaN` for them. A model from `build_model` that is sampled with PyMC
+  directly, not with `fit_model`, therefore has `NaN` there, not a number that could
+  be mistaken for an inferred value, until `pybaycor.impute_missing(idata)` is called;
+  `plot_data`, `inferred_values()` and `data_summary()` draw the values for the call
+  and warn. `posterior["vals"].attrs["integrated_out_values"]` records what was filled
+  in: `"conditional_draw"` or `"conditional_mean"`.
+- If the draws fail for a numerical reason (for instance when `var_names` leaves `mu`
+  or `cov` out of the trace), the fit is returned with a warning, with `NaN` for those
+  entries, instead of being lost. Any other error in the imputation is raised.
 - `describe()` reports how many missing values are integrated out and no longer counts
   them as latent values; `CorrelationData.n_latent` is documented as the number of
   entries without a fixed true value, of which the integrated-out ones are not sampled.
-- A row in which every variable is missing no longer adds parameters, except in data
-  without any exact entry, whose model is unchanged. The warning about such rows no
-  longer says that they always add parameters.
+- A row in which every variable is missing no longer adds parameters when missing
+  values are integrated out. The warning about such rows no longer says that they
+  always add parameters.
 
 ### Added
 
-- `marginalise_missing=` on `BayesianCorrelation` and `build_model` (default `True`);
-  `False` gives the latent formulation of 0.3 for comparison.
-- `pybaycor.impute_missing()`, which fills the integrated-out entries of `vals` in a
-  posterior, and `ModelInfo.marginalise_missing` / `ModelInfo.n_marginalised`.
-- `fit_model(..., impute=False)` skips the draws of the integrated-out values.
+- `marginalise_missing=` on `BayesianCorrelation` and `build_model`: `"auto"` (the
+  default), `True` or `False`; `False` gives the latent formulation of 0.3.
+  `ModelInfo.marginalise_missing`, `ModelInfo.n_marginalised` and
+  `ModelInfo.n_patterns` describe the model that was built, and
+  `pybaycor.model.MAX_AUTO_PATTERNS` is the threshold of `"auto"`.
+- `pybaycor.impute_missing(idata)`, which fills the integrated-out entries of `vals`
+  in a posterior. It needs only the trace (the mask in `constant_data`, the observed
+  entries in `vals` and the parameters), so it works for a trace of a copied, pickled
+  or `pymc.do`/`pymc.observe`-transformed model and for a trace read from a file. A
+  trace in which the missing values were sampled, such as one of pybaycor 0.3, is left
+  unchanged.
+- `fit_model(..., impute=False)` skips the draws of the integrated-out values and
+  leaves them `NaN`.
+
+### Known issues
+
+- `fit(method="smc")` fails for the Normal model (`robust=False`) on data that mix
+  exact and uncertain entries, with an error from PyMC's SMC kernel about a matrix
+  that is not positive definite
+  ([#40](https://github.com/pscicluna/pybaycor/issues/40)). It does not depend on how
+  missing entries are handled and almost certainly affects 0.3 too. Use `robust=True`
+  or NUTS for such data.
 
 ## [0.3.2] - 2026-12-20
 
