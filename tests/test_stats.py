@@ -14,10 +14,12 @@ from scipy.integrate import quad
 
 from pybaycor.stats import (
     BayesFactorDetails,
+    BayesFactorWarning,
     _density_bound,
     _fisher_density,
     _kernel_density,
     _local_bound,
+    _plain_value,
     bayes_factor,
     correlation_samples,
     correlation_summary,
@@ -224,16 +226,25 @@ class TestBayesFactor:
         assert np.isnan(old.bf10_lower) and np.isnan(old.n_local)
         assert old.log10_bf10_extrapolated == pytest.approx(np.log10(old.bf10))
 
-    def test_plain_value_is_never_a_bound(self, rng):
+    def test_plain_value_is_the_bound_where_there_is_no_estimate(self, rng):
         # Without details the return value is the estimate. Where the draws support
-        # only a lower bound it is nan, and a warning gives the bound: a bound returned
-        # as a bare number would be read as an estimate.
+        # only a lower bound it is that bound, and a warning says that it is one: a
+        # threshold that the bound passes is passed by the Bayes factor, where nan
+        # would fail every comparison for the strongest correlations.
         samples = rng.normal(0.7, 0.05, size=2000)
         res = bayes_factor(samples, eta=2.0, n_dim=2, details=True)
-        with pytest.warns(UserWarning, match=r"at least .* details=True") as record:
+        with pytest.warns(BayesFactorWarning, match=r"lower bound .*97\.5%") as record:
             plain = bayes_factor(samples, eta=2.0, n_dim=2)
-        assert np.isnan(plain)
+        assert len(record) == 1
+        assert plain == res.bf10_lower and plain > 10 and type(plain) is float
         assert f"{res.bf10_lower:.3g}" in str(record[0].message)
+        # The warning points at the caller, and can be filtered by its class.
+        assert record[0].filename == __file__
+        assert issubclass(BayesFactorWarning, UserWarning)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            warnings.simplefilter("ignore", BayesFactorWarning)
+            assert bayes_factor(samples, eta=2.0, n_dim=2) == plain
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             # No warning with details, where an estimate exists, or for the old estimator.
@@ -613,32 +624,44 @@ class TestBoundLevel:
 
     def test_violation_rate_on_a_level_shelf(self):
         # 2000 samples of 400 draws, 10% of them on a shelf that starts at the null
-        # value. The bound is the mass of the stretch to the tenth draw at the upper
+        # value. The bound from the stretch is its mass to the tenth draw at the upper
         # limit of a one-sided 97.5% interval, so it lies below the true density in
         # 2.5% of samples: no more (the level is not lower than stated) and not far
-        # fewer (it is not much higher either, which would waste evidence). With a
-        # level of 0.5 the rate is 49%.
+        # fewer (it is not much higher either, which would waste evidence). The
+        # windows are three binomial standard deviations wide and shut out a level of
+        # 0.95 (5.0% for the stretch, 3.9% in all) as well as one of 0.99 (1.0% and
+        # 0.6%); with a level of 0.5 the rate is 49%.
         sampler, truth = _shelf_z(400, 0.1)
         rng = np.random.default_rng(11)
-        bounds = np.empty(2000)
+        bounds, stretch = np.empty(2000), np.empty(2000)
         for k in range(bounds.size):
-            bounds[k], is_bound, _, _ = _density(np.tanh(sampler(rng)), 0.0)
+            z = sampler(rng)
+            bounds[k], is_bound, _, _ = _density(np.tanh(z), 0.0)
             assert is_bound
-        rate = float(np.mean(bounds < truth))
-        assert 0.01 < rate <= 0.04
+            stretch[k] = _density_bound(z, 0.0, 10.0, 1.0)
+        assert 0.016 < float(np.mean(stretch < truth)) < 0.034
+        # The bound reported is also held up by the draws around the null value, which
+        # are half of what a level density would put there: it is wrong less often.
+        assert np.all(bounds >= stretch * (1.0 - 1e-9))
+        assert 0.010 < float(np.mean(bounds < truth)) < 0.026
         # Nor is the bound loose: a factor of 1.8 above the truth in the median.
-        assert 1.3 * truth < np.median(bounds) < 2.5 * truth
+        assert 1.5 * truth < np.median(bounds) < 2.1 * truth
 
-    @pytest.mark.parametrize(("share", "sd"), [(0.002, 0.02), (0.0015, 0.02), (0.002, 0.05)])
-    def test_a_minor_mode_at_the_null_value(self, share, sd):
-        # A second mode on the null value itself, holding 6 to 8 draws of 4000. The
-        # assumption fails: the density falls from the null value towards the draws of
-        # the main mode. The bound from those draws alone was below the true density in
-        # 99% of samples, by a factor of 7, and below the kernel estimate of the same
-        # function in 98%. The bound now also respects the draws around the null value:
-        # it is never below the kernel estimate, and it is above the true density in
-        # most samples. Not in all: a peak that happens to hold two draws instead of
-        # eight cannot be told from a tail.
+    @pytest.mark.parametrize(
+        ("share", "sd", "max_wrong"),
+        [(0.001, 0.02, 0.07), (0.0015, 0.02, 0.08), (0.002, 0.02, 0.10), (0.002, 0.05, 0.03)],
+    )
+    def test_a_minor_mode_at_the_null_value(self, share, sd, max_wrong):
+        # A second mode on the null value itself, holding 4 to 8 draws of 4000, as
+        # wide as the kernel (0.019) or wider. The assumption fails: the density falls
+        # from the null value towards the draws of the main mode. The bound from those
+        # draws alone was below the true density in 99% of samples, by a factor of 7,
+        # and below the kernel estimate of the same function in 98%. The bound now
+        # also respects the draws around the null value: it is never below the kernel
+        # estimate, and it is below the true density in 3 to 5% of samples (0.5% for
+        # the wider mode; 13 to 14% when the limit for a count of n draws was taken at
+        # shape n instead of n + 1). What is left comes from the smoothing by the
+        # kernel, which lowers a peak of its own width by a factor 1.4.
         case = _mixture_z((1.0 - share, 1.0, 0.1), (share, 0.0, sd))
         truth = case[1](0.0)
         rng = np.random.default_rng(5)
@@ -652,8 +675,26 @@ class TestBoundLevel:
         slack = np.array(slack)
         assert slack.size > 250
         assert contradicted == 0
-        assert np.mean(slack < 0.0) < 0.25
-        assert np.median(slack) > 0.05
+        assert np.mean(slack < 0.0) < max_wrong
+        assert np.median(slack) > 0.1
+
+    def test_a_peak_narrower_than_the_kernel_escapes(self):
+        # What the limit from the draws around the null value does not cover, stated
+        # here so that the documentation cannot drift from it: a mode a quarter as wide
+        # as the kernel, with 8 of 4000 draws. The kernel smooths it down by a factor
+        # of four, and the bound is below the true density in nearly every sample.
+        case = _mixture_z((0.998, 1.0, 0.1), (0.002, 0.0, 0.005))
+        truth = case[1](0.0)
+        rng = np.random.default_rng(5)
+        slack = []
+        for _ in range(100):
+            dens, is_bound, _, _ = _density(case[0](rng, 4000), 0.0)
+            if is_bound:
+                slack.append(np.log10(dens / truth))
+        slack = np.array(slack)
+        assert slack.size > 60
+        assert np.mean(slack < 0.0) > 0.9
+        assert -0.6 < np.median(slack) < -0.1
 
     def test_bound_is_never_below_the_kernel_estimate(self):
         # Wherever a bound is given, in tails, between modes and in small samples.
@@ -677,14 +718,45 @@ class TestBoundLevel:
 
     def test_local_bound(self):
         # The factor over the kernel estimate: the upper limit of a one-sided 97.5%
-        # interval for a count, over the count. Nothing where there are no draws.
-        assert _local_bound(2.0, 1.0) == pytest.approx(2.0 * 3.689, rel=1e-3)
-        assert _local_bound(2.0, 10.0) == pytest.approx(2.0 * 1.708, rel=1e-3)
+        # interval for the expectation of a count n in a fixed window, over the count.
+        # That is the Gamma quantile of shape n + 1 (Garwood), not n: 5.57, 2.56 and
+        # 1.84 for one, four and ten draws, where shape n gave 3.69, 2.19 and 1.71.
+        assert _local_bound(2.0, 1.0) == pytest.approx(2.0 * 5.572, rel=1e-3)
+        assert _local_bound(2.0, 4.0) == pytest.approx(2.0 * 2.560, rel=1e-3)
+        assert _local_bound(2.0, 10.0) == pytest.approx(2.0 * 1.840, rel=1e-3)
+        # Nothing where no draw is within reach of the kernel.
         assert _local_bound(2.0, 0.0) == 0.0 and _local_bound(0.0, 0.0) == 0.0
         assert _local_bound(1e-300, 1e-200) == 0.0
-        factors = [_local_bound(1.0, n) for n in (0.01, 0.1, 0.5, 1.0, 3.0, 9.9)]
-        assert all(np.isfinite(factors)) and max(factors) < 10.0
-        assert factors[3] > factors[4] > factors[5] > 1.0
+        assert _local_bound(1.0, 1e-3) == 0.0 and _local_bound(1.0, 2e-3) > 0.0
+        factors = [_local_bound(1.0, n) for n in (0.5, 1.0, 3.0, 9.9)]
+        assert all(np.isfinite(factors))
+        assert factors[0] > factors[1] > factors[2] > factors[3] > 1.0
+
+    @pytest.mark.parametrize("mean", [1.0, 2.0, 4.0, 8.0])
+    def test_local_bound_keeps_its_level_for_a_count(self, mean):
+        # Exactly, from the Poisson distribution: the share of counts n whose limit
+        # lies below the true expectation. With shape n it was 13.5% at an expectation
+        # of 2 and 9.2% at 4, against a nominal 2.5%. A count of zero is left out: the
+        # limit is not used there (and the function returns zero).
+        counts = np.arange(1, 200)
+        limits = np.array([_local_bound(1.0, float(n)) * n for n in counts])
+        missed = float(sps.poisson(mean).pmf(counts[limits < mean]).sum())
+        assert missed <= 0.025
+
+    def test_local_bound_keeps_its_level_for_kernel_weights(self):
+        # The draws do not count 0 or 1 but with a Gaussian weight. Their sum scatters
+        # less than a count with the same expectation, so the limit holds with room to
+        # spare: it is below the expectation in under 1% of samples that hold a draw
+        # within reach.
+        rng = np.random.default_rng(1)
+        for expected in (2.0, 6.0):
+            rate = expected / np.sqrt(2.0 * np.pi)  # draws per kernel width
+            missed = 0
+            for _ in range(4000):
+                u = rng.uniform(-8.0, 8.0, rng.poisson(16.0 * rate))
+                n_local = float(np.exp(-0.5 * u * u).sum())
+                missed += 0.0 < _local_bound(1.0, n_local) * n_local < expected
+            assert missed / 4000 < 0.01
 
     def test_draws_equal_to_the_null_value_count(self, rng):
         # Draws exactly on the null value (a posterior with an atom there, or rounded
@@ -707,6 +779,22 @@ class TestBoundLevel:
         ref = bayes_factor(np.tanh(z - z0), **kw)
         assert np.isnan(res.bf10) and 0.0 < res.bf10_lower < ref.bf10_lower
 
+    def test_no_bound_is_not_reported_as_at_least_zero(self, rng):
+        # A stretch without length (as many draws exactly on the null value as it
+        # needs) would leave the density unbounded and the lower bound on the Bayes
+        # factor at zero. Draws on the null value count towards an estimate, so the
+        # public function gives one in the cases tried; should a bound of zero arise,
+        # the warning does not offer "at least 0" as a finding.
+        z = np.append(rng.normal(1.0, 0.1, size=4000), [0.0] * 10)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert 1.0 < bayes_factor(np.tanh(z), eta=2.0, n_dim=2) < 100.0  # an estimate
+        nan = float("nan")
+        with pytest.warns(BayesFactorWarning, match="do not bound it from below") as record:
+            plain = _plain_value(BayesFactorDetails(nan, 0.0, nan, 0.0), 0.0)
+        assert plain == 0.0 and len(record) == 1
+        assert "at least" not in str(record[0].message)
+
     def test_mass_of_the_stretch_is_at_most_one(self):
         # Ten draws, all on one side: the upper limit on the mass of the stretch to the
         # fifth of them is 10.2 / 10, more than a probability can be. It is 1.
@@ -719,9 +807,16 @@ class TestBoundLevel:
         # 4000 draws worth 20: fewer than 5 effective draws under the kernel even at
         # the mode. The result is a bound, and the warning says why.
         samples = np.tanh(rng.normal(0.0, 0.3, size=4000))
-        with pytest.warns(UserWarning, match="about 20 effective draws"):
+        with pytest.warns(BayesFactorWarning, match="about 20 effective draws") as record:
             res = bayes_factor(samples, eta=2.0, n_dim=2, ess=20.0, details=True)
+        assert len(record) == 1 and record[0].filename == __file__
         assert np.isnan(res.bf10) and 0.0 < res.bf10_lower < 1.0
+        # Without details the warning about the bound comes as well.
+        with pytest.warns(BayesFactorWarning) as record:
+            assert bayes_factor(samples, eta=2.0, n_dim=2, ess=20.0) == res.bf10_lower
+        assert len(record) == 2
+        assert "effective draws" in str(record[0].message)
+        assert "lower bound" in str(record[1].message)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             ok = bayes_factor(samples, eta=2.0, n_dim=2, ess=400.0, details=True)
@@ -1162,6 +1257,32 @@ class TestSummaryMeasures:
         df = correlation_summary(post)
         assert np.isnan(df.loc["a~b", "bf10"]) and np.isfinite(df.loc["a~b", "bf10_lower"])
         assert np.isnan(df.loc["a~b", "log10_bf10_extrapolated"])
+
+    def test_low_effective_sample_size_warns_once_for_the_table(self, rng):
+        # Chains that hardly move: about 10 effective draws for each of the three
+        # coefficients, too few for an estimate anywhere. One warning for the table,
+        # attributed to the caller, and none where the chains mix.
+        steps = rng.normal(0.0, 0.02, (4, 1000, 3))
+        z = 0.3 + np.cumsum(steps, axis=1) * 0.1 + rng.normal(0.0, 0.1, (4, 1, 3))
+        corr = np.zeros((4, 1000, 3, 3))
+        for k, (i, j) in enumerate([(0, 1), (0, 2), (1, 2)]):
+            corr[:, :, i, j] = corr[:, :, j, i] = np.tanh(z[:, :, k])
+        post = xr.Dataset(
+            {"chol_corr": (("chain", "draw", "feature", "feature2"), corr)},
+            coords={"feature": list("abc"), "feature2": list("abc")},
+        )
+        with pytest.warns(BayesFactorWarning, match="3 of 3 correlation coefficients") as record:
+            df = correlation_summary(post)
+        assert len(record) == 1 and record[0].filename == __file__
+        assert df["bf10"].isna().all() and df["bf10_lower"].notna().all()
+        corr[:, :, 0, 1] = corr[:, :, 1, 0] = np.tanh(rng.normal(0.1, 0.1, (4, 1000)))
+        corr[:, :, 0, 2] = corr[:, :, 2, 0] = np.tanh(rng.normal(0.7, 0.05, (4, 1000)))
+        corr[:, :, 1, 2] = corr[:, :, 2, 1] = np.tanh(rng.normal(0.0, 0.1, (4, 1000)))
+        post = post.assign(chol_corr=(post["chol_corr"].dims, corr))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # an ordinary bound in the table does not warn
+            df = correlation_summary(post)
+        assert np.isnan(df.loc["a~c", "bf10"]) and df.loc["a~c", "bf10_lower"] > 10
 
     def test_bayes_factor_uses_the_effective_sample_size(self, idata):
         # The table passes the effective sample size of each coefficient (the smaller

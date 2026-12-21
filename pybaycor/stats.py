@@ -7,6 +7,7 @@ produced by :func:`~pybaycor.inference.fit_model`, extracting the correlation ma
 
 from __future__ import annotations
 
+import os
 import warnings
 from itertools import combinations
 from numbers import Real
@@ -19,6 +20,7 @@ from scipy import stats as sps
 
 __all__ = [
     "BayesFactorDetails",
+    "BayesFactorWarning",
     "bayes_factor",
     "correlation_samples",
     "correlation_summary",
@@ -37,6 +39,10 @@ _MIN_LOCAL_DRAWS_FLOOR = 5.0
 # The bound on the density is the upper limit of a one-sided interval of this level
 # for the probability mass next to the point.
 _BOUND_LEVEL = 0.975
+# The density at a point is also limited by the draws around it, when some lie within
+# reach of the kernel there: when their kernel weights add up to more than this (one
+# draw within 3.7 kernel widths). Without any, that limit is not used.
+_MIN_LOCAL_WEIGHT = 1e-3
 # The Normal extrapolation into a tail is fitted to two quantiles of the sample on the
 # side of the point: an outer one at a tail probability between 0.02 and 0.1 (at least
 # ``_TAIL_OUTER_DRAWS`` draws beyond it) and this inner one. It needs at least
@@ -48,6 +54,23 @@ _TAIL_OUTER_DRAWS = 20.0
 _TAIL_INNER = 0.25
 _TAIL_BEYOND = 0.1
 _MIN_DRAWS_NORMAL_TAIL = 400
+
+
+# Warnings point at the line that called into pybaycor, not at a line of the package.
+_PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
+
+
+class BayesFactorWarning(UserWarning):
+    """A Bayes factor could not be estimated, or rests on very few effective draws.
+
+    Raised by :func:`bayes_factor`, :func:`correlation_summary` and the methods of
+    :class:`~pybaycor.BayesianCorrelation` that call them. To silence it:
+    ``warnings.simplefilter("ignore", pybaycor.BayesFactorWarning)``.
+    """
+
+
+def _warn(message: str) -> None:
+    warnings.warn(message, BayesFactorWarning, skip_file_prefixes=(_PACKAGE_DIR,))
 
 
 class BayesFactorDetails(NamedTuple):
@@ -207,16 +230,26 @@ def _density_bound(z: np.ndarray, z0: float, n_bound: float, efficiency: float) 
 
 
 def _local_bound(dens: float, n_local: float) -> float:
-    """Upper limit on the density from the kernel estimate ``dens`` and its draw count.
+    """Upper limit on the smoothed density from the kernel estimate ``dens``.
 
-    The kernel estimate rests on ``n_local`` effective draws. Treated as a count, the
-    upper limit of a one-sided interval for its expectation is larger by the factor
-    returned here: 3.7 for one draw, 2.2 for four, 1.7 for ten. With no draws around the
-    point there is nothing to limit, and the result is zero.
+    The kernel estimate is proportional to ``n_local``, the sum over the draws of
+    weights between 0 and 1, and what is limited is its expectation. If the weights
+    were all 1, ``n_local`` would be a count ``n`` in a fixed window, and the one-sided
+    upper limit for its expectation is the quantile of a Gamma distribution of shape
+    ``n + 1`` (Garwood 1936): one more than for the mass up to the ``n``-th draw in
+    :func:`_density_bound`, because the window does not end on a draw. A sum of weights
+    below 1 scatters less than a count with the same expectation, so the same limit at
+    shape ``n_local + 1`` holds for it, with room to spare (it is exceeded in under 1%
+    of samples at a level of 97.5%). ``n_local`` is in effective draws: a run of
+    autocorrelated draws counts as one.
+
+    The limit is larger than the estimate by a factor 5.6 for one draw, 2.6 for four
+    and 1.8 for ten. Without draws within reach of the kernel the result is zero: this
+    limit is for a peak that holds draws, and says nothing where there are none.
     """
-    if not (dens > 0.0 and n_local > 1e-3):
+    if not (dens > 0.0 and n_local > _MIN_LOCAL_WEIGHT):
         return 0.0
-    return dens * float(sps.gamma.ppf(_BOUND_LEVEL, n_local)) / n_local
+    return dens * float(sps.gamma.ppf(_BOUND_LEVEL, n_local + 1.0)) / n_local
 
 
 def _normal_tail_logpdf(z: np.ndarray, z0: float) -> float:
@@ -288,7 +321,7 @@ def _fisher_density(
     # noise. What the draws do support is an upper bound on the density: the one from
     # the draws on one side of the point, which assumes that the density has no peak
     # at the point, and never less than the draws around the point themselves allow,
-    # which covers a peak that holds a few draws.
+    # which covers a peak that holds a few draws and is not narrower than the kernel.
     bound = max(_density_bound(z, z0, n_needed, efficiency), _local_bound(dens, n_local))
     log_bound = float(np.log(bound)) if np.isfinite(bound) else float("inf")
     # The extrapolation: a Normal tail, blended with the kernel estimate in proportion
@@ -347,8 +380,8 @@ def bayes_factor(
         estimated is the same as for ``"kde"``. Where fewer than 10 effective draws
         (weighted by the kernel; 5 to 10 in samples of fewer than 400 effective draws)
         lie around the null value, no estimate of the density is possible. The result
-        is then ``nan``, and ``details=True`` gives a **lower bound** on the Bayes
-        factor instead (see Notes).
+        is then a **lower bound** on the Bayes factor, with a warning that says so (see
+        Returns and Notes).
 
         ``"kde"`` is a Gaussian kernel density estimate on the draws of ``rho``, the
         only estimator up to pybaycor 0.3. It loses accuracy when the posterior
@@ -370,14 +403,21 @@ def bayes_factor(
     Returns
     -------
     float or BayesFactorDetails
-        The estimate of ``BF10``. It is ``nan`` where the draws do not support an
-        estimate: with fewer than 10 samples, samples that are all equal, or
-        (``"fisher"``) too few draws around the null value. In the last case a
-        ``UserWarning`` gives the lower bound, which the plain return value never is:
-        a bound returned as a bare number would be read as an estimate. Use
-        ``details=True`` to get the bound as ``bf10_lower``, without the warning.
-        ``"kde"`` returns ``inf`` if its estimate of the posterior density is
-        numerically zero; ``"fisher"`` does not return ``inf``.
+        Without ``details``, a float: the estimate of ``BF10`` where the draws support
+        one. Where too few draws lie around the null value (``"fisher"``), as for any
+        strongly detected correlation, it is the **lower bound** on ``BF10`` instead,
+        and a :class:`BayesFactorWarning` says so. The Bayes factor is then at least
+        the value returned (at a confidence level of 97.5%, see Notes), so a
+        comparison such as ``bayes_factor(...) > 10`` that holds for the bound holds
+        for the Bayes factor. The bound is not an estimate: it depends on the number
+        of draws, and must not be used to rank correlations or be quoted without "at
+        least". The value is ``nan`` with fewer than 10 samples or samples that are
+        all equal. ``"kde"`` returns ``inf`` if its estimate of the posterior density
+        is numerically zero; ``"fisher"`` does not return ``inf``.
+
+        With ``details=True``, a :class:`BayesFactorDetails` in which the estimate
+        (``bf10``) and the bound (``bf10_lower``) are separate fields, one of them
+        ``nan``, and no warning about the bound.
 
     Raises
     ------
@@ -387,11 +427,13 @@ def bayes_factor(
 
     Warns
     -----
-    UserWarning
-        If the plain return value is ``nan`` because only a lower bound is supported
-        (not with ``details=True``); and if the sample holds so few effective draws
-        that there would not be enough around any null value, even at the mode of the
-        posterior.
+    BayesFactorWarning
+        If the plain return value is a lower bound and not an estimate (not with
+        ``details=True``, whose fields say which it is); and, with or without
+        ``details``, if the sample holds so few effective draws that there would not
+        be enough around any null value, even at the mode of the posterior: nothing
+        in the result says that, and the bound is then not reliable. It is a
+        ``UserWarning``, attributed to the line that called pybaycor.
 
     Notes
     -----
@@ -403,32 +445,46 @@ def bayes_factor(
     draws that makes 10 effective ones (down to 5 in samples below 400 effective
     draws), and the mass is taken at the upper limit of a one-sided 97.5% interval.
     When ``k`` draws lie on both sides of the null value, the weaker of the two bounds
-    is used. The bound on the density is also never smaller than the draws around the
-    null value themselves allow: the kernel estimate there, raised to the upper limit
-    of a one-sided 97.5% interval for the number of draws it rests on. The prior
-    density divided by the bound on the density is ``bf10_lower``.
+    is used. When draws lie within reach of the kernel at the null value, the bound on
+    the density is also never smaller than those draws allow: the kernel estimate
+    there, raised to the upper limit of a one-sided 97.5% interval for the number of
+    draws ``n`` it rests on (the Gamma quantile of shape ``n + 1``, which is 5.6 times
+    the estimate for one draw and 1.8 times for ten). The prior density divided by the
+    bound on the density is ``bf10_lower``.
 
     The assumption holds where the density rises or stays level from the null value
     towards the draws: in a tail, or between two modes. It fails where the null value
     sits on a peak narrower than the stretch: a small second mode at the null value, or
     the main mode of a sample with so few effective draws that even there an estimate
-    is not possible. A peak that holds a few draws is covered by the second limit; one
-    that holds none cannot be seen at all. The bound also relies on ``ess`` for
-    autocorrelated draws.
+    is not possible. The second limit covers such a peak if it holds draws and is at
+    least as wide as the kernel (the bandwidth is the spread of the draws times
+    ``N**-0.2``, a fifth of it for 4000 draws): for a second mode of that width with 4
+    to 8 of 4000 draws, the bound was wrong in 3 to 5 per cent of samples. A narrower
+    peak escapes it even when it holds draws, because the kernel smooths it down (wrong
+    in most samples for a peak half as wide as the kernel), and a peak that holds no
+    draws cannot be seen at all. The bound also relies on ``ess`` for autocorrelated
+    draws.
 
     The bound says how much evidence the draws can support, not how much there is. It
     is about ``prior density * N * d / 17``, with ``N`` the number of effective draws
     and ``d`` the distance in ``z`` from the null value to the tenth nearest effective
-    draw: some tens for a few thousand draws, whatever the true Bayes factor. With more
-    draws it rises, until draws reach the null value and an estimate takes its place.
-    The lower bound just beyond that point is about half the estimates just before it:
-    the two are different quantities, which is why they are reported separately.
+    draw. For 4000 draws and a null value 3 to 8 standard deviations out that is 10 to
+    150 for a prior density of 0.75 (its value at zero for two variables and
+    ``eta=2``), whatever the true Bayes factor. With more draws it rises, until draws
+    reach the null value and an estimate takes its place. The lower bound just beyond
+    that point is about half the estimates just before it: the two are different
+    quantities, which is why they are reported separately.
 
     **Accuracy of the estimate.** With the null value in the body of the posterior the
-    estimate is accurate to a few per cent. Just before the bound takes over it is
-    biased towards a **smaller** Bayes factor, because the samples that still give an
-    estimate there are the ones that happen to hold more draws near the null value: by
-    0.1 to 0.4 dex with 400 to 4000 draws, and up to 0.6 dex with 10 to 100.
+    estimate is accurate to a few per cent. Towards the point where the bound takes
+    over it is biased towards a **smaller** Bayes factor, because the samples that
+    still give an estimate there are the ones that happen to hold more draws near the
+    null value. The bias has no fixed size: it grows as the share of samples that
+    still give an estimate falls. For a Normal posterior of ``atanh(rho)`` and 4000
+    draws it was 0.04 dex with the null value 2.8 standard deviations out (an estimate
+    in 99% of samples), 0.07 at 2.9 (82%), 0.14 at 3.0 (44%) and 0.24 at 3.1 (10%);
+    for 400 draws, 0.05 at 2.0 (98%), 0.15 at 2.3 (48%) and 0.29 at 2.5 (6%); for 20
+    draws, 0.19 at 1.5 (25%).
 
     **The extrapolated value** (``details=True``) continues the posterior of
     ``atanh(rho)`` into its tail with a Normal shape, fitted to two quantiles of the
@@ -436,10 +492,13 @@ def bayes_factor(
     which stays finite however far the null value is from the draws. It is accurate for
     a posterior that is Normal on that scale. The posterior of a real correlation
     decays more slowly towards zero than a Normal, so the extrapolation underestimates
-    the density and **overstates the Bayes factor**: by about 0.2 dex with the null
-    value 4 standard deviations out, an order of magnitude at 6, two at 7 and more
-    beyond, with no upper limit. A posterior pressed against ``±1`` errs the
-    other way. Its scatter between samples is 0.7 to 1.2 dex with 400 to 1000 draws.
+    the density and **overstates the Bayes factor**: by 0.1 to 0.3 dex with the null
+    value about 4 standard deviations out, 0.5 to 1 dex at 5 to 6.5, two at 7.5, five
+    at 9 and more beyond, with no upper limit. The distance is the mean of the
+    posterior of ``atanh(rho)`` over its standard deviation; counted in standard
+    deviations of ``rho`` itself the same posteriors are 7 to 40 from zero. A posterior
+    pressed against ``±1`` errs the other way. Its scatter between samples is 0.4 to
+    1.2 dex over that range with 1000 draws.
     Quote it as an order of magnitude at best. It needs 400 draws, and is not fitted
     when more than a small share of the draws lie beyond the null value (a second mode
     there, or a null value that is not far into the tail). The kernel estimate stands
@@ -461,9 +520,64 @@ def bayes_factor(
     show that the Bayes factor is at least about 30. The extrapolated value is far
     larger, and uncertain by orders of magnitude:
 
-    >>> res = bayes_factor(rng.normal(0.6, 0.1, size=2000), eta=2.0, n_dim=2, details=True)
+    >>> strong = rng.normal(0.6, 0.1, size=2000)
+    >>> res = bayes_factor(strong, eta=2.0, n_dim=2, details=True)
     >>> bool(np.isnan(res.bf10)), 10 < res.bf10_lower < 100, res.log10_bf10_extrapolated > 4
     (True, True, True)
+
+    Without ``details`` the value returned is that lower bound, with a warning. A
+    threshold that the bound passes is passed by the Bayes factor:
+
+    >>> import warnings
+    >>> from pybaycor import BayesFactorWarning
+    >>> with warnings.catch_warnings(record=True) as caught:
+    ...     warnings.simplefilter("always")
+    ...     value = bayes_factor(strong, eta=2.0, n_dim=2)
+    >>> value == res.bf10_lower, value > 10, caught[0].category is BayesFactorWarning
+    (True, True, True)
+    """
+    res, low_ess = _bayes_factor(samples, eta, n_dim, ref_val, method, ess)
+    if low_ess is not None:
+        _warn(
+            f"The sample holds about {low_ess:.0f} effective draws, too few to estimate a "
+            "Bayes factor for any null value, even at the mode of the posterior. The lower "
+            "bound is not reliable either if the null value lies in the body of the posterior."
+        )
+    if details:
+        return res
+    return _plain_value(res, float(ref_val))
+
+
+def _plain_value(res: BayesFactorDetails, ref_val: float) -> float:
+    """Return what :func:`bayes_factor` gives without ``details``.
+
+    The estimate, and where there is none the lower bound, with a warning that says
+    so. This is the one place that decides it.
+    """
+    if not np.isnan(res.bf10) or np.isnan(res.bf10_lower):
+        return res.bf10
+    start = f"Too few posterior draws lie around ref_val={ref_val:g} to estimate the Bayes factor."
+    if res.bf10_lower > 0.0:
+        _warn(
+            f"{start} The value returned, {res.bf10_lower:.3g}, is a lower bound on it "
+            f"(at a confidence level of {100 * _BOUND_LEVEL:g}%), not an estimate. Call with "
+            "details=True to get the estimate and the bound as separate fields."
+        )
+    else:
+        _warn(
+            f"{start} The draws do not bound it from below either (draws lie exactly on "
+            "the null value): the value returned, 0, says only that it is not negative."
+        )
+    return res.bf10_lower
+
+
+def _bayes_factor(
+    samples: Any, eta: float, n_dim: int, ref_val: float, method: str, ess: float | None
+) -> tuple[BayesFactorDetails, float | None]:
+    """Do the work of :func:`bayes_factor`, without its warnings.
+
+    Returns the details, and the effective number of draws if that is too small for an
+    estimate anywhere (None otherwise), which the caller reports.
     """
     if method not in ("fisher", "kde"):
         raise ValueError(f"method must be 'fisher' or 'kde', got {method!r}")
@@ -481,51 +595,35 @@ def bayes_factor(
 
     def result(
         bf10: float, lower: float = nan, log10_extra: float | None = None, n: float = nan
-    ) -> float | BayesFactorDetails:
-        if not details:
-            if np.isnan(bf10) and not np.isnan(lower):
-                warnings.warn(
-                    f"Too few posterior draws lie around ref_val={ref_val:g} to estimate "
-                    f"the Bayes factor; returning nan. The draws show that it is at least "
-                    f"{lower:.3g}: call with details=True for this lower bound.",
-                    UserWarning,
-                    stacklevel=3,
-                )
-            return bf10
+    ) -> BayesFactorDetails:
         if log10_extra is None:
             with np.errstate(divide="ignore"):
                 log10_extra = float(np.log10(bf10)) if bf10 >= 0.0 else nan
         return BayesFactorDetails(float(bf10), float(lower), float(log10_extra), float(n))
 
     if samples.size < 10 or np.ptp(samples) == 0.0:
-        return result(nan)
+        return result(nan), None
     prior = float(lkj_marginal_density(ref_val, eta, n_dim))
 
     if method == "kde":
         try:
             post = float(sps.gaussian_kde(samples).evaluate([ref_val])[0])
         except np.linalg.LinAlgError:  # degenerate posterior
-            return result(nan)
+            return result(nan), None
         if not np.isfinite(post):
-            return result(nan)
-        return result(float(prior / post) if post > 0 else float("inf"))
+            return result(nan), None
+        return result(float(prior / post) if post > 0 else float("inf")), None
     log_dens, log_bound, log_ext, n_local = _fisher_density(samples, ref_val, ess)
     if np.isnan(n_local):
-        return result(nan)
+        return result(nan), None
     with np.errstate(divide="ignore"):
         log_prior = float(np.log(prior))
     log10_extra = (log_prior - log_ext) / float(np.log(10.0))
     if not np.isnan(log_dens):
-        return result(float(np.exp(log_prior - log_dens)), nan, log10_extra, n_local)
+        return result(float(np.exp(log_prior - log_dens)), nan, log10_extra, n_local), None
     n_eff = samples.size if ess is None else min(ess, samples.size)
-    if _draws_at_mode(n_eff, samples.size) < _draws_needed(n_eff):
-        warnings.warn(
-            f"The sample holds about {n_eff:.0f} effective draws, too few to estimate a "
-            "Bayes factor for any null value, even at the mode of the posterior.",
-            UserWarning,
-            stacklevel=2,
-        )
-    return result(nan, float(np.exp(log_prior - log_bound)), log10_extra, n_local)
+    low_ess = n_eff if _draws_at_mode(n_eff, samples.size) < _draws_needed(n_eff) else None
+    return result(nan, float(np.exp(log_prior - log_bound)), log10_extra, n_local), low_ess
 
 
 def _check_rope(rope: Any, ref_val: Any) -> tuple[float, float]:
@@ -655,8 +753,8 @@ def correlation_summary(
 
         ``bf10_lower`` is a lower bound on the Bayes factor in exactly those rows, and
         ``nan`` in the rows where ``bf10`` is an estimate: read it as "at least". The
-        bound is limited by the number of draws and not by the evidence: it is some
-        tens for a few thousand draws, however strong the correlation (see
+        bound is limited by the number of draws and not by the evidence: it is ten to
+        a hundred or so for 4000 draws, however strong the correlation (see
         :func:`bayes_factor`). With ``bf_method="fisher"`` the number of draws is the
         effective sample size (the smaller of ArviZ's bulk and tail values) when the
         posterior has chains. ``bf_method="kde"`` gives no bounds: ``bf10_lower`` is
@@ -666,14 +764,26 @@ def correlation_summary(
         logarithm, for ranking pairs. In a row with an estimate it is ``log10(bf10)``.
         In a row with a bound it continues the posterior of ``atanh(rho)`` beyond its
         draws with a Normal tail. That is an order-of-magnitude figure which overstates
-        the evidence for realistic posteriors: by about 0.2 dex with ``ref_val`` four
-        standard deviations from the posterior, 1 at six, 2 at seven and more beyond;
-        and it scatters by 0.7 to 1.2 dex between samples of 400 to 1000 draws. Quote
+        the evidence for realistic posteriors: by 0.1 to 0.3 dex with ``ref_val`` four
+        standard deviations of ``atanh(rho)`` from the posterior, 0.5 to 1 at five to
+        six and a half, 2 at seven and a half and more beyond; and it scatters by 0.4
+        to 1.2 dex between samples of 1000 draws. Quote
         ``bf10``, or ``bf10_lower`` as "at least"; use ``log10_bf10_extrapolated`` to
         order strong correlations. It is never below ``log10(bf10_lower)``, and is
         ``nan`` in a row for which nothing can be extrapolated: no draw lies near
         ``ref_val`` and no Normal tail can be fitted (fewer than 400 draws, or a second
         mode beyond ``ref_val``).
+
+        Because ``bf10`` is ``nan`` for strongly detected correlations, a selection
+        such as ``tab[tab.bf10 > 10]`` leaves them out and sorting on ``bf10`` puts
+        them last. Select with ``(tab.bf10 > 10) | (tab.bf10_lower > 10)`` and sort on
+        ``log10_bf10_extrapolated``.
+
+    Warns
+    -----
+    BayesFactorWarning
+        Once for the table, if some coefficients have so few effective draws that no
+        null value could be given an estimate (see :func:`bayes_factor`).
 
     Examples
     --------
@@ -732,6 +842,7 @@ def correlation_summary(
         names = [f"x{j}" for j in range(n_dim)]
 
     rows = []
+    low_ess = []
     lo_label = f"{ci_kind}_{100 * (1 - ci_prob) / 2:g}%"
     hi_label = f"{ci_kind}_{100 * (1 + ci_prob) / 2:g}%"
     for i, j in combinations(range(n_dim), 2):
@@ -757,17 +868,20 @@ def correlation_summary(
         }
         if rope is not None:
             row["prob_outside_rope"] = prob_outside_rope(s_ij, rope, ref_val=ref_val)
-        bf = bayes_factor(
-            s_ij,
-            eta=eta,
-            n_dim=n_dim,
-            ref_val=ref_val,
-            method=bf_method,
-            ess=_effective_draws(post, i, j) if bf_method == "fisher" else None,
-            details=True,
-        )
+        ess = _effective_draws(post, i, j) if bf_method == "fisher" else None
+        bf, too_few = _bayes_factor(s_ij, eta, n_dim, ref_val, bf_method, ess)
+        if too_few is not None:
+            low_ess.append(too_few)
         row["bf10"] = bf.bf10
         row["bf10_lower"] = bf.bf10_lower
         row["log10_bf10_extrapolated"] = bf.log10_bf10_extrapolated
         rows.append(row)
+    if low_ess:
+        # Once for the table, not once for each pair.
+        _warn(
+            f"{len(low_ess)} of {len(rows)} correlation coefficients have too few effective "
+            f"draws (as few as {min(low_ess):.0f}) to estimate a Bayes factor for any null "
+            "value, even at the mode of the posterior. Their bf10_lower is not reliable "
+            "either if the null value lies in the body of the posterior."
+        )
     return pd.DataFrame(rows).set_index("pair")

@@ -483,11 +483,14 @@ class BayesianCorrelation:
         """Savage-Dickey Bayes factor ``BF10`` for ``corr[i, j] != ref_val``.
 
         ``method`` selects the estimator of the posterior density, see
-        :func:`pybaycor.stats.bayes_factor`. With the default, ``"fisher"``, the value
-        is ``nan``, with a warning, when too few draws lie around ``ref_val`` to
-        estimate the posterior density there, which is the case for every clearly
-        detected correlation. The draws then support only a **lower bound** on the
-        Bayes factor. ``details=True`` returns a
+        :func:`pybaycor.stats.bayes_factor`. With the default, ``"fisher"``, too few
+        draws lie around ``ref_val`` to estimate the posterior density there for every
+        clearly detected correlation. The draws then support only a **lower bound**
+        on the Bayes factor, and that bound is the value returned, with a
+        :class:`~pybaycor.BayesFactorWarning` that says so: the Bayes factor is at
+        least that large (at a confidence level of 97.5%), so a threshold that the
+        value passes is passed, but the value depends on the number of draws and does
+        not rank correlations. ``details=True`` returns a
         :class:`~pybaycor.stats.BayesFactorDetails` with the estimate (``bf10``), the
         lower bound (``bf10_lower``; one of the two is ``nan``) and the logarithm of an
         extrapolated point value, an order of magnitude at best. The number of draws

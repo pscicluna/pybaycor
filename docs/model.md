@@ -243,11 +243,15 @@ In practice:
     effective draws). It is a Gaussian kernel density estimate of $z$. With 4000
     independent draws this covers a null value out to just short of three standard
     deviations. With zero in the body of the posterior it is good to a few per cent.
-    Close to the limit it is biased towards a *smaller* Bayes factor, because the
+    Towards the limit it is biased towards a *smaller* Bayes factor, because the
     samples that still give an estimate there are the ones that happen to hold more
-    draws near zero: by 0.1 to 0.2 dex at three standard deviations with 4000 draws,
-    0.3 to 0.4 dex just before the limit, and 0.5 to 0.6 dex for samples of 10 to 100
-    draws.
+    draws near zero. The bias has no fixed size: it grows as the share of samples
+    that still give an estimate falls. For a Normal posterior of $z$ and 4000 draws
+    it was 0.04 dex with zero 2.8 standard deviations out (where 99 per cent of
+    samples give an estimate), 0.07 dex at 2.9 (82 per cent), 0.14 dex at 3.0 (44 per
+    cent) and 0.24 dex at 3.1 (10 per cent). For 400 draws it was 0.05 dex at 2.0
+    standard deviations (98 per cent), 0.15 dex at 2.3 (48 per cent) and 0.29 dex at
+    2.5 (6 per cent), and for 20 draws 0.19 dex at 1.5 (25 per cent).
   * **A lower bound**, in the column `bf10_lower`, where fewer do. The draws then
     cannot say what the density at zero is, only that it is small, and `bf10` is
     `nan`. `bf10_lower` is the largest value the draws support: the density is taken
@@ -261,15 +265,19 @@ In practice:
   beyond the limit the bound is about half the estimate just before it, so in a
   single column a Bayes factor would appear to fall as the evidence grows.
   `bayes_factor(details=True)` returns both, as `bf10` and `bf10_lower`. Without
-  `details` it returns the estimate, and `nan` with a warning that states the bound
-  where there is none: a bound returned as a bare number would be read as an estimate.
+  `details` it returns a single number: the estimate, or the bound where there is no
+  estimate, with a `BayesFactorWarning` that says it is a bound. A single number is
+  mostly compared with a threshold, and a threshold that the bound passes is passed
+  by the Bayes factor. It is still not an estimate: do not rank correlations by it
+  or quote it without "at least".
 
   The bound makes one assumption: that the density at zero is no higher than its
   average over that stretch. That holds where the density rises or stays level from
   zero towards the draws: in a tail, and in the gap between two modes. On a density
   that is level next to zero, the worst case that satisfies the assumption, the true
-  Bayes factor was below the bound in 2.2 to 2.6 per cent of 2000 samples, as the
-  confidence level says. In tests on distributions with a known density (Normal,
+  Bayes factor was below the bound in 0.3 to 1.7 per cent of 2000 samples (2.5 per
+  cent for the stretch alone, as its confidence level says; the second limit
+  described below lowers the rate). In tests on distributions with a known density (Normal,
   Student-t, skewed and two-mode shapes, exact posteriors of a correlation, and
   autocorrelated chains given their effective sample size) the true Bayes factor was
   never below it. A second mode does not break it, whichever side of zero it is on,
@@ -277,16 +285,31 @@ In practice:
   bound that only says the gap is empty.
 
   The assumption fails where zero sits on a peak of its own that is narrower than
-  the stretch: a small second mode at zero. To guard against that, the bound on the
-  density is never smaller than what the draws around zero themselves allow (the
-  kernel estimate there, raised to the upper 97.5 per cent limit for the number of
-  draws it rests on). A peak that holds a handful of draws is then mostly covered:
-  with 0.15 to 0.3 per cent of 4000 draws in a narrow mode at zero the bound was
-  wrong in 12 to 24 per cent of samples, by up to 1 dex (without the guard: in 94 to
-  100 per cent). A peak that happens to hold no draws cannot be seen at all, by this
-  or any other estimate. The same guard covers a sample with so few effective draws
-  (below 30 or so) that no estimate is possible even at the mode of the posterior;
-  `bayes_factor()` warns in that case.
+  the stretch: a small second mode at zero. To guard against that, when draws lie
+  within reach of the kernel at zero the bound on the density is never smaller than
+  those draws allow: the kernel estimate there, raised to the upper 97.5 per cent
+  limit for the number of draws $n$ it rests on (the Gamma quantile of shape $n+1$,
+  the exact limit for a count in a fixed window). What this covers depends on the
+  width of the peak compared with the kernel, whose bandwidth is the spread of the
+  draws times $N^{-1/5}$ (0.019 in $z$ for 4000 draws of a posterior with a standard
+  deviation of 0.1):
+  * **a peak at least as wide as the kernel that holds draws is covered.** With 0.1
+    to 0.2 per cent of 4000 draws (4 to 8 of them) in a mode at zero as wide as the
+    kernel, the bound was wrong in 3 to 5 per cent of samples, and in 0.5 per cent
+    for a mode two and a half times as wide (without the guard: in 94 to 100 per
+    cent). The rate rises again, to 10 per cent at 0.3 per cent of the draws, as the
+    mode comes to hold nearly enough draws for an estimate, and to 16 per cent at
+    0.05 per cent of the draws, where one sample in seven holds no draw of the mode;
+  * **a peak narrower than the kernel is not**, even when it holds draws, because the
+    kernel smooths it down: with a mode half as wide as the kernel the bound was
+    wrong in 70 per cent of samples, and for a quarter of the width in all of them,
+    by 0.3 dex in the median. Posteriors of a correlation do not have such features,
+    but the bound cannot rule them out;
+  * **a peak that holds no draws cannot be seen at all.**
+
+  The same guard covers a sample with so few effective draws (below 30 or so) that
+  no estimate is possible even at the mode of the posterior; `bayes_factor()` and
+  `correlation_summary()` warn in that case.
 
   The bound is only as good as the count of draws. `correlation_summary()` and
   `BayesianCorrelation.bayes_factor()` use the effective sample size (the smaller of
@@ -298,10 +321,12 @@ In practice:
 
   The price is that a bound is limited by the number of draws, not by the data. It
   is about the prior density times $N d / 17$, where $N$ is the number of effective
-  draws and $d$ the distance in $z$ from zero to the tenth nearest of them: 10 to 80
-  for 4000 independent draws of a posterior with a standard deviation of 0.15 in
-  $z$, however strong the evidence. A posterior six standard deviations from zero,
-  for which the Bayes factor is of order $10^7$, is reported as "at least 80" or so.
+  draws and $d$ the distance in $z$ from zero to the tenth nearest of them. For
+  4000 independent draws, two variables and the default prior, the median bound was
+  9 with zero three standard deviations out, 31 at four, 58 at five, 84 at six and
+  137 at eight, however strong the evidence. A posterior six standard deviations
+  from zero, for which the Bayes factor is of order $10^7$, is reported as "at least
+  80" or so.
   More draws raise it roughly in proportion.
 
   **The extrapolated value.** The column `log10_bf10_extrapolated` of
@@ -322,9 +347,13 @@ In practice:
     400 to 1000 draws;
   * **for posteriors of a correlation it overstates the evidence**, because their
     tail towards zero is heavier than Normal. Against the exact posterior for
-    bivariate Normal data, with 4000 draws, it was too high by 0.2 dex with zero four
-    standard deviations out, 0.7 to 1 dex at six, 2 dex at seven, 4.6 dex at nine and
-    9 dex at sixteen, and the error grows without limit beyond;
+    bivariate Normal data, with 4000 draws, it was too high by 0.1 to 0.3 dex with
+    zero about four standard deviations out, 0.5 to 1 dex at five to six and a half,
+    2 dex at seven and a half, 4.7 dex at nine and 9 dex at sixteen, and the error
+    grows without limit beyond. The distance here is the mean of the posterior of
+    $z$ over its standard deviation. In standard deviations of $\rho$ itself the same
+    posteriors are 5 to 40 from zero, because the posterior of $\rho$ narrows as it
+    approaches 1;
   * for Student-t tails and mixtures of scales with a few draws near zero it was
     too high by a factor of up to five, with a scatter of up to 0.9 dex. With few
     draws it is worse: for a Student-t with three degrees of freedom and zero at
@@ -345,6 +374,14 @@ In practice:
 
   With the default method, no column holds `inf`: `bf10` is a finite estimate or
   `nan`, `bf10_lower` is finite, and the extrapolated value is a logarithm.
+
+  **Selecting and sorting.** Because `bf10` is `nan` for every strongly detected
+  correlation, `tab[tab.bf10 > 10]` leaves those pairs out and sorting on `bf10` puts
+  them last. Select with `(tab.bf10 > 10) | (tab.bf10_lower > 10)` and sort on
+  `log10_bf10_extrapolated`.
+
+  **Warnings.** Both functions raise `pybaycor.BayesFactorWarning`, a `UserWarning`,
+  so it can be filtered by class.
   `bayes_factor(method="kde")` and `correlation_summary(bf_method="kde")` give the
   estimator of pybaycor 0.3, a kernel density estimate on $\rho$ itself, which
   never gives a bound (`bf10_lower` is `nan`) and returns `inf` when its estimate of

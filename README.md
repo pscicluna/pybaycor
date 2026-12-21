@@ -171,7 +171,8 @@ reported quantities are transformed back to data units.
 correlation exceeds zero, and `bf10`, the Savage-Dickey Bayes factor for a non-zero
 correlation. Where the posterior draws do not reach zero there is no estimate: `bf10`
 is `nan` and `bf10_lower` gives a lower bound instead; `log10_bf10_extrapolated` is an
-order-of-magnitude point value for ranking such pairs.
+order-of-magnitude point value for ranking such pairs. `bc.bayes_factor()` returns one
+number: the estimate, or the lower bound with a warning that says so.
 `correlation_summary(rope=0.1)` adds `prob_outside_rope`, the posterior
 probability that the correlation is larger in size than a threshold of your choice.
 Its interval is ArviZ's default, an 89% equal-tailed interval; pass e.g.

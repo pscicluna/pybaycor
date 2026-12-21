@@ -19,7 +19,7 @@ from conftest import (
     make_gaussian_data,
     make_gaussian_data_3d,
 )
-from pybaycor import BayesianCorrelation
+from pybaycor import BayesFactorWarning, BayesianCorrelation
 
 slow = pytest.mark.slow
 
@@ -61,8 +61,8 @@ def test_smoke_nuts_fit(smoke_fit):
     # 100 draws do not reach zero: no estimate, and a lower bound that is a weak one.
     bf = smoke_fit.bayes_factor(details=True)
     assert np.isnan(bf.bf10) and 0.1 < bf.bf10_lower < 100
-    with pytest.warns(UserWarning, match="at least"):
-        assert np.isnan(smoke_fit.bayes_factor())
+    with pytest.warns(BayesFactorWarning, match="lower bound"):
+        assert smoke_fit.bayes_factor() == bf.bf10_lower
     assert smoke_fit.bayes_factor(method="kde") > 1
     summary = smoke_fit.summarise(printout=False)
     assert "chol_corr[a, b]" in summary.index
@@ -592,16 +592,18 @@ def test_significance_measures_on_a_strong_correlation(exact_fit):
     # of the posterior, where no draws fall.
     s = exact_fit.correlation()
     assert np.abs(s).min() > 0.1
-    # There is no estimate: the plain value is nan, and says why.
-    for kwargs in ({}, {"method": "fisher"}):
-        with pytest.warns(UserWarning, match="at least"):
-            assert np.isnan(exact_fit.bayes_factor(**kwargs))
     # The draws show that the Bayes factor is at least a few tens: a lower bound, which
     # the true value (about 1e7 for this posterior) exceeds by orders of magnitude.
     res = exact_fit.bayes_factor(details=True)
     assert np.isnan(res.bf10) and res.n_local < 1.0
     fisher = res.bf10_lower
     assert 2 < fisher < 300
+    # There is no estimate: the plain value is that bound, and a warning says so. It
+    # is attributed to this file, not to a line of pybaycor.
+    for kwargs in ({}, {"method": "fisher"}):
+        with pytest.warns(BayesFactorWarning, match="lower bound") as record:
+            assert exact_fit.bayes_factor(**kwargs) == fisher
+        assert record[0].filename == __file__
     # The extrapolation is the order of magnitude, and errs upwards for real posteriors.
     assert np.isfinite(res.log10_bf10_extrapolated) and res.log10_bf10_extrapolated > 4
     old = exact_fit.bayes_factor(method="kde")

@@ -59,18 +59,26 @@ All notable changes to pybaycor are documented here. The format follows
     largest Bayes factor that the draws support. `bf10_lower` is `nan` in the rows
     where `bf10` is an estimate, so no row has both. Old values of `bf10` there were
     dominated by noise, often `inf`; the bounds are finite and limited by the number
-    of draws, to a few tens for 4000 draws. Every strongly detected correlation is in
-    this case.
+    of draws, to ten to a hundred or so for 4000 draws. Every strongly detected
+    correlation is in this case. **Code that selects or sorts on the `bf10` column
+    behaves differently for them**: `tab[tab.bf10 > 10]` now leaves the strongest
+    pairs out, where it used to keep them, and sorting on `bf10` puts them last,
+    where they used to come first. Select with
+    `(tab.bf10 > 10) | (tab.bf10_lower > 10)` and sort on `log10_bf10_extrapolated`.
   - The new column `log10_bf10_extrapolated` of `correlation_summary()` is the
     base-10 logarithm of a point value for ranking pairs: of `bf10` where that is an
     estimate, of an extrapolation with a Normal tail on the Fisher scale where there
     is only a bound, and `nan` where nothing can be extrapolated. It overstates the
-    evidence for realistic posteriors (by about 0.2 dex at four standard deviations,
-    1 at six, 2 at seven and more beyond). Quote `bf10`, or `bf10_lower` as "at
-    least".
+    evidence for realistic posteriors (by 0.1 to 0.3 dex at four standard deviations
+    of `atanh(rho)`, 0.5 to 1 at five to six and a half, 2 at seven and a half and
+    more beyond). Quote `bf10`, or `bf10_lower` as "at least".
   - `bayes_factor()` and `BayesianCorrelation.bayes_factor()` return the estimate,
-    and **`nan` with a `UserWarning` that states the lower bound where there is no
-    estimate**: a bound is never returned as a bare number. With `details=True` they
+    and **the lower bound, with a `BayesFactorWarning` that says it is one, where
+    there is no estimate**. Comparisons with a threshold stay safe: a bound above
+    the threshold means a Bayes factor above it (at a confidence level of 97.5%),
+    as the far larger values returned by pybaycor 0.3 did. The value is no longer
+    `inf` or in the millions for a strong correlation, but ten to a hundred or so
+    for 4000 draws, and must be quoted as "at least". With `details=True` they
     return the estimate, the lower bound, the logarithm of the extrapolated value and
     the number of draws around the null value, without the warning. The extrapolated
     value is an order of magnitude at best and overstates the evidence for real
@@ -80,7 +88,11 @@ All notable changes to pybaycor are documented here. The format follows
     ArviZ, so that autocorrelated chains give a weaker bound. Without it the draws
     are counted as independent and the bound is not guaranteed for autocorrelated
     draws. `bayes_factor()` warns when the effective sample size is too small for an
-    estimate at any null value.
+    estimate at any null value, and `correlation_summary()` does so once for the
+    table.
+  - These warnings are of the new class `pybaycor.BayesFactorWarning`, a
+    `UserWarning`, so that they can be filtered, and are attributed to the line that
+    called pybaycor.
   - `bayes_factor(..., method="kde")`, `BayesianCorrelation.bayes_factor(method="kde")`
     and `correlation_summary(bf_method="kde")` give the previous estimator.
 - `bayes_factor` raises `ValueError` for a `ref_val` outside `(-1, 1)`; it used to

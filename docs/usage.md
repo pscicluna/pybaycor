@@ -70,7 +70,9 @@ bc.correlation_summary()  # per pair: mean, median, sd, interval, P(rho>0), BF10
 bc.correlation(0, 1)  # posterior samples of one coefficient
 bc.correlation_summary(rope=0.1)  # adds P(|rho| > 0.1), the threshold being your choice
 bc.prob_outside_rope(0, 1, rope=0.1)  # the same probability for one pair
-bc.bayes_factor(0, 1)  # Savage-Dickey BF10 against rho = 0 (nan where only a bound exists)
+bc.bayes_factor(
+    0, 1
+)  # Savage-Dickey BF10 against rho = 0 (a lower bound, with a warning, if strong)
 bc.bayes_factor(0, 1, details=True)  # estimate, lower bound and log10 extrapolated value
 bc.inferred_values()  # posterior mean and sd of the true values
 bc.null_pvalue(0, 1, n_sim=100)  # parametric-bootstrap p-value (slow)
@@ -96,22 +98,28 @@ columns:
 Where too few posterior draws lie near zero to estimate the density there, which is
 the case for any strongly detected correlation, there is no estimate: `bf10` is `nan`
 and `bf10_lower` gives the largest Bayes factor that the draws support. The bound is
-limited by the number of draws (10 to 100 for 4000), so it does not rank strong
-correlations. A row never has both an estimate and a bound.
+limited by the number of draws (ten to a hundred or so for 4000), so it does not
+rank strong correlations. A row never has both an estimate and a bound, so
+`tab[tab.bf10 > 10]` leaves out the strongest pairs: select with
+`(tab.bf10 > 10) | (tab.bf10_lower > 10)`.
 
 The column `log10_bf10_extrapolated` is there for ranking. In a row with an estimate
 it is `log10(bf10)`. In a row with a bound it continues the posterior beyond its
 draws with a Normal tail on the Fisher scale: an order-of-magnitude figure that
-overstates the evidence for realistic posteriors, by about 0.2 dex with zero four
-standard deviations from the posterior, 1 dex at six, 2 dex at seven and more beyond,
-and that scatters by 0.7 to 1.2 dex between runs of 400 to 1000 draws. It is `nan`
+overstates the evidence for realistic posteriors, by 0.1 to 0.3 dex with zero four
+standard deviations of $\operatorname{atanh}\rho$ from the posterior, 0.5 to 1 dex at
+five to six and a half, 2 dex at seven and a half and more beyond, and that scatters
+by 0.4 to 1.2 dex between runs of 1000 draws. It is `nan`
 where nothing can be extrapolated (fewer than 400 draws or a second mode beyond zero,
 and no draw near zero). **Quote `bf10`, or `bf10_lower` as "at least"; use
 `log10_bf10_extrapolated` to order strong correlations.**
 
 `bc.bayes_factor(0, 1, details=True)` returns the same three values for one pair; see
-[the model page](model.md). Without `details` it returns the estimate, and `nan`
-with a warning that states the lower bound where there is no estimate.
+[the model page](model.md). Without `details` it returns one number: the estimate,
+or where there is none the lower bound, with a `pybaycor.BayesFactorWarning` that
+says so. A threshold that the bound passes is passed by the Bayes factor, so
+`bc.bayes_factor(0, 1) > 10` can be relied on; the bound itself depends on the number
+of draws and must be quoted as "at least".
 `bc.bayes_factor(0, 1, method="kde")` and `bc.correlation_summary(bf_method="kde")`
 give the estimator of earlier versions.
 
