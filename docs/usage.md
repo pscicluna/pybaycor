@@ -206,37 +206,46 @@ bc.plot_ppc("pit", random_seed=1)  # probability integral transform
   input sit at their limits. Even for a correct model the input therefore has a peak
   at the limits that the replicated data sets lack, and they have a tail beyond the
   limits that the input cannot have. Use the PIT check for such variables.
-* `"pit"` computes, for every entry, the fraction of replicated values that lie below
-  the observed one (the probability integral transform). Replicated values equal to
-  the observed one, which occur for censored entries recorded at their limit, count
-  with a random weight between 0 and 1, and ArviZ smooths the values in the tails.
-  For a model that describes the data the PIT values are uniform between 0 and 1,
-  also for variables with censored entries; the panel shows the difference between
-  their empirical distribution and the uniform one, which should stay close to zero,
-  and ArviZ annotates it with the p-value of a test of uniformity.
+* `"pit"` computes, for every entry, the position of the observed value among its
+  replicated values (the probability integral transform). For a model that describes
+  the data the PIT values are uniform between 0 and 1, also for variables with
+  censored entries; the panel shows the difference between their empirical
+  distribution and the uniform one, which should stay close to zero, and ArviZ
+  annotates it with the p-value of a test of uniformity.
 
-The panels are drawn by ArviZ's `plot_ppc_dist` and `plot_ppc_pit`, which receive any
-further keyword arguments. Missing entries are left out, and a censored entry is
-recorded by one number in the input and in the replicated data alike, as described
-above. To reuse one simulation for several figures, pass it in:
-`bc.plot_ppc("pit", ppc=ppc)`.
+pybaycor computes the PIT values itself. For an entry with `n_rep` replicated values,
+of which `below` are smaller than the observed value and `ties` are equal to it, the
+PIT is `(below + u * (ties + 1)) / (n_rep + 1)` with `u` a random number between 0
+and 1: the rank of the observed value among itself and its replicates, with ties
+broken at random. The ties are those of censored entries, which are recorded at
+their limit in the input and in every replicated data set where they are censored
+again. For a correct model every rank is equally likely, so these values are uniform
+for any number of replicated data sets and any fraction of censored entries. They
+contain random numbers, so pass `random_seed=` for a reproducible figure. ArviZ's own
+`plot_ppc_pit` is not used: it replaces the PIT values in the tails by a smoothed
+estimate, which undoes the random tie-breaking and makes its test reject a correct
+model when a few per cent of a variable's entries are censored.
+
+The distribution panels are drawn by ArviZ's `plot_ppc_dist` and the PIT panels by
+its `plot_ecdf_pit`, which receive any further keyword arguments. Missing entries are
+left out, and a censored entry is recorded by one number in the input and in the
+replicated data alike, as described above. To reuse one simulation for several
+figures, pass it in: `bc.plot_ppc("pit", ppc=ppc)`.
 
 Without `draws=`, `plot_ppc()` simulates as many replicated data sets as it draws for
 the distributions (50, or `num_samples`) and 500 for the PIT check, each from a
 posterior draw picked at random. This also holds for a fit with a single draw
 (`method="map"`): the data sets are then all simulated from the point estimate, so
 they show the scatter of the data but not the uncertainty of the parameters. The PIT
-check warns below 100 replicated data sets: a PIT value is known in steps of one over
-their number, and with a few tens of them ArviZ's test of uniformity rejects a
-correct model.
+check warns below 100 replicated data sets: a PIT value is resolved in steps of about
+one over their number, which blurs the curve and costs the check its power. The test
+itself stays valid.
 
-ArviZ's `coverage=True` option of the PIT check is not recommended here. It replaces
-each PIT value `p` by `2 * abs(p - 0.5)`; an entry with exactly half of an even
-number of replicated values below it then gets exactly zero, and the test of
-uniformity, which assumes continuous values, reports `p=0.00` for a correct model.
-`method="envelope"` fails inside ArviZ (arviz-plots 1.3) and is rejected, and so are
-`sample_dims=` and `coords=`, because the variables reach ArviZ one by one under
-internal names. With more variables than ArviZ's `rcParams["plot.max_subplots"]` (40
+For the PIT check, `method=` chooses ArviZ's test of uniformity (`"pot_c"` by default,
+`"prit_c"` or `"piet_c"`). `method="envelope"` fails inside ArviZ (arviz-plots 1.3) and
+is rejected, and so are `sample_dims=` and `coords=` (and, for the PIT check, `group=`
+and `filter_vars=`), because the variables reach ArviZ one by one under internal
+names. With more variables than ArviZ's `rcParams["plot.max_subplots"]` (40
 unless changed), choose some with `var_names=`.
 
 Both checks look at one variable at a time. They test the marginal distributions and

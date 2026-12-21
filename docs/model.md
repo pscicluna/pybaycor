@@ -74,6 +74,25 @@ derivative, but the second derivative of its logarithm jumps at $\theta = x$, fr
 $-1/(\sigma^-)^2$ to $-1/(\sigma^+)^2$. The same distribution gives the probabilities
 of censored entries with asymmetric uncertainties.
 
+This reading is a convention: pybaycor takes the quoted value $x$ as the mode of the
+likelihood in $\theta$, with $\sigma^-$ and $\sigma^+$ its widths below and above $x$.
+Asymmetric uncertainties can also be meant the other way round, as the scatter of the
+measurement about the true value ($\sigma^-$ for measurements that fall below
+$\theta$, $\sigma^+$ for those above). If yours are of that kind, pass them swapped:
+`sigma_lower=` the scatter above the true value and `sigma_upper=` the scatter below it.
+
+Simulated data, in posterior predictive checks and in `null_pvalue()`, are drawn from
+$p(x \mid \theta)$ as written above, so they are consistent with the model that was
+fitted. In that distribution, as in any model that adds the noise to the true value,
+the measurements are skewed the opposite way to the likelihood in $\theta$: for
+$\sigma^+ > \sigma^-$ they scatter further below the true value than above it. Real
+measurements whose errors are multiplicative (roughly lognormal), quoted in linear
+units with the longer error bar upwards, are skewed towards high values instead, the
+same way as their likelihood. The inference does not depend on this, because it uses
+the likelihood only as a function of $\theta$. A posterior predictive check of such a
+variable can, however, show a difference in skewness between the input and the
+replicated data that says nothing against the population model.
+
 Exact and uncensored entries are compiled into the model as constants. The classical
 case without uncertainties therefore has no per-point parameters, and the case where
 every entry is uncertain reproduces the hierarchical model of Matzke et al. (2017).

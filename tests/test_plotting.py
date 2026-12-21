@@ -15,7 +15,7 @@ from conftest import make_gaussian_data_3d, posterior_tree, unfitted
 from pybaycor import BayesianCorrelation
 from pybaycor.plotting import _GID_OBSERVED as GID_OBSERVED
 from pybaycor.plotting import _GID_REPLICATE as GID_REPLICATE
-from pybaycor.plotting import _ppc_per_variable, plot_ppc
+from pybaycor.plotting import _ppc_per_variable, _ppc_pit_values, plot_ppc
 
 matplotlib.use("Agg")
 
@@ -443,6 +443,12 @@ def test_plot_ppc_rejects_options_that_do_not_apply():
         for kind in (None, "pit"):
             with pytest.raises(ValueError, match=f"{option}= is not supported by plot_ppc"):
                 plot_ppc(ppc, kind, **{option: value})
+    # The PIT values reach ArviZ in a group of their own.
+    for option, value in (("group", "prior_predictive"), ("filter_vars", "like")):
+        with pytest.raises(ValueError, match=f"{option}= is not supported by the PIT check"):
+            plot_ppc(ppc, "pit", **{option: value})
+        fig = plot_ppc(ppc, "pit", **{option: None})
+        plt.close(fig)
     with pytest.raises(ValueError, match=r"Unknown kind 'violin'.*'kde'.*'pit'"):
         plot_ppc(ppc, "violin")
     with pytest.raises(ValueError, match="Unknown kind 3"):
@@ -502,9 +508,19 @@ def test_plot_ppc_without_titles(kind):
     assert not panel_titles(fig)
     drawn = [ax for ax in fig.axes if ax.lines]
     assert len(drawn) == 2
-    if kind == "ecdf":  # the x label still names the variable
-        assert [ax.get_xlabel() for ax in drawn] == ["a", "b"]
+    # The x label still names the variable.
+    expected = ["a", "b"] if kind == "ecdf" else ["PIT of a", "PIT of b"]
+    assert [ax.get_xlabel() for ax in drawn] == expected
     plt.close(fig)
+    if kind == "pit":
+        # Without the x label as well, nothing is added.
+        fig = plot_ppc(ppc, kind, visuals={"title": False, "xlabel": False})
+        assert not any(ax.get_xlabel() for ax in fig.axes)
+        plt.close(fig)
+        # With the titles, the label is ArviZ's.
+        fig = plot_ppc(ppc, kind)
+        assert all(ax.get_xlabel() == "PIT" for ax in panels(fig))
+        plt.close(fig)
 
 
 @pytest.mark.parametrize("kind", ["ecdf", "kde"])
@@ -818,6 +834,227 @@ def test_plot_ppc_without_a_seed_differs_between_calls():
     assert any(not np.array_equal(a, b) for a, b in zip(first, second, strict=True))
     for fig in figures:
         plt.close(fig)
+
+
+# -- the PIT values -----------------------------------------------------------------
+def per_variable_tree(obs, rep):
+    """A tree as ``_ppc_per_variable`` returns it, for one variable ``v``."""
+    n_rep, n = rep.shape
+    coords = {"p": np.arange(n)}
+    return xr.DataTree.from_dict(
+        {
+            "posterior_predictive": xr.Dataset(
+                {"v": (("chain", "draw", "p"), rep[None])},
+                coords={"chain": [0], "draw": np.arange(n_rep), **coords},
+            ),
+            "observed_data": xr.Dataset({"v": (("p",), obs)}, coords=coords),
+        }
+    )
+
+
+def test_ppc_pit_values_are_randomised_ranks():
+    # Five entries with 9 replicates each: (below, ties) = (0, 0), (9, 0), (4, 0),
+    # (0, 3) for an upper limit censored again in 3 replicates, and (2, 7).
+    rep = np.zeros((9, 5))
+    rep[:, 0] = np.arange(1, 10)
+    rep[:, 1] = -np.arange(1, 10)
+    rep[:, 2] = [-4, -3, -2, -1, 1, 2, 3, 4, 5]
+    rep[:, 3] = [0, 0, 0, 1, 2, 3, 4, 5, 6]
+    rep[:, 4] = [-2, -1, 0, 0, 0, 0, 0, 0, 0]
+    obs = np.zeros(5)
+    below = np.array([0, 9, 4, 0, 2])
+    ties = np.array([0, 0, 0, 3, 7])
+    pit = _ppc_pit_values(per_variable_tree(obs, rep), np.random.default_rng(11))
+    assert list(pit.data_vars) == ["v"] and pit["v"].dims == ("p",)
+    u = np.random.default_rng(11).uniform(size=5)
+    np.testing.assert_allclose(pit["v"].values, (below + u * (ties + 1)) / 10)
+    # Each value lies strictly inside the step of its rank, never at 0 or 1.
+    lower, upper = below / 10, (below + ties + 1) / 10
+    assert ((pit["v"].values > lower) & (pit["v"].values < upper)).all()
+    # The order of the sample dimensions and of the replicates does not matter.
+    tree = per_variable_tree(obs, rep[::-1])
+    swapped = xr.DataTree.from_dict(
+        {
+            "posterior_predictive": tree["posterior_predictive"]
+            .to_dataset()
+            .transpose("p", "draw", "chain"),
+            "observed_data": tree["observed_data"].to_dataset(),
+        }
+    )
+    again = _ppc_pit_values(swapped, np.random.default_rng(11))
+    np.testing.assert_allclose(again["v"].values, pit["v"].values)
+
+
+def test_ppc_pit_values_are_uniform_for_any_number_of_replicates():
+    # Exchangeable input and replicates, with very few replicates and with ties
+    # (values rounded to one decimal): the mean and variance of a uniform variable,
+    # within 5 standard errors (sd of the mean 0.289 / sqrt(n), of the variance
+    # 0.0745 / sqrt(n)).
+    rng = np.random.default_rng(12)
+    n = 20000
+    for n_rep in (1, 3, 20):
+        values = np.round(rng.normal(size=(n_rep + 1, n)), 1)
+        pit = _ppc_pit_values(per_variable_tree(values[0], values[1:]), rng)["v"].values
+        assert pit.min() > 0.0 and pit.max() < 1.0
+        assert abs(pit.mean() - 0.5) < 5 * 0.289 / np.sqrt(n)
+        assert abs(pit.var() - 1 / 12) < 5 * 0.0745 / np.sqrt(n)
+        # ...and of its folded form, which ArviZ's coverage=True uses.
+        folded = 2 * np.abs(pit - 0.5)
+        assert abs(folded.mean() - 0.5) < 5 * 0.289 / np.sqrt(n)
+
+
+def test_plot_ppc_pit_hands_its_own_values_to_arviz(monkeypatch):
+    import arviz as az
+
+    ppc = synthetic_ppc(n_rep=120, names=("a", "b"), censored={1: [0, 1, 2, 3]}, missing={0: [5]})
+    seen = {}
+    original = az.plot_ecdf_pit
+
+    def spy(tree, **kwargs):
+        seen["tree"], seen["kwargs"] = tree, kwargs
+        return original(tree, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("arviz.plot_ppc_pit computes its own, smoothed PIT values")
+
+    monkeypatch.setattr(az, "plot_ecdf_pit", spy)
+    monkeypatch.setattr(az, "plot_ppc_pit", forbidden)
+    fig = plot_ppc(ppc, "pit", random_seed=7, method=" POT_C ")
+    plt.close(fig)
+    assert seen["kwargs"]["group"] == "ecdf_pit"
+    assert seen["kwargs"]["method"] == "pot_c"  # normalised for ArviZ
+    given = seen["tree"]["ecdf_pit"].to_dataset()
+    tree, labels, _ = _ppc_per_variable(ppc, None)
+    expected = _ppc_pit_values(tree, np.random.default_rng(7))
+    assert list(given.data_vars) == list(labels)
+    for key in labels:
+        np.testing.assert_array_equal(given[key].values, expected[key].values)
+        assert ((given[key].values > 0) & (given[key].values < 1)).all()
+    assert given[next(iter(labels))].size == 39  # the missing entry is left out
+    # The four censored entries of "b" are tied with the replicates censored again,
+    # so their PIT values lie below the censored fraction of those replicates.
+    key_b = list(labels)[1]
+    tied = (ppc["posterior_predictive"]["obs"].values[0, :, :4, 1] == -0.5).sum(axis=0)
+    assert (tied > 0).all()
+    assert (given[key_b].values[:4] < (tied + 1) / 121).all()
+    for method in ("prit_c", "PIET_C"):
+        fig = plot_ppc(ppc, "pit", method=method)
+        assert seen["kwargs"]["method"] == method.lower()
+        plt.close(fig)
+    with pytest.raises(ValueError, match="not supported"):  # ArviZ's own message
+        plot_ppc(ppc, "pit", method="nonsense")
+
+
+def test_plot_ppc_pit_seed_is_reproducible():
+    ppc = synthetic_ppc(n_rep=120, censored={1: [0, 1, 2, 3, 4, 5]})
+
+    def curves(**kwargs):
+        fig = plot_ppc(ppc, "pit", **kwargs)
+        out = [np.asarray(line.get_xydata()) for ax in panels(fig) for line in ax.lines]
+        plt.close(fig)
+        return out
+
+    first, again, other, unseeded = (
+        curves(random_seed=1),
+        curves(random_seed=1),
+        curves(random_seed=2),
+        curves(),
+    )
+    for a, b in zip(first, again, strict=True):
+        np.testing.assert_array_equal(a, b)
+    assert any(not np.array_equal(a, b) for a, b in zip(first, other, strict=True))
+    assert any(not np.array_equal(a, b) for a, b in zip(first, unseeded, strict=True))
+    # A generator is drawn from, so two calls with one generator differ.
+    rng = np.random.default_rng(1)
+    from_generator, next_call = curves(random_seed=rng), curves(random_seed=rng)
+    for a, b in zip(first, from_generator, strict=True):
+        np.testing.assert_array_equal(a, b)
+    assert any(not np.array_equal(a, b) for a, b in zip(first, next_call, strict=True))
+
+
+def test_plot_ppc_method_seeds_the_simulation_and_the_pit(monkeypatch):
+    import arviz as az
+
+    bc = unfitted_gaussian(2, 50)
+    seen = []
+    original = az.plot_ecdf_pit
+
+    def spy(tree, **kwargs):
+        seen.append(tree["ecdf_pit"].to_dataset())
+        return original(tree, **kwargs)
+
+    monkeypatch.setattr(az, "plot_ecdf_pit", spy)
+    for seed in (3, 3, 4):
+        plt.close(bc.plot_ppc("pit", draws=120, random_seed=seed))
+    assert seen[0].equals(seen[1]) and not seen[0].equals(seen[2])
+    # The simulation is the one sample_posterior_predictive() gives with the seed,
+    # and with a given simulation the seed still fixes the PIT values.
+    ppc = bc.sample_posterior_predictive(draws=120, random_seed=3)
+    tree, _, _ = _ppc_per_variable(ppc, None)
+    rng = np.random.default_rng(3)
+    bc.sample_posterior_predictive(draws=120, random_seed=rng)  # advance past the simulation
+    assert seen[0].equals(_ppc_pit_values(tree, rng))
+    for seed in (5, 5, 6):
+        plt.close(bc.plot_ppc("pit", ppc=ppc, random_seed=seed))
+    assert seen[3].equals(seen[4]) and not seen[3].equals(seen[5])
+    assert seen[3].equals(_ppc_pit_values(tree, np.random.default_rng(5)))
+
+
+def censored_pit_pvalue(rng, n, n_rep, fraction, *, rep_scale=1.0, method="pot_c"):
+    """The p-value of ArviZ's test for one simulated variable with upper limits.
+
+    Standard Normal input and replicates, a common upper limit at the quantile
+    ``fraction``, and the rule of ``sample_posterior_predictive``: only the entries
+    that are censored in the input are censored in a replicated data set. The PIT
+    values are pybaycor's; the test is called as ``arviz.plot_ecdf_pit`` calls it.
+    """
+    import arviz as az  # noqa: F401  (registers the azstats accessor)
+    from scipy import stats
+
+    obs = rng.normal(size=n)
+    rep = rep_scale * rng.normal(size=(n_rep, n))
+    if fraction > 0:
+        limit = stats.norm.ppf(fraction)
+        censored = obs < limit
+        obs = np.where(censored, limit, obs)
+        rep = np.where(censored & (rep < limit), limit, rep)
+    pit = _ppc_pit_values(per_variable_tree(obs, rep), rng)
+    p_values, _, _ = pit.azstats.uniformity_test(dim=list(pit.dims), method=method)
+    return float(p_values["v"])
+
+
+@pytest.mark.parametrize("n_rep", [500, 20])
+@pytest.mark.parametrize("fraction", [0.0, 0.05, 0.10, 0.40])
+def test_pit_check_keeps_its_level_with_censored_entries(fraction, n_rep):
+    """A correct model is rejected at about the nominal rate, whatever is censored.
+
+    With ArviZ's own PIT values (arviz-stats 1.3) a correct model with 5% or 10% of a
+    variable censored was rejected in about 90% and 100% of such trials, because the
+    smoothing of the tails gives the censored entries nearly the same value; and the
+    plain fraction ``(below + u * ties) / n_rep`` is rejected in a third or more of
+    them, because it is exactly 0 or 1 for entries beyond all their replicates.
+
+    The test is at level 0.01 and repeated 200 times. If the true rate is 0.01, the
+    number of rejections is Binomial(200, 0.01), with mean 2, and exceeds 10 with
+    probability 8e-6; even at a true rate of 0.02 it does so with probability 0.003.
+    A broken PIT, rejecting a third of the time, gives about 67. The seed is fixed, so
+    the outcome only changes with the versions of NumPy and ArviZ. No model is fitted
+    and a case takes about a second, so the test runs in the fast suite too.
+    """
+    rng = np.random.default_rng([20261221, int(1000 * fraction), n_rep])
+    rejections = sum(censored_pit_pvalue(rng, 300, n_rep, fraction) < 0.01 for _ in range(200))
+    assert rejections <= 10
+
+
+@pytest.mark.parametrize("fraction", [0.0, 0.10])
+def test_pit_check_detects_a_wrong_model(fraction):
+    # The level alone could be kept by a test without power. Replicates with 1.5
+    # times the scatter of the input are rejected nearly always: at least 45 of 50.
+    rng = np.random.default_rng([20261221, int(1000 * fraction)])
+    rejections = sum(
+        censored_pit_pvalue(rng, 300, 500, fraction, rep_scale=1.5) < 0.01 for _ in range(50)
+    )
+    assert rejections >= 45
 
 
 def test_plot_ppc_validates_before_simulating(monkeypatch):

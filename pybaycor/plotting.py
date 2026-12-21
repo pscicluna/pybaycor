@@ -699,11 +699,10 @@ PPC_NUM_SAMPLES = 50
 #: for the PIT check unless ``draws`` says otherwise.
 PPC_PIT_DRAWS = 500
 #: Below this number of replicated data sets the PIT check warns. The PIT of an entry is
-#: the fraction of replicates below it, so it is known in steps of ``1 / n_rep``, and
-#: ArviZ's test of uniformity treats it as a continuous number. In a trial with a
-#: correct model (100 data points, arviz-stats 1.3) the test rejected at p < 0.05 every
-#: time with 20 replicates, and at about the nominal rate with 50, 100 and 500; 100
-#: leaves a margin and keeps the steps at 0.01.
+#: its rank among its replicates, so it is resolved in steps of ``1 / (n_rep + 1)``.
+#: The randomised PIT that pybaycor computes is uniform for a correct model whatever
+#: the number of replicates, so few replicates do not make the test reject; they blur
+#: the PIT values and cost the check its power. 100 keeps the steps at 0.01.
 PPC_PIT_MIN_DRAWS = 100
 
 _GID_OBSERVED = "pybaycor-ppc-observed"
@@ -747,12 +746,26 @@ def _ppc_options(kind: Any, kwargs: dict[str, Any]) -> tuple[str | None, int | N
                 "num_samples applies to the distribution kinds only; the PIT check uses "
                 "every replicated data set (choose their number with draws=)"
             )
+        # The PIT values are computed here and handed to ArviZ under a group of their
+        # own, so the options that select a group or its variables do not apply.
+        for option in ("group", "filter_vars"):
+            if kwargs.get(option) is not None:
+                raise ValueError(
+                    f"{option}= is not supported by the PIT check of plot_ppc; choose the "
+                    "variables with var_names="
+                )
+            kwargs.pop(option, None)
         method = kwargs.get("method")
-        if isinstance(method, str) and method.strip().lower() == "envelope":
-            raise ValueError(
-                f"method={method!r} is not supported with the installed ArviZ (it raises a "
-                "TypeError inside arviz-plots 1.3); omit method= for ArviZ's default"
-            )
+        if isinstance(method, str):
+            # ArviZ knows its methods in lower case only.
+            key = method.strip().lower()
+            if key == "envelope":
+                raise ValueError(
+                    f"method={method!r} is not supported with the installed ArviZ (it "
+                    "raises a TypeError inside arviz-plots 1.3); omit method= for ArviZ's "
+                    "default"
+                )
+            kwargs["method"] = key
         return kind, None
     num_samples = kwargs.get("num_samples", PPC_NUM_SAMPLES)
     if (
@@ -824,6 +837,48 @@ def _ppc_per_variable(
         {"posterior_predictive": xr.Dataset(pred_vars), "observed_data": xr.Dataset(obs_vars)}
     )
     return tree, labels, columns
+
+
+def _ppc_pit_values(tree: xr.DataTree, rng: np.random.Generator) -> xr.Dataset:
+    """Return the randomised PIT value of every entry of a per-variable predictive tree.
+
+    For an entry with the observed value ``y`` and ``n_rep`` replicated values, of which
+    ``below`` are smaller than ``y`` and ``ties`` are equal to it, the PIT is ::
+
+        (below + u * (ties + 1)) / (n_rep + 1)
+
+    with ``u`` uniform between 0 and 1. This is the rank of ``y`` among the
+    ``n_rep + 1`` values (itself and its replicates), with ties broken at random and the
+    rank spread evenly over its step. If ``y`` and its replicates are exchangeable, which
+    is what a correct model means here, the rank is equally likely to be any of the
+    ``n_rep + 1`` positions, so the PIT is exactly uniform between 0 and 1, for any
+    number of replicates and any number of ties, and never exactly 0 or 1.
+
+    Ties are what a censored entry produces: it is recorded at its limit in the input
+    and in every replicated data set in which it is censored again.
+
+    The plain fraction ``(below + u * ties) / n_rep`` is not used, because it is exactly
+    0 or 1 for an entry that lies beyond all of its replicates, which happens for about
+    ``2 * n_points / n_rep`` entries of a correct model, and the tests of uniformity of
+    arviz-stats 1.3 then report ``p = 0``. Nor is the PIT of
+    :func:`arviz.plot_ppc_pit`, which replaces the values in the tails by a smoothed
+    estimate and thereby undoes the random tie-breaking for the censored entries of a
+    variable with few of them.
+
+    The variables are processed in the order of ``tree``, one uniform deviate per entry.
+    """
+    out: dict[str, xr.DataArray] = {}
+    for key, obs in tree["observed_data"].data_vars.items():
+        pred = tree["posterior_predictive"][key]
+        sample_dims = [d for d in _SAMPLE_DIMS if d in pred.dims]
+        rep = pred.transpose(*sample_dims, *obs.dims).to_numpy()
+        rep = rep.reshape(-1, *obs.shape)
+        y = obs.to_numpy()
+        below = (rep < y).sum(axis=0)
+        ties = (rep == y).sum(axis=0)
+        pit = (below + rng.uniform(size=y.shape) * (ties + 1)) / (rep.shape[0] + 1)
+        out[str(key)] = xr.DataArray(pit, dims=obs.dims, coords=obs.coords)
+    return xr.Dataset(out)
 
 
 def _flags_of_variable(flags: xr.DataArray, name: str, column: int) -> NDArray[np.bool_]:
@@ -949,6 +1004,8 @@ def _label_ppc_panels(
     """Title the panels with the names of the data variables; label and explain the curves.
 
     ``titles=False`` leaves the panels without a title (``visuals={"title": False}``).
+    A PIT panel, whose x axis is labelled by ArviZ ("PIT"), then carries the name of
+    its variable in that label instead, where the label is drawn.
     """
     viz = pc.viz
     legend_done = False
@@ -957,6 +1014,9 @@ def _label_ppc_panels(
         if titles:
             ax.set_title(name)
         if not distributions:
+            label = ax.get_xlabel()
+            if not titles and label:
+                ax.set_xlabel(f"{label} of {name}")
             continue
         ax.set_xlabel(name)
         try:
@@ -984,6 +1044,7 @@ def plot_ppc(
     kind: str | None = None,
     *,
     var_names: Sequence[str] | str | None = None,
+    random_seed: int | np.random.Generator | None = None,
     plotfile: str | None = None,
     show: bool = False,
     **kwargs: Any,
@@ -998,17 +1059,16 @@ def plot_ppc(
       replicated data sets and for the input (:func:`arviz.plot_ppc_dist`). For a
       variable without censored entries, the input should look like one more
       replicated data set;
-    * ``kind="pit"``: for every entry, the fraction of replicated values below the
-      observed one (the probability integral transform, PIT). Replicated values equal
-      to the observed one, which occur for censored entries recorded at their limit,
-      count with a random weight between 0 and 1, and ArviZ smooths the values in the
-      tails. For a model that describes the data the PIT values are uniformly
-      distributed, and the panel shows the difference between their empirical
-      distribution and the uniform one (:func:`arviz.plot_ppc_pit`).
+    * ``kind="pit"``: for every entry, the position of the observed value among its
+      replicated values (the probability integral transform, PIT). For a model that
+      describes the data the PIT values are uniformly distributed, and the panel shows
+      the difference between their empirical distribution and the uniform one, with
+      the result of a test of uniformity. pybaycor computes the PIT values itself (see
+      the Notes) and ArviZ draws and tests them (:func:`arviz.plot_ecdf_pit`).
 
     Missing entries are left out. A censored entry is recorded by one number, in the
     input and in the replicated data alike (a limit for upper and lower limits, the
-    stored value for an interval); see
+    midpoint of the bounds for an interval); see
     :meth:`~pybaycor.BayesianCorrelation.sample_posterior_predictive`.
 
     Parameters
@@ -1025,19 +1085,27 @@ def plot_ppc(
         lower case are not distinguished.
     var_names : str or sequence of str, optional
         Names of the data variables to show; all of them by default.
+    random_seed : int or numpy.random.Generator, optional
+        Seed, or a generator to draw from, of the random numbers in the PIT values
+        (see the Notes). Without it the PIT panels differ slightly from call to call.
+        The distribution kinds do not use it.
     plotfile : str, optional
         Save the figure to this path.
     show : bool, default False
         Call :func:`matplotlib.pyplot.show`.
     **kwargs
-        Passed to :func:`arviz.plot_ppc_dist` or :func:`arviz.plot_ppc_pit`. For the
-        distributions, ``num_samples`` is the number of replicated data sets drawn (50
-        by default, and at most the number in ``ppc``); it is not accepted for the PIT
-        check, which uses all of them. ``visuals={"title": False}`` leaves the panels
-        without titles. ``backend`` may be omitted, ``None`` or ``"matplotlib"``; the
-        figure is a matplotlib one in each case. ``sample_dims`` and ``coords`` are not
-        supported, because the variables are passed to ArviZ one by one under internal
-        names.
+        Passed to :func:`arviz.plot_ppc_dist` or, for the PIT check,
+        :func:`arviz.plot_ecdf_pit`. For the distributions, ``num_samples`` is the
+        number of replicated data sets drawn (50 by default, and at most the number in
+        ``ppc``); it is not accepted for the PIT check, which uses all of them. For
+        the PIT check, ``method`` chooses ArviZ's test of uniformity (``"pot_c"`` by
+        default, ``"prit_c"`` or ``"piet_c"``; upper and lower case are not
+        distinguished). ``visuals={"title": False}`` leaves the panels without titles;
+        a PIT panel then names its variable in the label of its x axis.
+        ``backend`` may be omitted, ``None`` or ``"matplotlib"``; the figure is a
+        matplotlib one in each case. ``sample_dims`` and ``coords``, and for the PIT
+        check ``group`` and ``filter_vars``, are not supported, because the variables
+        are passed to ArviZ one by one under internal names.
 
     Returns
     -------
@@ -1048,9 +1116,10 @@ def plot_ppc(
     ValueError
         For an unknown ``kind``, variable names that are not unique, an empty
         ``var_names``, an invalid ``num_samples``, ``num_samples`` or
-        ``method="envelope"`` (in any case) with the PIT check, ``sample_dims=`` or
-        ``coords=``, a backend other than matplotlib, more variables than ArviZ's
-        ``rcParams["plot.max_subplots"]`` allows panels (choose some with
+        ``method="envelope"`` (in any case), ``group=`` or ``filter_vars=`` with the
+        PIT check, ``sample_dims=`` or ``coords=``, a backend other than matplotlib,
+        more variables than ArviZ's ``rcParams["plot.max_subplots"]`` allows panels
+        (choose some with
         ``var_names=``), a PIT check of fewer than two replicated data sets,
         ``kind="dot"`` for variables with different numbers of non-missing entries, and
         a ``censoring`` group that does not hold the plotted variables.
@@ -1063,25 +1132,49 @@ def plot_ppc(
         * A distribution kind is used for a variable with censored entries. Only the
           entries that are censored in the input can be censored in a replicated data
           set, so the input has a peak at the limits that the replicates lack, also for
-          a correct model. The PIT check is not affected.
+          a correct model. The PIT check is not affected: a censored entry is tied
+          with the replicates that are censored again, and the ties are broken at
+          random.
         * ``ppc`` was made with ``recensor=False`` and the input has censored entries.
           For a tree that does not record how it was made, the warning says that it may
           have been, when no replicated entry of a variable with censored input entries
           is censored.
         * The PIT check has fewer than 100 replicated data sets: the PIT values are then
-          known in steps of more than 0.01, and with a few tens of replicated data sets
-          ArviZ's test rejects a correct model.
+          resolved in steps of about 0.01 or more, which blurs the curve and costs the
+          check its power. The test stays valid.
 
     Notes
     -----
     Both checks look at one variable at a time, so they test the marginal distributions
     and the measurement model, not the correlation itself.
 
-    The PIT panels are annotated by ArviZ with the p-value of a test of uniformity.
-    ``coverage=True`` (an option of :func:`arviz.plot_ppc_pit`) is not recommended here:
-    it replaces each PIT value ``p`` by ``2 * abs(p - 0.5)``, an entry with exactly half
-    of an even number of replicates below it gets exactly 0, and the test, which assumes
-    continuous values, then reports ``p=0.00`` for a correct model.
+    The PIT of an entry with the observed value ``y`` and ``n_rep`` replicated values,
+    of which ``below`` are smaller than ``y`` and ``ties`` are equal to it, is ::
+
+        (below + u * (ties + 1)) / (n_rep + 1)
+
+    with ``u`` a random number between 0 and 1 (``random_seed``). This is the rank of
+    ``y`` among itself and its replicates, with ties broken at random. For a model that
+    describes the data, ``y`` is equally likely to take any rank, so the PIT values are
+    uniform whatever the number of replicated data sets and the number of ties, and
+    none is exactly 0 or 1. The ties are those of censored entries: an entry that is
+    censored in the input is recorded at its limit, and so is each of its replicates
+    that is censored again. An upper limit of which 6% of the replicates are censored
+    again gets a PIT value drawn uniformly between 0 and about 0.06, which is the range
+    that such entries fill for a correct model.
+
+    The panels are annotated by ArviZ with the p-value of its test of uniformity.
+    :func:`arviz.plot_ppc_pit` is not used, because its PIT values are not valid for
+    censored data: it replaces the values in the tails by a smoothed estimate, which
+    gives the censored entries of a variable nearly the same value when fewer than
+    about ``3 / sqrt(n_rep)`` of their replicates are censored (13% for 500), and the
+    test then rejects a correct model.
+
+    The validity of the PIT check for a censored entry rests on the limit of the entry
+    being known whether or not the entry was detected, which is the case for the
+    entries that are censored in the input. It also assumes that the limit applies to
+    the measured value in the way the model says, see
+    :meth:`~pybaycor.BayesianCorrelation.sample_posterior_predictive`.
     """
     import arviz as az
 
@@ -1100,6 +1193,7 @@ def plot_ppc(
     predictive = tree["posterior_predictive"].to_dataset()
     n_rep = int(np.prod([predictive.sizes[d] for d in _SAMPLE_DIMS if d in predictive.sizes]))
     kwargs["backend"] = "matplotlib"
+    rng = np.random.default_rng(random_seed)
     skip = (os.path.dirname(__file__) + os.sep,)
     if kind == "pit":
         if n_rep < 2:
@@ -1111,15 +1205,27 @@ def plot_ppc(
         if n_rep < PPC_PIT_MIN_DRAWS:
             warnings.warn(
                 f"The PIT check uses only {n_rep} replicated data sets, so the PIT values "
-                f"are known in steps of {1 / n_rep:.2g}; the curve and the p-value are "
-                f"unreliable below about {PPC_PIT_MIN_DRAWS}. Simulate more: "
+                f"are resolved in steps of {1 / (n_rep + 1):.2g} and the check has little "
+                f"power below about {PPC_PIT_MIN_DRAWS}. Simulate more: "
                 'bc.plot_ppc("pit", draws=500), or '
                 "ppc = bc.sample_posterior_predictive(draws=500) before passing ppc=",
                 UserWarning,
                 skip_file_prefixes=skip,
             )
         _ppc_censoring_warnings(ppc, list(labels.values()), columns, pit=True)
-        pc = az.plot_ppc_pit(tree, **kwargs)
+        pit = _ppc_pit_values(tree, rng)
+        # The defaults of arviz.plot_ppc_pit for the y axis, which plot_ecdf_pit would
+        # otherwise leave without a label.
+        pit_visuals = dict(visuals) if isinstance(visuals, Mapping) else {}
+        pit_visuals.setdefault("ylabel", {})
+        pit_visuals.setdefault("remove_axis", False)
+        kwargs["visuals"] = pit_visuals
+        pc = az.plot_ecdf_pit(
+            xr.DataTree.from_dict({"ecdf_pit": pit}),
+            group="ecdf_pit",
+            sample_dims=list(pit.dims),
+            **kwargs,
+        )
     else:
         sizes = {name: tree["observed_data"][key].size for key, name in labels.items()}
         if kind == "dot" and len(set(sizes.values())) > 1:

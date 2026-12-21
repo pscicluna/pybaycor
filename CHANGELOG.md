@@ -29,14 +29,27 @@ All notable changes to pybaycor are documented here. The format follows
 - `BayesianCorrelation.plot_ppc()` (and `pybaycor.plotting.plot_ppc`) draws posterior
   predictive checks, one panel per variable: the distribution of each variable in the
   replicated data sets and in the input (ArviZ `plot_ppc_dist`), or, with
-  `kind="pit"`, the probability integral transform (ArviZ `plot_ppc_pit`)
+  `kind="pit"`, the probability integral transform
   ([#10](https://github.com/pscicluna/pybaycor/issues/10)). The distribution panels
   are not a valid check for variables with censored entries, because entries that
   were measured in the input are replicated freely beyond the limits; `plot_ppc()`
-  warns in that case, and the PIT check remains valid.
+  warns in that case. The PIT check is valid for them: pybaycor computes the PIT
+  values itself, as the rank of each observed value among its replicated values with
+  ties broken at random (`random_seed=`), so that a censored entry, which is tied
+  with the replicates that are censored again, gets a random position among them.
+  ArviZ draws and tests the values (`plot_ecdf_pit`); its own `plot_ppc_pit` is not
+  used, because it smooths the PIT values in the tails and then rejects a correct
+  model when a few per cent of a variable's entries are censored.
 
 ### Changed
 
+- The model page says that the reading of asymmetric uncertainties (0.3.2) is a
+  convention: the quoted value is the mode of the likelihood of the true value, and
+  `sigma_lower` and `sigma_upper` are its widths below and above the quoted value.
+  Uncertainties that describe the scatter of the measurement about the true value
+  should be passed swapped. It also notes that simulated data are consistent with the
+  fitted model but, like any additive-noise model, need not have the skewness of real
+  measurements with multiplicative errors. No result changes.
 - The simulation of synthetic data sets in `null_pvalue()` moved to an internal module
   that `sample_posterior_predictive()` shares. The results of `null_pvalue()` are
   the same as in 0.3.2, including for a given `random_seed`. The simulator now raises

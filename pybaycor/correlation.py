@@ -969,13 +969,16 @@ class BayesianCorrelation:
         ``kind="pit"`` the uniformity of the probability integral transform (PIT).
         Missing entries are left out. A censored entry is recorded by one number, in
         the input and in the replicated data alike (a limit for upper and lower
-        limits, the stored value for an interval).
+        limits, the midpoint of the bounds for an interval).
 
         The distribution panels are not a valid check for a variable with censored
         entries, and a warning says so: only the entries that are censored in the
         input can be censored in a replicated data set, so for a correct model the
         input has a peak at the limits that the replicated data sets lack. The PIT
-        check remains valid for such variables.
+        check is valid for such variables: pybaycor computes the PIT values itself,
+        and a censored entry, which is tied with the replicates that are censored
+        again, gets a random position among them
+        (see :func:`pybaycor.plotting.plot_ppc`).
 
         Parameters
         ----------
@@ -998,11 +1001,14 @@ class BayesianCorrelation:
             fit with between 2 and ``num_samples`` draws there is one replicated data
             set per draw instead.
         random_seed : int or numpy.random.Generator, optional
-            Seed of the simulation.
+            Seed of the simulation and of the random numbers in the PIT values
+            (which break the ties of censored entries), in that order from one
+            generator.
         ppc : xarray.DataTree, optional
             Replicated data sets from an earlier call of
             :meth:`sample_posterior_predictive`, to use instead of simulating new
-            ones; ``draws`` and ``random_seed`` are then ignored.
+            ones; ``draws`` is then ignored and ``random_seed`` seeds the PIT values
+            only.
         plotfile : str, optional
             Save the figure to this file.
         show : bool, default False
@@ -1034,6 +1040,9 @@ class BayesianCorrelation:
         post = self._require_fit()["posterior"]
         # Fail on a wrong kind or num_samples before simulating anything.
         kind, num_samples = plotting._ppc_options(kind, kwargs)
+        # One generator for the simulation and then the PIT values. For an integer
+        # seed the simulation is the one sample_posterior_predictive() gives with it.
+        rng = np.random.default_rng(random_seed)
         if ppc is None:
             if draws is None:
                 if num_samples is None:  # the PIT check
@@ -1044,9 +1053,15 @@ class BayesianCorrelation:
                     # No more than is drawn. A point estimate is replicated num_samples
                     # times, instead of giving a single faint curve.
                     draws = num_samples if n_post == 1 else min(num_samples, n_post)
-            ppc = self.sample_posterior_predictive(draws=draws, random_seed=random_seed)
+            ppc = self.sample_posterior_predictive(draws=draws, random_seed=rng)
         return plotting.plot_ppc(
-            ppc, kind, var_names=var_names, plotfile=plotfile, show=show, **kwargs
+            ppc,
+            kind,
+            var_names=var_names,
+            random_seed=rng,
+            plotfile=plotfile,
+            show=show,
+            **kwargs,
         )
 
 
