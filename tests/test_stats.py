@@ -629,7 +629,7 @@ class TestBoundLevel:
         # 2.5% of samples: no more (the level is not lower than stated) and not far
         # fewer (it is not much higher either, which would waste evidence). The
         # windows are three binomial standard deviations wide and shut out a level of
-        # 0.95 (5.0% for the stretch, 3.9% in all) as well as one of 0.99 (1.0% and
+        # 0.95 (5.1% for the stretch, 3.9% in all) as well as one of 0.99 (1.4% and
         # 0.6%); with a level of 0.5 the rate is 49%.
         sampler, truth = _shelf_z(400, 0.1)
         rng = np.random.default_rng(11)
