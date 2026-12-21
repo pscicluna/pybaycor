@@ -481,8 +481,8 @@ class BayesianCorrelation:
         If the trace lacks posterior draws of missing values that were integrated out
         (it was not sampled with :func:`pybaycor.fit_model`, or the draws failed, so
         that they are ``NaN``), their values are drawn from the conditional distribution
-        for this call, with a warning. These draws use a fixed seed, so repeated calls
-        give the same table; the trace is not modified
+        for this call, with a warning. These draws use a seed that is fixed for the
+        trace, so repeated calls give the same table; the trace is not modified
         (:func:`pybaycor.impute_missing` stores draws in it).
         """
         import arviz as az
@@ -533,8 +533,8 @@ class BayesianCorrelation:
         If the trace lacks posterior draws of missing values that were integrated out
         (it was not sampled with :func:`pybaycor.fit_model`, or the draws failed, so
         that they are ``NaN``), their values are drawn from the conditional distribution
-        for this call, with a warning. These draws use a fixed seed, so repeated calls
-        return the same numbers; the trace is not modified
+        for this call, with a warning. These draws use a seed that is fixed for the
+        trace, so repeated calls return the same numbers; the trace is not modified
         (:func:`pybaycor.impute_missing` stores draws in it).
 
         Returns

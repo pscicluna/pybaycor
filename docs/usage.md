@@ -81,7 +81,10 @@ hold: `"conditional_draw"`, `"conditional_mean"`, or, while they are still `NaN`
 `"not_imputed"` (after `impute=False`) or `"failed"` (the draws were attempted after
 the fit and failed; a warning said why). A trace sampled with PyMC directly has no
 such attribute and is treated as `"not_imputed"`. `impute_missing` leaves a trace that
-is already filled as it is unless called with `force=True`. See
+is already filled as it is unless called with `force=True`. Fill a trace before
+selecting variables from its posterior: the conditional distribution of a missing
+entry needs every observed variable of the row, so a posterior with only some of the
+variables is refused. See
 [the model page](model.md#missing-data-and-non-detections).
 
 Other algorithms: `method="smc"`, `"fullrank_advi"`, `"advi"` (mean-field; it

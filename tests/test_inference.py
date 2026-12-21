@@ -290,6 +290,127 @@ def test_trace_of_pymc_sample_is_self_describing(missing_values, tmp_path):
 
 
 @slow
+@pytest.mark.parametrize("how", ["copy", "pickle", "observe"])
+def test_sampled_copy_of_the_model_gets_its_missing_values(how, missing_values):
+    # A copy of the model, one that went through a pickle and one made by
+    # pymc.observe, sampled for real: the trace has the mask, and fit_model fills the
+    # integrated-out entries with draws from the conditional distribution of the
+    # parameters of each posterior draw. (The fast suite checks this with a sampler
+    # that is replaced by a stub.)
+    import cloudpickle
+    import pymc as pm
+
+    model, info = build_model(CorrelationData(missing_values, names=MISSING_NAMES))
+    assert info.n_marginalised == 9
+    if how == "copy":
+        other = model.copy()
+    elif how == "pickle":
+        other = cloudpickle.loads(cloudpickle.dumps(model))
+    else:
+        other = pm.observe(model, {"mu_z": np.zeros(2)})
+    assert other is not model
+    idata, _ = fit_model(other, random_seed=3, **SMOKE_FIT_KWARGS)
+    post = idata["posterior"]
+    assert ("mu_z" in post) is (how != "observe")
+    miss = np.isnan(missing_values)
+    stored = idata["constant_data"][INTEGRATED_OUT_MASK]
+    np.testing.assert_array_equal(stored.transpose("point", "feature").to_numpy(), miss * 1)
+    np.testing.assert_array_equal(stored["point"].to_numpy(), np.arange(len(missing_values)))
+    assert list(stored["feature"].to_numpy()) == MISSING_NAMES
+    vals = post["vals"]
+    assert vals.attrs[IMPUTATION_ATTR] == "conditional_draw"
+    flat = vals.transpose("chain", "draw", "point", "feature").to_numpy()
+    flat = flat.reshape(-1, *missing_values.shape)
+    assert len(flat) == 100 and np.isfinite(flat).all()
+    np.testing.assert_allclose(
+        flat[:, ~miss], np.broadcast_to(missing_values[~miss], flat[:, ~miss].shape)
+    )
+    assert np.all(flat[:, miss].std(axis=0) > 0)
+    # Standardised with the conditional moments of their own draw, the 900 values are
+    # standard Normal variates (the tolerances are those of
+    # test_trace_of_pymc_sample_is_self_describing: 5 and 4.5 standard errors).
+    cond_mean, cond_sd = _conditionals_2d(post, missing_values)
+    z = ((flat - cond_mean) / cond_sd)[:, miss]
+    assert z.std() == pytest.approx(1.0, abs=0.12)
+    assert abs(z.mean()) < 0.15
+
+
+def _check_predictive_pattern(bc, ppc, shape):
+    """Replicates have the missing entries of the input and numbers everywhere else."""
+    rep = ppc["posterior_predictive"]["obs"]
+    assert rep.dims == ("chain", "draw", "point", "feature")
+    assert rep.shape == (*shape, *bc.data.shape)
+    values = rep.to_numpy().reshape(-1, *bc.data.shape)
+    missing = bc.data.is_missing
+    assert missing.any()
+    assert np.isnan(values[:, missing]).all()
+    assert np.isfinite(values[:, ~missing]).all()
+    assert not ppc["censoring"]["predictive"].to_numpy().any()
+    recorded = ppc["observed_data"]["obs"].to_numpy()
+    np.testing.assert_array_equal(np.isnan(recorded), missing)
+    np.testing.assert_array_equal(recorded[~missing], bc.data.values[~missing])
+    return values
+
+
+def test_posterior_predictive_with_integrated_out_rows(missing_smoke_fit, missing_values):
+    # The simulation uses the population parameters of the posterior only, so a fit
+    # in which every missing entry was integrated out is simulated like any other.
+    bc = missing_smoke_fit
+    assert bc.info.case == "marginal"
+    before = bc.trace["posterior"]["vals"].copy(deep=True)
+    ppc = bc.sample_posterior_predictive(random_seed=1)
+    values = _check_predictive_pattern(bc, ppc, (1, 100))
+    xr.testing.assert_identical(bc.trace["posterior"]["vals"], before)
+    # Every entry is exact: standardised with the mean and the standard deviation of
+    # its own posterior draw, a replicated entry is a standard Normal variate. With
+    # 7100 of them the tolerances are more than 6 standard errors.
+    post = bc.trace["posterior"]
+    mu = post["mu"].to_numpy().reshape(-1, 1, 2)
+    sd = np.sqrt(np.diagonal(post["cov"].to_numpy().reshape(-1, 2, 2), axis1=1, axis2=2))
+    z = ((values - mu) / sd[:, None, :])[:, ~np.isnan(missing_values)]
+    assert z.shape == (100, 71)
+    assert abs(z.mean()) < 0.08
+    assert z.std() == pytest.approx(1.0, rel=0.06)
+    # A subset of the draws works in the same way.
+    _check_predictive_pattern(bc, bc.sample_posterior_predictive(draws=30, random_seed=2), (1, 30))
+
+
+@slow
+@pytest.mark.filterwarnings("ignore:.*every variable missing:UserWarning")
+@pytest.mark.parametrize("robust", [False, True], ids=["normal", "robust"])
+def test_posterior_predictive_of_a_mixed_fit(robust):
+    # Uncertain rows, whose true values are sampled, next to exact rows whose missing
+    # entries are integrated out, and a row without any observation.
+    observed, sigma = _small_missing("mixed")
+    bc = BayesianCorrelation(observed, sigma=sigma, robust=robust)
+    assert bc.info.case == "augmented" and bc.info.n_marginalised == 13
+    assert bc.data.n_latent > 13
+    fit_nuts(bc, seed=17, draws=200, tune=200)
+    assert bc.trace["posterior"]["vals"].attrs[IMPUTATION_ATTR] == "conditional_draw"
+    ppc = bc.sample_posterior_predictive(random_seed=2)
+    values = _check_predictive_pattern(bc, ppc, (2, 200))
+    _check_predictive_pattern(bc, bc.sample_posterior_predictive(draws=50, random_seed=2), (1, 50))
+    if robust:
+        return
+    # Normal model: an exact entry is a draw from the population of its posterior
+    # draw, and an uncertain one has the measurement variance on top (sigma = 0.3).
+    # About 38000 and 4000 values: the tolerances are many standard errors.
+    post = bc.trace["posterior"]
+    mu = post["mu"].transpose("chain", "draw", "feature").to_numpy().reshape(-1, 1, 3)
+    cov = post["cov"].transpose("chain", "draw", "feature", "feature2").to_numpy()
+    var = np.diagonal(cov.reshape(-1, 3, 3), axis1=1, axis2=2)[:, None, :]
+    exact = bc.data.is_fixed
+    z = ((values - mu) / np.sqrt(var))[:, exact]
+    assert abs(z.mean()) < 0.05
+    assert z.std() == pytest.approx(1.0, rel=0.05)
+    uncertain = bc.data.is_uncertain
+    assert uncertain.sum() == 10
+    z = ((values - mu) / np.sqrt(var + sigma**2))[:, uncertain]
+    assert abs(z.mean()) < 0.1
+    assert z.std() == pytest.approx(1.0, rel=0.08)
+
+
+@slow
 @pytest.mark.parametrize(
     "sampler",
     [
@@ -1054,8 +1175,30 @@ def test_null_pvalue_samples_the_integrated_out_model(kind, monkeypatch):
     # Every simulated data set was sampled with that model, with the default sampler,
     # and its trace has the parameters of the integrated-out structure only.
     assert fits[0][0] is not sim_model
-    for model, kwargs, idata, _ in fits[1:]:
+    fixed = bc.data.is_fixed
+    scale, loc = sim_info.transform.scale, sim_info.transform.loc
+    for model, kwargs, idata, values in fits[1:]:
         assert model is sim_model
+        # set_model_values, followed through the trace of a real sampler: "vals" shows
+        # the simulated values that were put into the model, the integrated-out
+        # entries are empty and marked (null_pvalue does not need them), and the trace
+        # says which they are.
+        vals = idata["posterior"]["vals"]
+        assert vals.attrs[IMPUTATION_ATTR] == "not_imputed"
+        flat = vals.transpose("chain", "draw", "point", "feature").to_numpy()
+        flat = flat.reshape(-1, *observed.shape)
+        stored = idata["constant_data"][INTEGRATED_OUT_MASK]
+        integrated = stored.transpose("point", "feature").to_numpy() != 0
+        assert integrated.sum() == n_marginalised
+        np.testing.assert_array_equal(
+            integrated, bc.data.is_missing & ~bc.data.is_uncertain.any(axis=1)[:, None]
+        )
+        assert np.isnan(flat[:, integrated]).all()
+        assert np.isfinite(flat[:, ~integrated]).all()
+        simulated = (values["fixed_values_z"] * scale + loc)[fixed]
+        np.testing.assert_allclose(
+            flat[:, fixed], np.broadcast_to(simulated, (len(flat), fixed.sum())), rtol=1e-9
+        )
         assert kwargs["method"] == "nuts" and kwargs["nuts_sampler"] is None
         post = idata["posterior"]
         assert post["chol_corr"].shape == (2, 200, n_dim, n_dim)
@@ -1069,6 +1212,19 @@ def test_null_pvalue_samples_the_integrated_out_model(kind, monkeypatch):
     first, second = fits[1][3], fits[2][3]
     assert first.keys() == second.keys() and "fixed_values_z" in first
     assert not np.array_equal(first["fixed_values_z"], second["fixed_values_z"])
+    # Such a trace is filled in from what it holds, around the values of its own
+    # simulated data set.
+    idata = fits[2][2]
+    impute_missing(idata, random_seed=1)
+    vals = idata["posterior"]["vals"]
+    assert vals.attrs[IMPUTATION_ATTR] == "conditional_draw"
+    flat = vals.transpose("chain", "draw", "point", "feature").to_numpy()
+    flat = flat.reshape(-1, *observed.shape)
+    assert np.isfinite(flat).all()
+    simulated = (second["fixed_values_z"] * scale + loc)[fixed]
+    np.testing.assert_allclose(
+        flat[:, fixed], np.broadcast_to(simulated, (len(flat), fixed.sum())), rtol=1e-9
+    )
 
 
 # --------------------------------------------------- many missingness patterns
@@ -1312,7 +1468,8 @@ def test_pathfinder_exact():
 
 
 @slow
-def test_pathfinder_missing_entry():
+@pytest.mark.parametrize("marginalise", [True, False], ids=["integrated-out", "sampled"])
+def test_pathfinder_missing_entry(marginalise):
     require_pymc_extras()
     truth = make_gaussian_data(100, 0.8, seed=22)
     # The entry removed is b in the row whose a is furthest from the mean (a = -2.33),
@@ -1321,30 +1478,54 @@ def test_pathfinder_missing_entry():
     row = int(np.argmax(np.abs(truth[:, 0])))
     data = truth.copy()
     data[row, 1] = np.nan
-    bc = BayesianCorrelation(data, names=["a", "b"])
+    bc = BayesianCorrelation(data, names=["a", "b"], marginalise_missing=marginalise)
+    # Integrated out (the default), the model has no latent value and "vals" depends
+    # on no parameter, which the vectorised post-processing of pymc-extras 0.15 cannot
+    # put into a trace; fit_model then asks for the draw-by-draw one. Sampled, the
+    # missing value is a parameter that Pathfinder approximates.
+    assert bc.info.case == ("marginal" if marginalise else "augmented")
+    assert bc.info.n_marginalised == (1 if marginalise else 0)
     bc.fit(method="pathfinder", draws=500, random_seed=22, progressbar=False, **PATHFINDER_KWARGS)
     rho = np.asarray(bc.correlation())
+    assert rho.size == 500
     assert np.isfinite(rho).all()
     complete = np.delete(truth, row, axis=0)
     assert abs(rho.mean() - pearson(complete[:, 0], complete[:, 1])) < PATHFINDER_RHO_TOL
     assert PATHFINDER_RHO_SD[0] < rho.std() < PATHFINDER_RHO_SD[1]
+    vals = bc.trace["posterior"]["vals"]
+    assert vals.sizes["draw"] * vals.sizes["chain"] == 500
+    if marginalise:
+        assert vals.attrs[IMPUTATION_ATTR] == "conditional_draw"
+        stored = bc.trace["constant_data"][INTEGRATED_OUT_MASK]
+        np.testing.assert_array_equal(
+            stored.transpose("point", "feature").to_numpy(), np.isnan(data) * 1
+        )
+    else:
+        assert IMPUTATION_ATTR not in vals.attrs
 
     # The missing value is compared with the least-squares regression of b on a in the
     # complete rows, which is what its posterior mean should be up to the priors. In CI
-    # the estimate was -1.667 against a prediction of -1.709. The tolerance of 0.25 is
-    # 0.4 of the residual sd (0.60) and a seventh of the distance to the marginal mean,
-    # so a fit that ignored a, or used a slope wrong by more than 0.1, fails.
+    # the estimate of the sampled value was -1.667 against a prediction of -1.709. The
+    # tolerance of 0.25 is 0.4 of the residual sd (0.60) and a seventh of the distance
+    # to the marginal mean, so a fit that ignored a, or used a slope wrong by more than
+    # 0.1, fails. (The mean of 500 conditional draws has a Monte Carlo error of 0.03.)
     slope, intercept = np.polyfit(complete[:, 0], complete[:, 1], 1)
     predicted = intercept + slope * truth[row, 0]
     residual_sd = np.std(complete[:, 1] - (intercept + slope * complete[:, 0]), ddof=2)
     est, est_sd = bc.inferred_values()
     assert np.isfinite(est).all()
     assert abs(est[row, 1] - predicted) < 0.25
-    # Its posterior sd should be near the residual sd, 0.60. Pathfinder gave 0.38 in CI:
-    # the approximation is too narrow for this latent value, which is a property of the
-    # method, not something this test hides. The bounds separate a conditional
-    # distribution from a collapsed one and from the marginal sd of b (0.97).
-    assert 0.3 * residual_sd < est_sd[row, 1] < 1.3 * residual_sd
+    # Its posterior sd should be near the residual sd, 0.60. As a parameter of the
+    # Pathfinder approximation it came out at 0.38 in CI: the approximation is too
+    # narrow for a latent value, which is a property of the method, not something this
+    # test hides, and the lower bound for it only excludes a collapsed distribution.
+    # Integrated out, the value is not approximated at all: every draw of the
+    # parameters gets an exact draw from the conditional distribution, whose sd is
+    # sd_b * sqrt(1 - rho^2). With rho within the tolerance above that is within 12 %
+    # of the residual sd, and the sd of 500 draws adds 3 %, so the lower bound can be
+    # 0.75. The upper bounds separate either from the marginal sd of b (0.97).
+    lowest = 0.75 if marginalise else 0.3
+    assert lowest * residual_sd < est_sd[row, 1] < 1.3 * residual_sd
     assert est_sd[row, 1] < 0.85 * np.std(complete[:, 1], ddof=1)
     observed = np.isfinite(data)
     np.testing.assert_allclose(est[observed], data[observed], rtol=1e-10)

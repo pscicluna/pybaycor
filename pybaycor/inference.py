@@ -34,10 +34,14 @@ conditional distribution, so that ``vals`` in the returned posterior holds poste
 draws of every true value whichever method ran (see
 :func:`~pybaycor.model.impute_missing`). It recognises such a model by its constant
 data ``integrated_out``, so a copy of the model, or one transformed with
-``pymc.observe`` or ``pymc.do``, is treated in the same way. ``"pathfinder"`` with such
-a model has not yet run in the project's CI (its environment lacked ``pymc-extras``
-when this was written): if the posterior it returns lacks what the draws need, the
-fit is returned with a warning and ``NaN`` in those entries.
+``pymc.observe`` or ``pymc.do``, is treated in the same way.
+
+``"pathfinder"`` needs one accommodation there. When no value is latent, ``vals`` does
+not depend on any parameter, and the vectorised post-processing of ``pymc-extras``
+(0.15) returns such a variable without its sample dimensions and then fails to build
+the trace. For a model with a variable of that kind the draws are transformed one at a
+time instead (``vectorize_postprocessing=False``, unless the caller sets it), which
+gives the same numbers.
 """
 
 from __future__ import annotations
@@ -51,6 +55,7 @@ from typing import Any, Literal
 import numpy as np
 import pymc as pm
 import xarray as xr
+from pytensor.graph.traversal import ancestors
 
 from .model import (
     _FAILED,
@@ -174,6 +179,18 @@ def _imputation_rng(random_seed: Any) -> np.random.Generator:
     return np.random.default_rng([*seeds, _IMPUTATION_STREAM])
 
 
+def _has_constant_deterministic(model: pm.Model) -> bool:
+    """Whether a deterministic of ``model`` depends on none of its free variables.
+
+    Such is ``vals`` when no value is latent (every missing entry is integrated out).
+    The vectorised post-processing of Pathfinder in ``pymc-extras`` 0.15 gives a
+    variable of this kind no sample dimensions and then cannot build the trace
+    (``ValueError: ... more dims (4) given than existing ones (2)``).
+    """
+    free = set(model.free_RVs)
+    return any(free.isdisjoint(ancestors([var])) for var in model.deterministics)
+
+
 def _impute_after_fit(
     model: pm.Model, idata: xr.DataTree, *, impute: bool, draw: bool, random_seed: Any
 ) -> None:
@@ -195,12 +212,25 @@ def _impute_after_fit(
         has_vals = False
     if not has_vals:
         return
+    if not impute:
+        # Nothing is drawn, so nothing here can be reported as a failed draw: if the
+        # mask cannot be stored the trace is still marked, and says why separately.
+        try:
+            _store_mask(idata, model)
+        except (*_IMPUTATION_ERRORS, KeyError, TypeError) as err:
+            warnings.warn(
+                "The mask of the integrated-out missing values could not be stored in the "
+                f"trace ({type(err).__name__}: {err}). pybaycor.impute_missing will need "
+                "data and info to fill them in.",
+                UserWarning,
+                skip_file_prefixes=(_PACKAGE_DIR,),
+            )
+        if (_model_mask(model) != 0).any():
+            with contextlib.suppress(*_IMPUTATION_ERRORS, KeyError, TypeError):
+                _mark_vals(idata, _NOT_IMPUTED)
+        return
     try:
         _store_mask(idata, model)
-        if not impute:
-            if (_model_mask(model) != 0).any():
-                _mark_vals(idata, _NOT_IMPUTED)
-            return
         _impute(
             idata,
             rng=_imputation_rng(random_seed),
@@ -404,6 +434,8 @@ def _run(
             raise ImportError("method='pathfinder' requires pymc-extras; install pybaycor[extras]")
         import pymc_extras as pmx
 
+        if _has_constant_deterministic(model):
+            kwargs.setdefault("vectorize_postprocessing", False)
         with model:
             idata = pmx.fit(
                 method="pathfinder",

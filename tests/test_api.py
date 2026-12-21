@@ -348,12 +348,28 @@ class TestMapFit:
         assert bc.marginalise_missing is True
         assert "marginalise_missing" not in vars(bc)
         bc.fit(method="map", progressbar=False)
-        # An object pickled before the attribute existed, and one pickled when it was
-        # an ordinary attribute: both follow the model description.
-        old = pickle.loads(pickle.dumps(bc))
-        assert "marginalise_missing" not in vars(old)
+        # An object pickled by pybaycor 0.3. Its model samples every missing value
+        # (the only formulation then), and neither the object nor its ModelInfo has
+        # the attributes that came with the integrated-out formulation: unpickling
+        # restores the instance dictionaries as they were stored, without them.
+        old = BayesianCorrelation(data, marginalise_missing=False)
+        old.fit(method="map", progressbar=False)
+        state = pickle.loads(pickle.dumps(old))
+        for name in ("marginalise_missing", "n_marginalised", "n_patterns"):
+            del vars(state.info)[name]
+        assert "marginalise_missing" not in vars(state)
+        old = pickle.loads(pickle.dumps(state))
+        assert not {"marginalise_missing", "n_marginalised", "n_patterns"} & set(vars(old.info))
+        assert old.info.n_marginalised == 0 and old.info.n_patterns == 0
+        assert "theta_free" in old.model.named_vars
+        # Its trace is read as it is: the missing values were sampled.
+        mean, _ = old.inferred_values()
+        assert np.isfinite(mean).all()
+        assert "integrated_out_values" not in old.trace["posterior"]["vals"].attrs
+        # An object pickled when marginalise_missing was an ordinary attribute of a
+        # development version: the stale value is ignored, the model description rules.
         stale = pickle.loads(pickle.dumps(bc))
-        vars(stale)["marginalise_missing"] = False  # as an earlier version stored it
+        vars(stale)["marginalise_missing"] = False  # as that version stored it
         stale = pickle.loads(pickle.dumps(stale))
         built = []
         original_build_model = correlation_module.build_model
@@ -363,11 +379,15 @@ class TestMapFit:
             return original_build_model(input_data, **kwargs)
 
         monkeypatch.setattr(correlation_module, "build_model", recording_build_model)
-        for restored in (old, stale):
-            assert restored.marginalise_missing is True
+        for restored, expected in ((old, False), (stale, True)):
+            assert restored.marginalise_missing is expected
+            with pytest.raises(AttributeError, match="marginalise_missing is read-only"):
+                restored.marginalise_missing = not expected
             pvalue = restored.null_pvalue(n_sim=1, method="map", progressbar=False, random_seed=3)
             assert 0.0 < pvalue <= 1.0
-        assert built == [True] * 4
+        # The null model and the model of the simulated data keep the formulation of
+        # the restored object.
+        assert built == [False, False, True, True]
 
     @pytest.mark.parametrize("marginalise", [True, False])
     def test_null_pvalue_keeps_the_missing_data_formulation(self, monkeypatch, marginalise):
@@ -424,6 +444,72 @@ class TestMapFit:
         import matplotlib.pyplot as plt
 
         plt.close(bc.plot_data(n_ellipses=0))
+
+    @pytest.mark.parametrize("kind", ["marginal", "marginal-robust", "mixed", "mixed-robust"])
+    def test_map_fit_stores_the_mask_of_integrated_out_entries(self, kind):
+        # find_MAP stores no constant data; fit_model adds the mask, with the
+        # coordinates of the model and the code of its likelihood family.
+        robust = kind.endswith("robust")
+        rng = np.random.default_rng(31)
+        if kind.startswith("marginal"):
+            data = rng.multivariate_normal([1.0, -2.0], [[1.0, 0.7], [0.7, 1.0]], size=25)
+            data[[2, 7, 19], 1] = np.nan
+            data[11, 0] = np.nan
+            sigma = None
+            expected = np.isnan(data)
+            names = ["u", "v"]
+        else:
+            cov = [[1.0, 0.5, 0.3], [0.5, 1.0, 0.4], [0.3, 0.4, 1.0]]
+            data = rng.multivariate_normal([0.0, 1.0, -1.0], cov, size=30)
+            sigma = np.zeros(data.shape)
+            sigma[:8, 0] = 0.3  # the first rows are uncertain: their values are sampled
+            data[5:12, 1] = np.nan  # rows 5 to 7 are uncertain, rows 8 to 11 are exact
+            data[10:14, 2] = np.nan
+            expected = np.isnan(data)
+            expected[:8] = False
+            names = ["u", "v", "w"]
+        bc = BayesianCorrelation(data, sigma=sigma, robust=robust, names=names)
+        assert bc.info.case == ("marginal" if sigma is None else "augmented")
+        assert bc.info.n_marginalised == expected.sum()
+        bc.fit(method="map", progressbar=False)
+        stored = bc.trace["constant_data"]["integrated_out"]
+        assert stored.dims == ("point", "feature")
+        assert stored.dtype.kind == "i"
+        np.testing.assert_array_equal(stored["point"].to_numpy(), np.arange(len(data)))
+        assert list(stored["feature"].to_numpy()) == names
+        np.testing.assert_array_equal(stored.to_numpy(), expected * (2 if robust else 1))
+        vals = bc.trace["posterior"]["vals"]
+        assert vals.attrs["integrated_out_values"] == "conditional_mean"
+        assert list(vals["feature"].to_numpy()) == names
+        point = vals.to_numpy().reshape(data.shape)
+        assert np.isfinite(point).all()
+        fixed = bc.data.is_fixed
+        np.testing.assert_allclose(point[fixed], data[fixed], rtol=1e-10)
+        # The trace alone reproduces the stored means, and leaves them without force.
+        with pytest.warns(UserWarning, match="already holds the means of"):
+            pbc.impute_missing(bc.trace)
+        again = bc.trace.copy(deep=True)
+        pbc.impute_missing(again, draw=False, force=True)
+        np.testing.assert_allclose(
+            again["posterior"]["vals"].to_numpy().reshape(data.shape), point, rtol=1e-12
+        )
+        # The posterior predictive simulation needs nothing more than this fit.
+        ppc = bc.sample_posterior_predictive(draws=20, random_seed=1)
+        rep = ppc["posterior_predictive"]["obs"].to_numpy()[0]
+        missing = np.broadcast_to(np.isnan(data), rep.shape)
+        assert np.isnan(rep[missing]).all() and np.isfinite(rep[~missing]).all()
+        # impute=False: the same mask, the entries empty and marked as such, and no
+        # warning about draws that were never attempted.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            bare, _ = pbc.fit_model(bc.model, method="map", progressbar=False, impute=False)
+        np.testing.assert_array_equal(
+            bare["constant_data"]["integrated_out"].to_numpy(), stored.to_numpy()
+        )
+        vals = bare["posterior"]["vals"]
+        assert vals.attrs["integrated_out_values"] == "not_imputed"
+        empty = np.isnan(vals.to_numpy().reshape(data.shape))
+        np.testing.assert_array_equal(empty, expected)
 
     def test_null_pvalue_does_not_repeat_identifiability_warning(self):
         rng = np.random.default_rng(23)
@@ -755,6 +841,55 @@ class TestImputationAfterFit:
             out = bc.fit(random_seed=1)
         assert bc.fitted
         assert out["posterior"]["vals"].attrs["integrated_out_values"] == "failed"
+
+    def test_impute_false_never_reports_a_failed_draw(self, monkeypatch):
+        # With impute=False nothing is drawn. If the mask cannot be stored, that is
+        # what the warning says, and the trace is marked "not_imputed", not "failed".
+        values = _missing_xy()
+        miss = np.isnan(values)
+        data = CorrelationData(values, names=self.NAMES)
+        model, info = pbc.build_model(data)
+        self._patch_run(monkeypatch, values)
+
+        def failing_store(*args, **kwargs):
+            raise ValueError("cannot add the mask")
+
+        monkeypatch.setattr(pbc.inference, "_store_mask", failing_store)
+        with pytest.warns(UserWarning) as record:
+            idata, _ = pbc.fit_model(model, random_seed=1, impute=False)
+        messages = [str(w.message) for w in record]
+        assert len(messages) == 1
+        assert "could not be stored in the trace (ValueError: cannot add the mask)" in messages[0]
+        assert "could not be drawn" not in messages[0]
+        vals = idata["posterior"]["vals"]
+        assert vals.attrs["integrated_out_values"] == "not_imputed"
+        assert np.isnan(vals.to_numpy()[..., miss]).all()
+        assert "constant_data" not in idata.children
+        # As the message says, the data and the description of the model fill it in.
+        pbc.impute_missing(idata, data, info, random_seed=1)
+        assert idata["posterior"]["vals"].attrs["integrated_out_values"] == "conditional_draw"
+
+    def test_replaced_mask_is_detected_after_the_fit(self, monkeypatch):
+        # The stored mask is a record that pymc.set_data can overwrite. A mask of zeros
+        # on a model that integrates entries out must not pass for "nothing to draw".
+        import pymc as pm
+
+        values = _missing_xy()
+        miss = np.isnan(values)
+        data = CorrelationData(values, names=self.NAMES)
+        model, info = pbc.build_model(data)
+        with model:
+            pm.set_data({"integrated_out": np.zeros(values.shape, dtype="int32")})
+        self._patch_run(monkeypatch, values)
+        with pytest.warns(
+            UserWarning, match="could not be drawn afterwards.*is not that of the model"
+        ):
+            idata, _ = pbc.fit_model(model, random_seed=1)
+        vals = idata["posterior"]["vals"]
+        assert vals.attrs["integrated_out_values"] == "failed"
+        assert np.isnan(vals.to_numpy()[..., miss]).all()
+        pbc.impute_missing(idata, data, info, random_seed=1)
+        assert np.isfinite(idata["posterior"]["vals"].to_numpy()).all()
 
     @pytest.mark.parametrize("error", [KeyError, IndexError, TypeError, AttributeError])
     def test_programming_errors_in_the_imputation_are_not_swallowed(self, monkeypatch, error):

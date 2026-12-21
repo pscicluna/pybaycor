@@ -88,8 +88,43 @@ def fit_augmented(xy):
 
 
 @pytest.fixture(scope="module")
-def fits(fit_observed, fit_latent, fit_augmented):
-    return {"observed": fit_observed, "latent": fit_latent, "augmented": fit_augmented}
+def fit_marginal(xy):
+    """Exact data with missing values, all of which are integrated out of the model."""
+    data = xy.copy()
+    data[[10, 11], 0] = np.nan
+    data[12, 1] = np.nan
+    data[13] = np.nan  # a point without any observation
+    with pytest.warns(UserWarning, match="every variable missing"):
+        bc = BayesianCorrelation(data, robust=True, names=["a", "b"])
+    bc.fit(method="map", progressbar=False)
+    return bc
+
+
+@pytest.fixture(scope="module")
+def fits(fit_observed, fit_latent, fit_augmented, fit_marginal):
+    return {
+        "observed": fit_observed,
+        "latent": fit_latent,
+        "augmented": fit_augmented,
+        "marginal": fit_marginal,
+    }
+
+
+def test_fits_cover_the_integrated_out_formulation(fits):
+    # Missing entries of otherwise exact rows are integrated out of the model: all of
+    # them in the "marginal" fit, those of the exact rows in the "augmented" one (the
+    # mixed case), none where every row is uncertain.
+    expected = {"observed": 0, "latent": 0, "augmented": 2, "marginal": 5}
+    for case, bc in fits.items():
+        assert bc.info.n_marginalised == expected[case], case
+        has_mask = "constant_data" in bc.trace.children
+        assert has_mask is (expected[case] > 0), case
+        if has_mask:
+            # The posterior holds a value for each of them (the simulation does not
+            # use them: it draws new points from the population).
+            vals = bc.trace["posterior"]["vals"]
+            assert vals.attrs["integrated_out_values"] == "conditional_mean"
+            assert np.isfinite(vals.to_numpy()).all()
 
 
 def with_repeated_draws(bc, n_chain=2, n_draw=3):
@@ -102,7 +137,7 @@ def with_repeated_draws(bc, n_chain=2, n_draw=3):
     return out
 
 
-@pytest.mark.parametrize("case", ["observed", "latent", "augmented"])
+@pytest.mark.parametrize("case", ["observed", "latent", "augmented", "marginal"])
 class TestEveryModelCase:
     def test_structure(self, fits, case):
         bc = fits[case]
@@ -169,8 +204,9 @@ class TestEveryModelCase:
     def test_missing_and_censoring_pattern(self, fits, case):
         bc = fits[case]
         d = bc.data
+        censors = case in ("latent", "augmented")
         if case != "observed":  # an "observed" model has neither, by definition
-            assert d.n_missing > 0 and d.n_censored > 0
+            assert d.n_missing > 0 and (d.n_censored > 0) is censors
         ppc = bc.sample_posterior_predictive(draws=40, random_seed=2)
         rep = ppc["posterior_predictive"]["obs"].values[0]
         censored = ppc["censoring"]["predictive"].values[0]
@@ -179,7 +215,7 @@ class TestEveryModelCase:
         assert np.isfinite(rep[~missing]).all()
         # Only entries with a known limit can be censored again...
         assert not censored[:, ~d.is_censored].any()
-        if case != "observed":
+        if censors:
             # ...and with 40 replicates some are, and some are detections.
             assert censored.any() and not censored[:, d.is_censored].all()
         # ...they are then recorded as the input records its own censored entries...
