@@ -185,6 +185,19 @@ def test_non_finite_parameters_are_rejected(which, bad):
         simulate_values(d, mu, np.random.default_rng(0), **kwargs)
 
 
+def test_negative_stds_are_rejected():
+    # A negative standard deviation gives the same Normal draws as its absolute value,
+    # so it would pass unnoticed; it is always a mistake of the caller.
+    d = mixed_data()
+    rng = np.random.default_rng(0)
+    with pytest.raises(ValueError, match="stds must not be negative"):
+        simulate_values(d, np.zeros(3), rng, stds=[1.0, -0.5, 1.0])
+    assert rng.integers(2**31) == np.random.default_rng(0).integers(2**31)
+    # Zero is a valid (degenerate) population.
+    sim = simulate_values(d, np.zeros(3), rng, stds=[1.0, 0.0, 1.0])
+    assert np.isfinite(sim).all()
+
+
 @pytest.mark.parametrize("bad", [np.nan, np.inf, 0.0, -2.0, np.array([3.0, 4.0])])
 @pytest.mark.parametrize("scale", ["stds", "cov"])
 def test_invalid_nu_is_rejected(scale, bad):

@@ -82,8 +82,9 @@ def simulate_values(
     ------
     ValueError
         If not exactly one of ``stds`` and ``cov`` is given; if ``mu``, ``stds`` or
-        ``cov`` has the wrong shape or a non-finite entry; or if ``nu`` is not a finite
-        positive number. The parameters are checked before any random number is drawn.
+        ``cov`` has the wrong shape or a non-finite entry; if ``stds`` has a negative
+        entry; or if ``nu`` is not a finite positive number. The parameters are
+        checked before any random number is drawn.
 
     Notes
     -----
@@ -124,6 +125,8 @@ def simulate_values(
             raise ValueError(f"stds must have shape ({k},); got {stds.shape}")
         if not np.isfinite(stds).all():
             raise ValueError("stds must be finite")
+        if (stds < 0).any():
+            raise ValueError("stds must not be negative")
         true = rng.normal(size=(n, k)) * stds + mu
     else:
         cov = np.asarray(cov, dtype=float)
