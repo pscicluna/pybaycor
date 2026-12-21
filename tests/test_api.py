@@ -365,8 +365,8 @@ class TestMapFit:
         assert df.loc["a~b", "sd"] == 0.0
         assert df.loc["a~b", "mean"] == pytest.approx(map_observed.correlation()[0])
         assert np.isnan(df.loc["a~b", "bf10"])  # degenerate single draw
-        assert not df.loc["a~b", "bf10_is_lower_bound"]
-        assert np.isnan(df.loc["a~b", "bf10_extrapolated"])
+        assert np.isnan(df.loc["a~b", "bf10_lower"])
+        assert np.isnan(df.loc["a~b", "log10_bf10_extrapolated"])
         df2 = map_observed.correlation_summary(names=["u", "v"], ci_kind="eti", ci_prob=0.94)
         assert list(df2.index) == ["u~v"]
         assert "eti_3%" in df2.columns
@@ -378,7 +378,7 @@ class TestMapFit:
         assert np.isnan(map_observed.bayes_factor())
         assert np.isnan(map_observed.bayes_factor(method="kde"))
         res = map_observed.bayes_factor(details=True)
-        assert np.isnan(res.bf10) and not res.is_lower_bound
+        assert all(np.isnan(v) for v in res)
         with pytest.raises(ValueError, match="method must be"):
             map_observed.bayes_factor(method="bogus")
 

@@ -453,13 +453,14 @@ class BayesianCorrelation:
         probability of a positive correlation and the Savage-Dickey Bayes factor
         against zero correlation. ``rope=0.1`` adds the posterior probability that
         the correlation is larger in size than 0.1, and ``bf_method="kde"`` selects
-        the density estimator of pybaycor 0.3 for the Bayes factor. Where the column
-        ``bf10_is_lower_bound`` is true, ``bf10`` is a lower bound: the draws do not
-        reach the null value, so they show that the Bayes factor is at least that
-        large, not how large it is. ``bf10_extrapolated`` is a point value for ranking
-        pairs: equal to ``bf10`` in rows that are not flagged, and an
-        order-of-magnitude extrapolation that overstates the evidence in rows that
-        are. Quote ``bf10``.
+        the density estimator of pybaycor 0.3 for the Bayes factor. The column
+        ``bf10`` is an estimate of the Bayes factor, and ``nan`` where the draws do not
+        reach the null value. In those rows ``bf10_lower`` is a lower bound instead:
+        the draws show that the Bayes factor is at least that large, not how large it
+        is. ``log10_bf10_extrapolated`` is a point value for ranking pairs, as a
+        base-10 logarithm: of ``bf10`` where that is an estimate, and of an
+        order-of-magnitude extrapolation that overstates the evidence elsewhere.
+        Quote ``bf10``, or ``bf10_lower`` as "at least".
         """
         idata = self._require_fit()
         kwargs.setdefault("eta", float(self.info.priors["eta"]))
@@ -483,13 +484,15 @@ class BayesianCorrelation:
 
         ``method`` selects the estimator of the posterior density, see
         :func:`pybaycor.stats.bayes_factor`. With the default, ``"fisher"``, the value
-        is a **lower bound** on the Bayes factor when too few draws lie around
-        ``ref_val`` to estimate the posterior density there, which is the case for
-        every clearly detected correlation. ``details=True`` returns a
-        :class:`~pybaycor.stats.BayesFactorDetails` that says whether it is
-        (``is_lower_bound``) and carries an extrapolated point value, an order of
-        magnitude at best. The number of draws is the effective sample size of the
-        coefficient, as in :meth:`correlation_summary`.
+        is ``nan``, with a warning, when too few draws lie around ``ref_val`` to
+        estimate the posterior density there, which is the case for every clearly
+        detected correlation. The draws then support only a **lower bound** on the
+        Bayes factor. ``details=True`` returns a
+        :class:`~pybaycor.stats.BayesFactorDetails` with the estimate (``bf10``), the
+        lower bound (``bf10_lower``; one of the two is ``nan``) and the logarithm of an
+        extrapolated point value, an order of magnitude at best. The number of draws
+        is the effective sample size of the coefficient, as in
+        :meth:`correlation_summary`.
         """
         idata = self._require_fit()
         return bayes_factor(

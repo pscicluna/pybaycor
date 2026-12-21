@@ -70,8 +70,8 @@ bc.correlation_summary()  # per pair: mean, median, sd, interval, P(rho>0), BF10
 bc.correlation(0, 1)  # posterior samples of one coefficient
 bc.correlation_summary(rope=0.1)  # adds P(|rho| > 0.1), the threshold being your choice
 bc.prob_outside_rope(0, 1, rope=0.1)  # the same probability for one pair
-bc.bayes_factor(0, 1)  # Savage-Dickey BF10 against rho = 0
-bc.bayes_factor(0, 1, details=True)  # with the lower-bound flag and the extrapolated value
+bc.bayes_factor(0, 1)  # Savage-Dickey BF10 against rho = 0 (nan where only a bound exists)
+bc.bayes_factor(0, 1, details=True)  # estimate, lower bound and log10 extrapolated value
 bc.inferred_values()  # posterior mean and sd of the true values
 bc.null_pvalue(0, 1, n_sim=100)  # parametric-bootstrap p-value (slow)
 bc.sample_posterior_predictive()  # replicated data sets, see below
@@ -84,24 +84,36 @@ you consider negligible, and has no default threshold; `bf10` compares the model
 one in which the correlation is exactly zero, and depends directly on the prior
 (`eta` and the number of variables).
 
-The Bayes factor is estimated on the Fisher z scale since 0.4.0. Where too few
-posterior draws lie near zero to estimate the density there, which is the case for
-any strongly detected correlation, `bf10` is a **lower bound** and the column
-`bf10_is_lower_bound` is `True`: read "at least this". The bound is limited by the
-number of draws (a few tens to a few hundred for 4000), so it does not rank strong
-correlations.
+The Bayes factor is estimated on the Fisher z scale since 0.4.0, and takes three
+columns:
 
-The column `bf10_extrapolated` is there for ranking. In a row that is not flagged it
-equals `bf10`. In a flagged row it continues the posterior beyond its draws with a
-Normal tail on the Fisher scale: an order-of-magnitude figure that overstates the
-evidence for realistic posteriors, by about a factor of 2 with zero four standard
-deviations from the posterior, 5 to 10 at six, two orders of magnitude at seven and
-more beyond. It is `nan` in a flagged row where nothing can be extrapolated (fewer
-than 400 draws or a second mode beyond zero, and no draw near zero). **Quote `bf10`
-as "at least"; use `bf10_extrapolated` to order strong correlations.**
+| Column | Holds | Where |
+| --- | --- | --- |
+| `bf10` | an estimate of the Bayes factor | rows with enough draws near zero; `nan` elsewhere |
+| `bf10_lower` | a lower bound on it: read "at least this" | the other rows; `nan` where `bf10` is an estimate |
+| `log10_bf10_extrapolated` | $\log_{10}$ of a point value, for ranking | every row (`nan` if nothing can be extrapolated) |
+
+Where too few posterior draws lie near zero to estimate the density there, which is
+the case for any strongly detected correlation, there is no estimate: `bf10` is `nan`
+and `bf10_lower` gives the largest Bayes factor that the draws support. The bound is
+limited by the number of draws (10 to 100 for 4000), so it does not rank strong
+correlations. A row never has both an estimate and a bound.
+
+The column `log10_bf10_extrapolated` is there for ranking. In a row with an estimate
+it is `log10(bf10)`. In a row with a bound it continues the posterior beyond its
+draws with a Normal tail on the Fisher scale: an order-of-magnitude figure that
+overstates the evidence for realistic posteriors, by about 0.2 dex with zero four
+standard deviations from the posterior, 1 dex at six, 2 dex at seven and more beyond,
+and that scatters by 0.7 to 1.2 dex between runs of 400 to 1000 draws. It is `nan`
+where nothing can be extrapolated (fewer than 400 draws or a second mode beyond zero,
+and no draw near zero). **Quote `bf10`, or `bf10_lower` as "at least"; use
+`log10_bf10_extrapolated` to order strong correlations.**
+
 `bc.bayes_factor(0, 1, details=True)` returns the same three values for one pair; see
-[the model page](model.md). `bc.bayes_factor(0, 1, method="kde")` and
-`bc.correlation_summary(bf_method="kde")` give the estimator of earlier versions.
+[the model page](model.md). Without `details` it returns the estimate, and `nan`
+with a warning that states the lower bound where there is no estimate.
+`bc.bayes_factor(0, 1, method="kde")` and `bc.correlation_summary(bf_method="kde")`
+give the estimator of earlier versions.
 
 `correlation_summary()` has one row per pair, indexed by `"name_i~name_j"`. Its
 interval follows ArviZ's defaults (`rcParams["stats.ci_prob"]` and

@@ -58,10 +58,11 @@ def test_smoke_nuts_fit(smoke_fit):
     assert 0 < sd < 0.3
     assert lo < mean < hi
     assert smoke_fit.correlation().shape == (100,)
-    # 100 draws do not reach zero: the default is a lower bound, and a weak one.
+    # 100 draws do not reach zero: no estimate, and a lower bound that is a weak one.
     bf = smoke_fit.bayes_factor(details=True)
-    assert bf.is_lower_bound and 0.1 < bf.bf10 < 100
-    assert smoke_fit.bayes_factor() == bf.bf10
+    assert np.isnan(bf.bf10) and 0.1 < bf.bf10_lower < 100
+    with pytest.warns(UserWarning, match="at least"):
+        assert np.isnan(smoke_fit.bayes_factor())
     assert smoke_fit.bayes_factor(method="kde") > 1
     summary = smoke_fit.summarise(printout=False)
     assert "chol_corr[a, b]" in summary.index
@@ -107,10 +108,10 @@ def test_exact_recovery(exact_fit):
     assert 0.02 < sd < 0.15
     df = exact_fit.correlation_summary()
     assert df.loc["a~b", "prob_positive"] == 1.0
-    # No draw is near zero: the Bayes factor is a lower bound, limited by the number
-    # of draws.
-    assert df.loc["a~b", "bf10_is_lower_bound"]
-    assert 2 < df.loc["a~b", "bf10"] < 300
+    # No draw is near zero: there is no estimate of the Bayes factor, only a lower
+    # bound, limited by the number of draws.
+    assert np.isnan(df.loc["a~b", "bf10"])
+    assert 2 < df.loc["a~b", "bf10_lower"] < 300
     # mu and chol_stds come back in data units.
     post = exact_fit.trace["posterior"]
     mu = post["mu"].mean(("chain", "draw")).values
@@ -591,30 +592,33 @@ def test_significance_measures_on_a_strong_correlation(exact_fit):
     # of the posterior, where no draws fall.
     s = exact_fit.correlation()
     assert np.abs(s).min() > 0.1
-    fisher = exact_fit.bayes_factor()
-    assert fisher == exact_fit.bayes_factor(method="fisher")
+    # There is no estimate: the plain value is nan, and says why.
+    for kwargs in ({}, {"method": "fisher"}):
+        with pytest.warns(UserWarning, match="at least"):
+            assert np.isnan(exact_fit.bayes_factor(**kwargs))
     # The draws show that the Bayes factor is at least a few tens: a lower bound, which
     # the true value (about 1e7 for this posterior) exceeds by orders of magnitude.
     res = exact_fit.bayes_factor(details=True)
-    assert res.bf10 == fisher and res.is_lower_bound and res.n_local < 1.0
+    assert np.isnan(res.bf10) and res.n_local < 1.0
+    fisher = res.bf10_lower
     assert 2 < fisher < 300
     # The extrapolation is the order of magnitude, and errs upwards for real posteriors.
-    assert np.isfinite(res.extrapolated) and res.extrapolated > 1e4
+    assert np.isfinite(res.log10_bf10_extrapolated) and res.log10_bf10_extrapolated > 4
     old = exact_fit.bayes_factor(method="kde")
     assert old > 1e4 or np.isinf(old)
-    assert not exact_fit.bayes_factor(method="kde", details=True).is_lower_bound
+    assert np.isnan(exact_fit.bayes_factor(method="kde", details=True).bf10_lower)
     assert exact_fit.prob_outside_rope(rope=0.3) > 0.98
     assert exact_fit.prob_outside_rope(rope=0.3) == np.mean(np.abs(s) > 0.3)
     assert exact_fit.prob_outside_rope(rope=0.3, ref_val=0.7) < 0.5
     df = exact_fit.correlation_summary(rope=0.3)
     assert df.loc["a~b", "prob_outside_rope"] == exact_fit.prob_outside_rope(rope=0.3)
-    assert df.loc["a~b", "bf10"] == pytest.approx(fisher)
-    assert df.loc["a~b", "bf10_is_lower_bound"]
-    assert df.loc["a~b", "bf10_extrapolated"] == pytest.approx(res.extrapolated)
+    assert np.isnan(df.loc["a~b", "bf10"])
+    assert df.loc["a~b", "bf10_lower"] == pytest.approx(fisher)
+    assert df.loc["a~b", "log10_bf10_extrapolated"] == pytest.approx(res.log10_bf10_extrapolated)
     old_df = exact_fit.correlation_summary(bf_method="kde")
     assert old_df.loc["a~b", "bf10"] == pytest.approx(old)
-    assert not old_df.loc["a~b", "bf10_is_lower_bound"]
-    assert old_df.loc["a~b", "bf10_extrapolated"] == pytest.approx(old)
+    assert np.isnan(old_df.loc["a~b", "bf10_lower"])
+    assert old_df.loc["a~b", "log10_bf10_extrapolated"] == pytest.approx(np.log10(old))
 
 
 @slow
@@ -624,14 +628,15 @@ def test_bayes_factor_estimators_agree_on_a_weak_correlation():
     data = make_gaussian_data(40, 0.25, seed=3)
     bc = fit_nuts(BayesianCorrelation(data, names=["a", "b"]), seed=3, draws=1500, tune=600)
     res, old = bc.bayes_factor(details=True), bc.bayes_factor(method="kde")
-    assert old > 0 and np.isfinite(res.bf10)
-    if res.is_lower_bound:
+    assert old > 0
+    if np.isnan(res.bf10):
         # Zero ended up beyond the draws of this fit after all. Then only the bound can
         # be compared: it must not claim more than the kernel estimate, within its noise.
-        assert res.bf10 < 2.0 * old
+        assert res.bf10_lower < 2.0 * old
     else:
         assert res.bf10 == pytest.approx(old, rel=0.25)
-        assert res.extrapolated == res.bf10
+        assert np.isnan(res.bf10_lower)
+        assert res.log10_bf10_extrapolated == pytest.approx(np.log10(res.bf10))
 
 
 @slow

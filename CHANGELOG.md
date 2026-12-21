@@ -54,31 +54,39 @@ All notable changes to pybaycor are documented here. The format follows
     of `z` is used. Values change by a few per cent for posteriors of moderate width,
     and by a factor of two or more for wide posteriors with the null value close to
     -1 or 1, where the old estimate was biased by the boundary.
-  - **Where too few draws lie near the null value, `bf10` is now a lower bound** and
-    not an estimate: the largest Bayes factor that the draws support. The new column
-    `bf10_is_lower_bound` of `correlation_summary()` flags it. Old values there were
-    dominated by noise, often `inf`; the new ones are finite and limited by the number
-    of draws, to a few tens or hundreds for 4000 draws. Every strongly detected
-    correlation is in this case.
-  - The new column `bf10_extrapolated` of `correlation_summary()` is a point value
-    for ranking pairs: equal to `bf10` where that is an estimate, an extrapolation
-    with a Normal tail on the Fisher scale where it is a bound, and `nan` where
-    nothing can be extrapolated. It overstates the evidence for realistic posteriors
-    (by about a factor of 2 at four standard deviations, 5 to 10 at six, two orders
-    of magnitude at seven and more beyond). Quote `bf10`.
-  - `bayes_factor(..., details=True)` returns the value, the flag, an extrapolated
-    value (a Normal tail on the Fisher scale) and the number of draws around the null
-    value. The extrapolated value is an order of magnitude at best and overstates the
-    evidence for real posteriors; see the model page.
+  - **Where too few draws lie near the null value, `bf10` is now `nan`**, and the new
+    column `bf10_lower` of `correlation_summary()` gives a lower bound instead: the
+    largest Bayes factor that the draws support. `bf10_lower` is `nan` in the rows
+    where `bf10` is an estimate, so no row has both. Old values of `bf10` there were
+    dominated by noise, often `inf`; the bounds are finite and limited by the number
+    of draws, to a few tens for 4000 draws. Every strongly detected correlation is in
+    this case.
+  - The new column `log10_bf10_extrapolated` of `correlation_summary()` is the
+    base-10 logarithm of a point value for ranking pairs: of `bf10` where that is an
+    estimate, of an extrapolation with a Normal tail on the Fisher scale where there
+    is only a bound, and `nan` where nothing can be extrapolated. It overstates the
+    evidence for realistic posteriors (by about 0.2 dex at four standard deviations,
+    1 at six, 2 at seven and more beyond). Quote `bf10`, or `bf10_lower` as "at
+    least".
+  - `bayes_factor()` and `BayesianCorrelation.bayes_factor()` return the estimate,
+    and **`nan` with a `UserWarning` that states the lower bound where there is no
+    estimate**: a bound is never returned as a bare number. With `details=True` they
+    return the estimate, the lower bound, the logarithm of the extrapolated value and
+    the number of draws around the null value, without the warning. The extrapolated
+    value is an order of magnitude at best and overstates the evidence for real
+    posteriors; see the model page.
   - `bayes_factor(..., ess=...)` takes the effective sample size, which
     `correlation_summary()` and `BayesianCorrelation.bayes_factor()` supply from
-    ArviZ, so that autocorrelated chains give a weaker bound.
+    ArviZ, so that autocorrelated chains give a weaker bound. Without it the draws
+    are counted as independent and the bound is not guaranteed for autocorrelated
+    draws. `bayes_factor()` warns when the effective sample size is too small for an
+    estimate at any null value.
   - `bayes_factor(..., method="kde")`, `BayesianCorrelation.bayes_factor(method="kde")`
     and `correlation_summary(bf_method="kde")` give the previous estimator.
 - `bayes_factor` raises `ValueError` for a `ref_val` outside `(-1, 1)`; it used to
   return 0, `nan` or `inf` depending on the samples. It also raises `ValueError` for
-  samples that contain `nan`, and returns `nan` for samples that are all equal,
-  whichever the method.
+  samples that contain `nan` and for an `ess` that is not a positive finite number,
+  and returns `nan` for samples that are all equal, whichever the method.
 
 
 ## [0.3.2] - 2026-12-20

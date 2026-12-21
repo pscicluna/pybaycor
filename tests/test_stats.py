@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import arviz as az
 import numpy as np
 import pandas as pd
@@ -12,7 +14,10 @@ from scipy.integrate import quad
 
 from pybaycor.stats import (
     BayesFactorDetails,
+    _density_bound,
     _fisher_density,
+    _kernel_density,
+    _local_bound,
     bayes_factor,
     correlation_samples,
     correlation_summary,
@@ -61,9 +66,10 @@ class TestLKJMarginal:
 # ----------------------------------------------------------------- Bayes factor
 class TestBayesFactor:
     def test_far_from_zero_is_large(self, rng):
+        # No draw is near zero: there is no estimate, and the lower bound is large.
         samples = rng.normal(0.8, 0.03, size=4000)
-        bf = bayes_factor(samples, eta=2.0, n_dim=2)
-        assert bf > 100 or np.isinf(bf)
+        res = bayes_factor(samples, eta=2.0, n_dim=2, details=True)
+        assert np.isnan(res.bf10) and res.bf10_lower > 100
 
     def test_prior_like_posterior_is_near_one(self, rng):
         # Samples drawn from the prior itself give BF ~ 1 (up to KDE error).
@@ -96,8 +102,8 @@ class TestBayesFactor:
     def test_ref_val(self, rng):
         samples = rng.normal(0.5, 0.05, size=4000)
         assert bayes_factor(samples, eta=2.0, n_dim=2, ref_val=0.5) < 1.0
-        far = bayes_factor(samples, eta=2.0, n_dim=2, ref_val=0.0)
-        assert far > 10 or np.isinf(far)
+        far = bayes_factor(samples, eta=2.0, n_dim=2, ref_val=0.0, details=True)
+        assert np.isnan(far.bf10) and far.bf10_lower > 10
 
     def test_accepts_2d_input(self, rng):
         samples = rng.normal(0.5, 0.05, size=(4, 1000))
@@ -107,13 +113,16 @@ class TestBayesFactor:
     def test_methods_share_the_basic_behaviour(self, rng, method):
         kw = {"eta": 2.0, "n_dim": 2, "method": method}
         assert bayes_factor(rng.normal(0.0, 0.05, size=4000), **kw) < 0.2
-        assert bayes_factor(rng.normal(0.8, 0.03, size=4000), **kw) > 100
+        assert 1.5 < bayes_factor(rng.normal(0.125, 0.05, size=4000), **kw) < 6  # true: 3.4
+        far = bayes_factor(rng.normal(0.8, 0.03, size=4000), details=True, **kw)
+        assert (far.bf10 if method == "kde" else far.bf10_lower) > 100
         assert np.isnan(bayes_factor(rng.normal(size=9), **kw))
         assert np.isnan(bayes_factor(np.full(50, 0.3), **kw))
 
     def test_fisher_is_the_default(self, rng):
-        samples = np.tanh(rng.normal(0.45, 0.15, size=4000))
+        samples = np.tanh(rng.normal(0.3, 0.15, size=4000))
         default = bayes_factor(samples, eta=2.0, n_dim=2)
+        assert np.isfinite(default)
         assert default == bayes_factor(samples, eta=2.0, n_dim=2, method="fisher")
         assert default != bayes_factor(samples, eta=2.0, n_dim=2, method="kde")
 
@@ -125,35 +134,92 @@ class TestBayesFactor:
             with pytest.raises(ValueError, match="ref_val must lie inside"):
                 bayes_factor(samples, eta=2.0, n_dim=2, ref_val=ref)
 
+    @pytest.mark.parametrize("ess", [np.nan, 0.0, -3.0, np.inf, True, "40"])
+    @pytest.mark.parametrize("method", ["fisher", "kde"])
+    def test_invalid_ess_raises(self, rng, ess, method):
+        # It used to fail with "cannot convert float NaN to integer", or to count a
+        # zero or negative value as a single draw.
+        samples = rng.normal(0.0, 0.1, size=100)
+        with pytest.raises(ValueError, match="ess must be a positive"):
+            bayes_factor(samples, eta=2.0, n_dim=2, ess=ess, method=method)
+
     def test_numerically_zero_density(self, rng):
         # Zero is hundreds of standard deviations from the draws. The kernel estimate
         # on rho is numerically zero and gives an infinite Bayes factor; the default
-        # gives the finite lower bound that 2000 draws can show, and says it is one.
+        # gives no estimate, the finite lower bound that 2000 draws can show, and an
+        # extrapolated value that is finite because it is a logarithm (the value
+        # itself, 10 to the power of some twenty thousand, is not a float).
         samples = np.tanh(rng.normal(3.0, 0.01, size=2000))
         assert bayes_factor(samples, eta=2.0, n_dim=2, method="kde") == np.inf
+        old = bayes_factor(samples, eta=2.0, n_dim=2, method="kde", details=True)
+        assert old.bf10 == np.inf and old.log10_bf10_extrapolated == np.inf
         res = bayes_factor(samples, eta=2.0, n_dim=2, details=True)
-        assert res.is_lower_bound
-        assert 100 < res.bf10 < 1000
-        assert res.extrapolated == np.inf
-        assert bayes_factor(samples, eta=2.0, n_dim=2) == res.bf10
+        assert np.isnan(res.bf10)
+        assert 100 < res.bf10_lower < 1000
+        assert np.isfinite(res.log10_bf10_extrapolated)
+        assert res.log10_bf10_extrapolated > 1e4
 
     def test_details(self, rng):
         bulk = bayes_factor(rng.normal(0.1, 0.1, size=2000), eta=2.0, n_dim=2, details=True)
         assert isinstance(bulk, BayesFactorDetails)
-        assert not bulk.is_lower_bound
-        assert bulk.extrapolated == bulk.bf10
+        assert bulk._fields == ("bf10", "bf10_lower", "log10_bf10_extrapolated", "n_local")
+        assert all(type(v) is float for v in bulk)
+        assert np.isfinite(bulk.bf10) and np.isnan(bulk.bf10_lower)
+        assert bulk.log10_bf10_extrapolated == pytest.approx(np.log10(bulk.bf10), abs=1e-12)
         assert bulk.n_local > 100
         tail = bayes_factor(rng.normal(0.7, 0.05, size=2000), eta=2.0, n_dim=2, details=True)
-        assert tail.is_lower_bound and tail.n_local < 1.0
-        assert tail.extrapolated > 100 * tail.bf10
+        assert np.isnan(tail.bf10) and np.isfinite(tail.bf10_lower) and tail.n_local < 1.0
+        assert tail.log10_bf10_extrapolated > np.log10(tail.bf10_lower) + 2
         for method in ("fisher", "kde"):
             few = bayes_factor(rng.normal(size=9), eta=2.0, n_dim=2, details=True, method=method)
-            assert np.isnan(few.bf10) and np.isnan(few.extrapolated) and not few.is_lower_bound
+            assert all(np.isnan(v) for v in few)
         old = bayes_factor(
             rng.normal(0.7, 0.05, 2000), eta=2.0, n_dim=2, method="kde", details=True
         )
-        assert not old.is_lower_bound  # the kernel estimate on rho never marks a bound
-        assert old.extrapolated == old.bf10 and np.isnan(old.n_local)
+        # The kernel estimate on rho never gives a bound, whatever it returns.
+        assert np.isnan(old.bf10_lower) and np.isnan(old.n_local)
+        assert old.log10_bf10_extrapolated == pytest.approx(np.log10(old.bf10))
+
+    def test_plain_value_is_never_a_bound(self, rng):
+        # Without details the return value is the estimate. Where the draws support
+        # only a lower bound it is nan, and a warning gives the bound: a bound returned
+        # as a bare number would be read as an estimate.
+        samples = rng.normal(0.7, 0.05, size=2000)
+        res = bayes_factor(samples, eta=2.0, n_dim=2, details=True)
+        with pytest.warns(UserWarning, match=r"at least .* details=True") as record:
+            plain = bayes_factor(samples, eta=2.0, n_dim=2)
+        assert np.isnan(plain)
+        assert f"{res.bf10_lower:.3g}" in str(record[0].message)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            # No warning with details, where an estimate exists, or for the old estimator.
+            bayes_factor(samples, eta=2.0, n_dim=2, details=True)
+            assert bayes_factor(samples, eta=2.0, n_dim=2, ref_val=0.7) < 1
+            assert bayes_factor(samples, eta=2.0, n_dim=2, method="kde") > 1e6
+            assert np.isnan(bayes_factor(samples[:9], eta=2.0, n_dim=2))
+
+    def test_estimate_and_bound_are_never_both_given(self, rng):
+        # Moving the null value from the mode into the tail: first estimates, then
+        # bounds, and at every null value exactly one of the two. The bound just beyond
+        # the switch is smaller than the estimate just before it (it is a different
+        # quantity), which the single column of the first version showed as a Bayes
+        # factor that fell as the null value receded.
+        samples = np.tanh(rng.normal(0.5, 0.15, size=4000))
+        refs = np.tanh(np.linspace(0.5, -0.3, 161))
+        res = [bayes_factor(samples, eta=2.0, n_dim=2, ref_val=r, details=True) for r in refs]
+        est = np.array([r.bf10 for r in res])
+        low = np.array([r.bf10_lower for r in res])
+        assert np.all(np.isfinite(est) != np.isfinite(low))
+        first = int(np.isnan(est).argmax())
+        assert 0 < first < refs.size - 1
+        assert np.isfinite(est[:first]).all() and np.isnan(est[first:]).all()
+        assert 0.2 * est[first - 1] < low[first] < est[first - 1]
+        # The extrapolated column has a value throughout and does not step down there.
+        ext = np.array([r.log10_bf10_extrapolated for r in res])
+        assert np.all(np.isfinite(ext))
+        np.testing.assert_allclose(ext[:first], np.log10(est[:first]), atol=1e-12)
+        assert np.all(ext[first:] >= np.log10(low[first:]) - 1e-12)
+        assert ext[first] > ext[first - 1] - 0.3
 
 
 # ------------------------------------------------- density on the Fisher z scale
@@ -236,6 +302,19 @@ def _ar1_z(mean, sd, phi):
     return sampler, _normal_z(mean, sd)[1]
 
 
+def _density(samples, ref_val, ess=None):
+    """Density at ``ref_val`` as the Fisher estimator gives it, not in logarithms.
+
+    Returns the estimate, or the upper bound where there is no estimate; whether it is
+    a bound; the extrapolated density; and the effective number of draws there.
+    """
+    log_dens, log_bound, log_ext, n_local = _fisher_density(samples, ref_val, ess)
+    is_bound = bool(np.isnan(log_dens) and not np.isnan(log_bound))
+    assert np.isnan(n_local) or (np.isnan(log_dens) != np.isnan(log_bound))
+    value = log_bound if is_bound else log_dens
+    return float(np.exp(value)), is_bound, float(np.exp(log_ext)), n_local
+
+
 def _log10_errors(case, ref_val, n_draws=4000, n_rep=12, seed=11, ess=None):
     """Errors of the estimates of the density over independent samples, in dex.
 
@@ -250,7 +329,7 @@ def _log10_errors(case, ref_val, n_draws=4000, n_rep=12, seed=11, ess=None):
     is_bound = np.empty(n_rep, dtype=bool)
     for k in range(n_rep):
         samples = sampler(rng, n_draws)
-        dens, is_bound[k], extrapolated, _ = _fisher_density(samples, ref_val, ess)
+        dens, is_bound[k], extrapolated, _ = _density(samples, ref_val, ess)
         with np.errstate(divide="ignore"):
             out[k] = np.log10(
                 np.array([_kde_density(samples, ref_val), dens, extrapolated]) / truth
@@ -305,27 +384,27 @@ class TestFisherDensity:
         assert np.median(kde) > 1.4
 
     def test_estimate_passes_into_a_bound_without_a_large_step(self, rng):
-        # Moving the null value from the bulk into the tail: the reported density
-        # steps up by the safety factor of the bound where it stops being an estimate
-        # (less than 0.6 dex), and nowhere else by more.
+        # Moving the null value from the bulk into the tail: the density steps up by
+        # the safety factor of the bound where it stops being an estimate (by a factor
+        # of about two; less than ten), and nowhere else by more.
         samples = np.tanh(rng.normal(0.5, 0.15, size=4000))
         refs = np.tanh(np.linspace(0.5, -0.3, 161))
-        res = [_fisher_density(samples, r) for r in refs]
+        res = [_density(samples, r) for r in refs]
         logd = np.log10([r[0] for r in res])
         is_bound = np.array([r[1] for r in res])
         first = int(is_bound.argmax())
         assert 0 < first < refs.size - 1
         assert not is_bound[:first].any() and is_bound[first:].all()
         assert np.all(np.isfinite(logd))
-        assert np.abs(np.diff(logd)).max() < 0.6
-        assert 0.0 < logd[first] - logd[first - 1] < 0.6
+        assert np.abs(np.diff(logd)).max() < 1.0
+        assert 0.0 < logd[first] - logd[first - 1] < 1.0
         assert logd[-1] < logd[first] - 0.5  # the bound falls as the null value recedes
 
     def test_mirror_symmetry(self, rng):
         samples = np.tanh(rng.normal(0.7, 0.15, size=3000))
         for ref in (0.0, 0.2, 0.6):
-            mirrored = _fisher_density(-samples, -ref)
-            direct = _fisher_density(samples, ref)
+            mirrored = _density(-samples, -ref)
+            direct = _density(samples, ref)
             assert mirrored[1] == direct[1]
             np.testing.assert_allclose(mirrored[0], direct[0], rtol=1e-9)
             np.testing.assert_allclose(mirrored[2], direct[2], rtol=1e-9)
@@ -345,43 +424,45 @@ class TestFisherDensity:
         # density there is the density of the unclipped Normal, within 15%.
         samples = np.clip(rng.normal(0.9, 0.1, size=4000), -1.0, 1.0)
         assert np.mean(samples == 1.0) > 0.1
-        dens, is_bound, _, _ = _fisher_density(samples, 0.9)
+        dens, is_bound, _, _ = _density(samples, 0.9)
         assert not is_bound
         assert dens == pytest.approx(sps.norm(0.9, 0.1).pdf(0.9), rel=0.15)
 
 
 # Null values that the draws do not reach, at 4000 draws. ``max_slack`` is how far above
 # the true density the bound may lie, in dex: the price of assuming nothing but
-# monotonicity. Far into a tail it is most of the distance to the truth.
+# monotonicity. Far into a tail it is most of the distance to the truth. The limits are
+# the largest values seen, rounded up by 0.3 to 0.6 dex: they say how loose the bound
+# is in each case without depending on the exact draws.
 _UNSUPPORTED = [
-    pytest.param(_normal_z(0.525, 0.15), 0.0, 1.1, id="normal-z-3.5sd"),
-    pytest.param(_normal_z(0.60, 0.15), 0.0, 1.7, id="normal-z-4sd"),
-    pytest.param(_normal_z(0.90, 0.15), 0.0, 5.6, id="normal-z-6sd"),
-    pytest.param(_normal_z(1.2, 0.15), 0.5, 2.2, id="normal-z-nonzero-ref"),
-    pytest.param(_jeffreys(20, 0.7), 0.0, 0.9, id="jeffreys-n20-r0.7"),
-    pytest.param(_jeffreys(20, 0.8), 0.0, 1.7, id="jeffreys-n20-r0.8"),
-    pytest.param(_jeffreys(20, 0.9), 0.0, 3.6, id="jeffreys-n20-r0.9"),
-    pytest.param(_jeffreys(60, 0.7), 0.0, 5.9, id="jeffreys-n60-r0.7"),
-    pytest.param(_jeffreys(30, 0.9), 0.0, 7.0, id="jeffreys-n30-r0.9"),
-    pytest.param(_jeffreys(30, 0.95), 0.0, 10.6, id="jeffreys-n30-r0.95"),
-    pytest.param(_jeffreys(229, 0.8), 0.0, 47.1, id="jeffreys-n229-r0.8"),
-    pytest.param(_jeffreys(229, 0.88), 0.0, 69.8, id="jeffreys-n229-r0.88"),
-    pytest.param(_student_z(3, 8), 0.0, 0.8, id="student-t3-8-scales"),
-    pytest.param(_student_z(5, 6), 0.0, 0.9, id="student-t5-6-scales"),
-    pytest.param(_student_z(10, 4), 0.0, 0.8, id="student-t10-4-scales"),
-    pytest.param(_student_z(3, 15), 0.0, 1.1, id="student-t3-15-scales"),
-    pytest.param(_mixture_z((0.9, 0.9, 0.15), (0.1, 0.9, 0.35)), 0.0, 0.9, id="scale-mixture"),
-    pytest.param(_scaled_beta(30, 1.5), 0.0, 4.9, id="beta-skewed-tail"),
-    pytest.param(_mixture_z((0.95, 0.8, 0.1), (0.05, -0.8, 0.1)), 0.0, 11.4, id="two-modes-95-5"),
-    pytest.param(_mixture_z((0.99, 0.8, 0.1), (0.01, -0.8, 0.1)), 0.0, 11.4, id="two-modes-99-1"),
-    pytest.param(_mixture_z((0.5, 0.8, 0.1), (0.5, -0.8, 0.1)), 0.0, 11.4, id="two-modes-50-50"),
+    pytest.param(_normal_z(0.525, 0.15), 0.0, 1.5, id="normal-z-3.5sd"),
+    pytest.param(_normal_z(0.60, 0.15), 0.0, 2.0, id="normal-z-4sd"),
+    pytest.param(_normal_z(0.90, 0.15), 0.0, 6.0, id="normal-z-6sd"),
+    pytest.param(_normal_z(1.2, 0.15), 0.5, 2.5, id="normal-z-nonzero-ref"),
+    pytest.param(_jeffreys(20, 0.7), 0.0, 1.4, id="jeffreys-n20-r0.7"),
+    pytest.param(_jeffreys(20, 0.8), 0.0, 2.1, id="jeffreys-n20-r0.8"),
+    pytest.param(_jeffreys(20, 0.9), 0.0, 4.0, id="jeffreys-n20-r0.9"),
+    pytest.param(_jeffreys(60, 0.7), 0.0, 6.3, id="jeffreys-n60-r0.7"),
+    pytest.param(_jeffreys(30, 0.9), 0.0, 7.5, id="jeffreys-n30-r0.9"),
+    pytest.param(_jeffreys(30, 0.95), 0.0, 11.0, id="jeffreys-n30-r0.95"),
+    pytest.param(_jeffreys(229, 0.8), 0.0, 48.0, id="jeffreys-n229-r0.8"),
+    pytest.param(_jeffreys(229, 0.88), 0.0, 71.0, id="jeffreys-n229-r0.88"),
+    pytest.param(_student_z(3, 8), 0.0, 1.3, id="student-t3-8-scales"),
+    pytest.param(_student_z(5, 6), 0.0, 1.4, id="student-t5-6-scales"),
+    pytest.param(_student_z(10, 4), 0.0, 1.2, id="student-t10-4-scales"),
+    pytest.param(_student_z(3, 15), 0.0, 2.0, id="student-t3-15-scales"),
+    pytest.param(_mixture_z((0.9, 0.9, 0.15), (0.1, 0.9, 0.35)), 0.0, 1.4, id="scale-mixture"),
+    pytest.param(_scaled_beta(30, 1.5), 0.0, 5.3, id="beta-skewed-tail"),
+    pytest.param(_mixture_z((0.95, 0.8, 0.1), (0.05, -0.8, 0.1)), 0.0, 12.0, id="two-modes-95-5"),
+    pytest.param(_mixture_z((0.99, 0.8, 0.1), (0.01, -0.8, 0.1)), 0.0, 12.0, id="two-modes-99-1"),
+    pytest.param(_mixture_z((0.5, 0.8, 0.1), (0.5, -0.8, 0.1)), 0.0, 12.0, id="two-modes-50-50"),
     pytest.param(
-        _mixture_z((0.5, 0.3, 0.05), (0.5, 0.8, 0.05)), 0.0, 5.8, id="two-modes-same-side"
+        _mixture_z((0.5, 0.3, 0.05), (0.5, 0.8, 0.05)), 0.0, 6.3, id="two-modes-same-side"
     ),
     pytest.param(
         _mixture_z((0.95, 0.8, 0.1), (0.05, -0.8, 0.1)),
         float(np.tanh(-0.45)),
-        1.9,
+        2.3,
         id="two-modes-null-on-a-slope",
     ),
 ]
@@ -411,14 +492,17 @@ class TestDensityBound:
         case = _normal_z(0.15 * sd_away, 0.15)
         _, fisher, _, is_bound = _log10_errors(case, 0.0, n_draws=n_draws, n_rep=200)
         assert fisher[is_bound].size == 0 or fisher[is_bound].min() > 0.0
-        assert fisher[is_bound].size == 0 or fisher[is_bound].max() < 2.0
-        # Where it is given as an estimate it is within a factor of four.
-        assert fisher[~is_bound].size == 0 or np.abs(fisher[~is_bound]).max() < 0.6
+        assert fisher[is_bound].size == 0 or fisher[is_bound].max() < 2.5
+        # Where it is given as an estimate it is within a factor of ten. Next to the
+        # switch the estimates are biased high in density, by up to 0.5 dex in samples
+        # of 20 draws: the samples that still give an estimate there are the ones that
+        # happen to hold more draws near the null value.
+        assert fisher[~is_bound].size == 0 or np.abs(fisher[~is_bound]).max() < 1.0
 
     def test_fewer_draws_are_needed_in_a_small_sample(self, rng):
         # 100 draws, null value at the mode: about 50 draws under the kernel, more than
         # the 5 that a sample of this size needs, so the value is an estimate.
-        dens, is_bound, _, n_local = _fisher_density(np.tanh(rng.normal(0.0, 0.2, 100)), 0.0)
+        dens, is_bound, _, n_local = _density(np.tanh(rng.normal(0.0, 0.2, 100)), 0.0)
         assert not is_bound and n_local > 5.0
         assert dens == pytest.approx(sps.norm(0.0, 0.2).pdf(0.0), rel=0.4)
 
@@ -441,7 +525,7 @@ class TestDensityBound:
         samples = np.tanh(rng.normal(0.3, 0.15, size=4000))
         full = bayes_factor(samples, eta=2.0, n_dim=2, details=True)
         tenth = bayes_factor(samples, eta=2.0, n_dim=2, details=True, ess=400.0)
-        assert not full.is_lower_bound
+        assert np.isfinite(full.bf10) and np.isnan(full.bf10_lower)
         assert tenth.n_local == pytest.approx(full.n_local / 10.0)
         assert bayes_factor(samples, eta=2.0, n_dim=2, ess=4000.0) == full.bf10
         assert bayes_factor(samples, eta=2.0, n_dim=2, ess=1e9) == full.bf10  # at most all
@@ -455,9 +539,151 @@ class TestDensityBound:
         draws = np.tanh(rng.normal(0.9, 0.15, size=40000))
         small = bayes_factor(draws[:4000], eta=2.0, n_dim=2, details=True)
         large = bayes_factor(draws, eta=2.0, n_dim=2, details=True)
-        assert small.is_lower_bound and large.is_lower_bound
-        assert 20 < small.bf10 < 400
-        assert 5 < large.bf10 / small.bf10 < 20
+        assert np.isnan(small.bf10) and np.isnan(large.bf10)
+        assert 20 < small.bf10_lower < 400
+        assert 5 < large.bf10_lower / small.bf10_lower < 20
+
+
+def _shelf_z(n_draws, share, width=0.5):
+    """Draws of z with a level shelf of density next to zero, on one side of it.
+
+    The share ``share`` of the draws is uniform on ``(0, width)`` and the rest is far
+    away, so the density of z just above zero is ``share / width`` and no draw lies
+    below zero. This is the worst case that the assumption behind the bound allows:
+    the density does not rise at all from the null value towards the draws.
+    """
+
+    def sampler(rng):
+        on_shelf = rng.random(n_draws) < share
+        return np.where(on_shelf, rng.uniform(0.0, width, n_draws), rng.normal(1.5, 0.1, n_draws))
+
+    return sampler, share / width
+
+
+class TestBoundLevel:
+    """How often the bound is wrong, which is what its confidence level promises.
+
+    The cases above cannot tell: far into a tail the bound holds by orders of
+    magnitude whatever the level (with a level of 0.5 they all still pass).
+    """
+
+    def test_violation_rate_on_a_level_shelf(self):
+        # 2000 samples of 400 draws, 10% of them on a shelf that starts at the null
+        # value. The bound is the mass of the stretch to the tenth draw at the upper
+        # limit of a one-sided 97.5% interval, so it lies below the true density in
+        # 2.5% of samples: no more (the level is not lower than stated) and not far
+        # fewer (it is not much higher either, which would waste evidence). With a
+        # level of 0.5 the rate is 49%.
+        sampler, truth = _shelf_z(400, 0.1)
+        rng = np.random.default_rng(11)
+        bounds = np.empty(2000)
+        for k in range(bounds.size):
+            bounds[k], is_bound, _, _ = _density(np.tanh(sampler(rng)), 0.0)
+            assert is_bound
+        rate = float(np.mean(bounds < truth))
+        assert 0.01 < rate <= 0.04
+        # Nor is the bound loose: a factor of 1.8 above the truth in the median.
+        assert 1.3 * truth < np.median(bounds) < 2.5 * truth
+
+    @pytest.mark.parametrize(("share", "sd"), [(0.002, 0.02), (0.0015, 0.02), (0.002, 0.05)])
+    def test_a_minor_mode_at_the_null_value(self, share, sd):
+        # A second mode on the null value itself, holding 6 to 8 draws of 4000. The
+        # assumption fails: the density falls from the null value towards the draws of
+        # the main mode. The bound from those draws alone was below the true density in
+        # 99% of samples, by a factor of 7, and below the kernel estimate of the same
+        # function in 98%. The bound now also respects the draws around the null value:
+        # it is never below the kernel estimate, and it is above the true density in
+        # most samples. Not in all: a peak that happens to hold two draws instead of
+        # eight cannot be told from a tail.
+        case = _mixture_z((1.0 - share, 1.0, 0.1), (share, 0.0, sd))
+        truth = case[1](0.0)
+        rng = np.random.default_rng(5)
+        slack, contradicted = [], 0
+        for _ in range(300):
+            samples = case[0](rng, 4000)
+            dens, is_bound, _, _ = _density(samples, 0.0)
+            if is_bound:
+                slack.append(np.log10(dens / truth))
+                contradicted += dens < _kernel_density(np.arctanh(samples), 0.0)[0]
+        slack = np.array(slack)
+        assert slack.size > 250
+        assert contradicted == 0
+        assert np.mean(slack < 0.0) < 0.25
+        assert np.median(slack) > 0.05
+
+    def test_bound_is_never_below_the_kernel_estimate(self):
+        # Wherever a bound is given, in tails, between modes and in small samples.
+        cases = [
+            (_normal_z(0.45, 0.15), 4000),
+            (_normal_z(0.3, 0.15), 100),
+            (_normal_z(0.0, 0.3), 10),
+            (_student_z(3, 8), 4000),
+            (_mixture_z((0.95, 0.8, 0.1), (0.05, -0.8, 0.1)), 4000),
+        ]
+        rng = np.random.default_rng(3)
+        n_bounds = 0
+        for (sampler, _), n_draws in cases:
+            for _ in range(100):
+                samples = sampler(rng, n_draws)
+                dens, is_bound, _, _ = _density(samples, 0.0)
+                if is_bound:
+                    n_bounds += 1
+                    assert dens >= _kernel_density(np.arctanh(samples), 0.0)[0]
+        assert n_bounds > 250
+
+    def test_local_bound(self):
+        # The factor over the kernel estimate: the upper limit of a one-sided 97.5%
+        # interval for a count, over the count. Nothing where there are no draws.
+        assert _local_bound(2.0, 1.0) == pytest.approx(2.0 * 3.689, rel=1e-3)
+        assert _local_bound(2.0, 10.0) == pytest.approx(2.0 * 1.708, rel=1e-3)
+        assert _local_bound(2.0, 0.0) == 0.0 and _local_bound(0.0, 0.0) == 0.0
+        assert _local_bound(1e-300, 1e-200) == 0.0
+        factors = [_local_bound(1.0, n) for n in (0.01, 0.1, 0.5, 1.0, 3.0, 9.9)]
+        assert all(np.isfinite(factors)) and max(factors) < 10.0
+        assert factors[3] > factors[4] > factors[5] > 1.0
+
+    def test_draws_equal_to_the_null_value_count(self, rng):
+        # Draws exactly on the null value (a posterior with an atom there, or rounded
+        # draws) used to be left out of the bound altogether. They lie at distance zero
+        # on both sides of it.
+        z = rng.normal(1.0, 0.1, size=4000)
+        z0 = float(z.min()) - 0.2
+        without = _density_bound(z, z0, 10.0, 1.0)
+        tied = np.append(z, [z0] * 3)
+        assert _density_bound(tied, z0, 10.0, 1.0) > without
+        # Three ties and the seven nearest draws make the ten of the stretch.
+        nearest = np.sort(z - z0)[6]
+        expected = sps.gamma.ppf(0.975, 10.0) / tied.size / nearest
+        assert _density_bound(tied, z0, 10.0, 1.0) == pytest.approx(expected)
+        # As many ties as the stretch needs: no length, and no bound on the density.
+        assert _density_bound(np.append(z, [z0] * 10), z0, 10.0, 1.0) == np.inf
+        # Through the public function: finite, and a weaker bound than without them.
+        kw = {"eta": 2.0, "n_dim": 2, "details": True}
+        res = bayes_factor(np.tanh(tied - z0), **kw)
+        ref = bayes_factor(np.tanh(z - z0), **kw)
+        assert np.isnan(res.bf10) and 0.0 < res.bf10_lower < ref.bf10_lower
+
+    def test_mass_of_the_stretch_is_at_most_one(self):
+        # Ten draws, all on one side: the upper limit on the mass of the stretch to the
+        # fifth of them is 10.2 / 10, more than a probability can be. It is 1.
+        z = np.linspace(1.0, 2.0, 10)
+        assert _density_bound(z, 0.0, 5.0, 1.0) == pytest.approx(1.0 / z[4])
+        # Fewer draws than the stretch asks for: it reaches the last one.
+        assert _density_bound(z, 0.0, 5.0, 0.1) == pytest.approx(1.0 / 2.0)
+
+    def test_warns_when_no_null_value_could_be_estimated(self, rng):
+        # 4000 draws worth 20: fewer than 5 effective draws under the kernel even at
+        # the mode. The result is a bound, and the warning says why.
+        samples = np.tanh(rng.normal(0.0, 0.3, size=4000))
+        with pytest.warns(UserWarning, match="about 20 effective draws"):
+            res = bayes_factor(samples, eta=2.0, n_dim=2, ess=20.0, details=True)
+        assert np.isnan(res.bf10) and 0.0 < res.bf10_lower < 1.0
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            ok = bayes_factor(samples, eta=2.0, n_dim=2, ess=400.0, details=True)
+            far = bayes_factor(samples + 0.0, eta=2.0, n_dim=2, ref_val=0.99, details=True)
+        assert np.isfinite(ok.bf10)
+        assert np.isnan(far.bf10)  # an ordinary bound in a tail does not warn
 
 
 class TestExtrapolation:
@@ -551,26 +777,27 @@ class TestExtrapolation:
         z = np.arctanh(sampler(rng, 4000))
         assert np.isnan(_normal_tail_logpdf(z, 0.0))
         assert np.isnan(_normal_tail_logpdf(-z, 0.0))
-        dens, is_bound, extrapolated, n_local = _fisher_density(np.tanh(z), 0.0)
+        dens, is_bound, extrapolated, n_local = _density(np.tanh(z), 0.0)
         assert is_bound and n_local < 1.0
         assert np.isfinite(dens) and np.isnan(extrapolated)
         res = bayes_factor(np.tanh(z), eta=2.0, n_dim=2, details=True)
-        assert res.is_lower_bound and res.bf10 > 50 and np.isnan(res.extrapolated)
+        assert np.isnan(res.bf10) and res.bf10_lower > 50
+        assert np.isnan(res.log10_bf10_extrapolated)
 
     def test_normal_tail_needs_400_draws(self, rng):
         # In small samples the tail quantiles are too noisy to fit a Normal to (the
         # first version was wrong by more than a factor of ten in a quarter of
         # samples of 20 draws). Below 400 the extrapolation is the kernel estimate
         # where a draw is near the null value, and is not given where none is.
-        from pybaycor.stats import _kernel_density, _normal_tail_logpdf
+        from pybaycor.stats import _normal_tail_logpdf
 
         z = rng.normal(0.6, 0.15, size=399)
         assert np.isnan(_normal_tail_logpdf(z, 0.0))
         assert np.isfinite(_normal_tail_logpdf(np.append(z, 0.6), 0.0))
-        dens, is_bound, extrapolated, n_local = _fisher_density(np.tanh(z), 0.0)
+        dens, is_bound, extrapolated, n_local = _density(np.tanh(z), 0.0)
         assert is_bound and n_local < 1.0 and np.isnan(extrapolated)
         ref = float(np.tanh(0.6 - 2.5 * 0.15))  # 2.5 standard deviations out: a few draws
-        dens, is_bound, extrapolated, n_local = _fisher_density(np.tanh(z), ref)
+        dens, is_bound, extrapolated, n_local = _density(np.tanh(z), ref)
         assert is_bound and 1.0 < n_local < 10.0
         kernel = _kernel_density(z, float(np.arctanh(ref)))[0] / (1.0 - ref**2)
         assert extrapolated == pytest.approx(min(kernel, dens), rel=1e-12)
@@ -691,8 +918,8 @@ class TestCorrelationSummary:
             "hdi_97%",
             "prob_positive",
             "bf10",
-            "bf10_is_lower_bound",
-            "bf10_extrapolated",
+            "bf10_lower",
+            "log10_bf10_extrapolated",
         }
         assert expected_cols == set(df.columns)
         assert df.loc["a~c", ["i", "j"]].tolist() == [0, 2]
@@ -709,10 +936,10 @@ class TestCorrelationSummary:
         assert df.loc["a~b", "prob_positive"] == 1.0
         assert df.loc["a~c", "prob_positive"] < 0.1
         assert 0.3 < df.loc["b~c", "prob_positive"] < 0.7
-        # Bayes factors: for a~b a lower bound, as high as 400 draws can show; near or
-        # below one for b~c.
-        assert df.loc["a~b", "bf10"] > 5 and df.loc["a~b", "bf10_is_lower_bound"]
-        assert df.loc["b~c", "bf10"] < 2 and not df.loc["b~c", "bf10_is_lower_bound"]
+        # Bayes factors: for a~b no estimate but a lower bound, as high as 400 draws
+        # can show; for b~c an estimate, near or below one.
+        assert np.isnan(df.loc["a~b", "bf10"]) and df.loc["a~b", "bf10_lower"] > 5
+        assert df.loc["b~c", "bf10"] < 2 and np.isnan(df.loc["b~c", "bf10_lower"])
         s_bc = correlation_samples(idata, 1, 2)
         assert df.loc["b~c", "bf10"] == pytest.approx(bayes_factor(s_bc, eta=2.0, n_dim=3))
 
@@ -781,7 +1008,7 @@ class TestSummaryMeasures:
         df = correlation_summary(idata, rope=0.3)
         cols = list(df.columns)
         assert cols.index("prob_outside_rope") == cols.index("prob_positive") + 1
-        assert cols[-3:] == ["bf10", "bf10_is_lower_bound", "bf10_extrapolated"]
+        assert cols[-3:] == ["bf10", "bf10_lower", "log10_bf10_extrapolated"]
         for pair, (i, j) in {"a~b": (0, 1), "a~c": (0, 2), "b~c": (1, 2)}.items():
             s = correlation_samples(idata, i, j)
             assert df.loc[pair, "prob_outside_rope"] == np.mean(np.abs(s) > 0.3)
@@ -807,37 +1034,42 @@ class TestSummaryMeasures:
         assert old.loc["a~b", "bf10"] == pytest.approx(
             bayes_factor(s, eta=2.0, n_dim=3, method="kde")
         )
-        assert default.loc["a~b", "bf10"] != old.loc["a~b", "bf10"]
-        shared = ["bf10", "bf10_is_lower_bound", "bf10_extrapolated"]
+        assert np.isnan(default.loc["a~b", "bf10"])
+        assert default.loc["b~c", "bf10"] != old.loc["b~c", "bf10"]
+        shared = ["bf10", "bf10_lower", "log10_bf10_extrapolated"]
         pd.testing.assert_frame_equal(default.drop(columns=shared), old.drop(columns=shared))
         with pytest.raises(ValueError, match="method must be"):
             correlation_summary(idata, bf_method="bogus")
 
-    def test_lower_bound_column(self, idata):
-        # a~b is centred on 0.6 with sd 0.08: no draw is near zero, so its Bayes factor
-        # is a lower bound. b~c is centred on zero: an estimate.
+    def test_estimate_and_lower_bound_columns(self, idata):
+        # a~b is centred on 0.6 with sd 0.08: no draw is near zero, so there is no
+        # estimate of its Bayes factor, only a lower bound. b~c is centred on zero: an
+        # estimate, and no bound. No row has both, so the columns cannot be confused.
         df = correlation_summary(idata)
-        assert df["bf10_is_lower_bound"].dtype == bool
-        assert df.loc["a~b", "bf10_is_lower_bound"] and not df.loc["b~c", "bf10_is_lower_bound"]
-        assert 5 < df.loc["a~b", "bf10"] < 100  # what 400 draws can show
-        assert df.loc["b~c", "bf10"] < 1
-        # The kernel estimate on rho never says so, whatever it returns.
+        assert df["bf10"].dtype == float and df["bf10_lower"].dtype == float
+        assert "bf10_is_lower_bound" not in df.columns
+        assert (df["bf10"].notna() != df["bf10_lower"].notna()).all()
+        assert np.isnan(df.loc["a~b", "bf10"])
+        assert 5 < df.loc["a~b", "bf10_lower"] < 100  # what 400 draws can show
+        assert df.loc["b~c", "bf10"] < 1 and np.isnan(df.loc["b~c", "bf10_lower"])
+        # The kernel estimate on rho never gives a bound, whatever it returns.
         old = correlation_summary(idata, bf_method="kde")
-        assert not old["bf10_is_lower_bound"].any()
+        assert old["bf10_lower"].isna().all() and old["bf10_lower"].dtype == float
         assert old.loc["a~b", "bf10"] > 1e6
 
     def test_extrapolated_column(self, idata):
-        # Three variables: a~b and a~c are far from zero (flagged), b~c straddles it.
+        # Three variables: a~b and a~c are far from zero (bounds), b~c straddles it.
         df = correlation_summary(idata)
-        assert list(df.columns)[-3:] == ["bf10", "bf10_is_lower_bound", "bf10_extrapolated"]
-        assert df["bf10_extrapolated"].dtype == float
-        flagged = df["bf10_is_lower_bound"]
-        assert flagged["a~b"] and not flagged["b~c"]
-        # Not flagged: the same value as bf10, nothing is extrapolated.
-        assert (df.loc[~flagged, "bf10_extrapolated"] == df.loc[~flagged, "bf10"]).all()
-        # Flagged: never below the bound, and each row matches bayes_factor(details=True).
-        given = flagged & df["bf10_extrapolated"].notna()
-        assert (df.loc[given, "bf10_extrapolated"] >= df.loc[given, "bf10"]).all()
+        assert list(df.columns)[-3:] == ["bf10", "bf10_lower", "log10_bf10_extrapolated"]
+        extra = df["log10_bf10_extrapolated"]
+        assert extra.dtype == float
+        bound = df["bf10"].isna()
+        assert bound["a~b"] and not bound["b~c"]
+        # An estimate: its logarithm, nothing is extrapolated.
+        np.testing.assert_allclose(extra[~bound], np.log10(df.loc[~bound, "bf10"]), atol=1e-12)
+        # A bound: never below it, and each row matches bayes_factor(details=True).
+        given = bound & extra.notna()
+        assert (extra[given] >= np.log10(df.loc[given, "bf10_lower"])).all()
         da = idata["posterior"]["chol_corr"]
         for pair, row in df.iterrows():
             i, j = int(row["i"]), int(row["j"])
@@ -847,11 +1079,14 @@ class TestSummaryMeasures:
             res = bayes_factor(
                 correlation_samples(idata, i, j), eta=2.0, n_dim=3, ess=ess, details=True
             )
-            assert row["bf10"] == pytest.approx(res.bf10), pair
-            assert row["bf10_extrapolated"] == pytest.approx(res.extrapolated, nan_ok=True), pair
-        # The kernel estimate on rho extrapolates nothing: the column repeats bf10.
+            assert row["bf10"] == pytest.approx(res.bf10, nan_ok=True), pair
+            assert row["bf10_lower"] == pytest.approx(res.bf10_lower, nan_ok=True), pair
+            assert row["log10_bf10_extrapolated"] == pytest.approx(
+                res.log10_bf10_extrapolated, nan_ok=True
+            ), pair
+        # The kernel estimate on rho extrapolates nothing: the logarithm of bf10.
         old = correlation_summary(idata, bf_method="kde")
-        assert (old["bf10_extrapolated"] == old["bf10"]).all()
+        np.testing.assert_allclose(old["log10_bf10_extrapolated"], np.log10(old["bf10"]))
 
     def test_extrapolated_column_ranks_strong_correlations(self, rng):
         # Three pairs at 5, 7 and 9 standard deviations from zero, 4000 draws. The
@@ -865,11 +1100,11 @@ class TestSummaryMeasures:
             coords={"feature": list("abc"), "feature2": list("abc")},
         )
         df = correlation_summary(post)
-        assert df["bf10_is_lower_bound"].all()
-        assert df["bf10"].max() < 10 * df["bf10"].min()
-        extra = df["bf10_extrapolated"]
-        assert 1e3 < extra["a~b"] < 1e2 * extra["a~b"] < extra["a~c"]
-        assert 1e2 * extra["a~c"] < extra["b~c"] and np.isfinite(extra["b~c"])
+        assert df["bf10"].isna().all()
+        assert df["bf10_lower"].max() < 10 * df["bf10_lower"].min()
+        extra = df["log10_bf10_extrapolated"]
+        assert 3 < extra["a~b"] < extra["a~b"] + 2 < extra["a~c"]
+        assert extra["a~c"] + 2 < extra["b~c"] and np.isfinite(extra["b~c"])
 
     def test_extrapolated_column_is_nan_where_nothing_can_be_extrapolated(self, rng):
         # A minor mode beyond zero and no draw near it: flagged, with no point value.
@@ -881,8 +1116,8 @@ class TestSummaryMeasures:
             coords={"feature": list("ab"), "feature2": list("ab")},
         )
         df = correlation_summary(post)
-        assert df.loc["a~b", "bf10_is_lower_bound"]
-        assert np.isfinite(df.loc["a~b", "bf10"]) and np.isnan(df.loc["a~b", "bf10_extrapolated"])
+        assert np.isnan(df.loc["a~b", "bf10"]) and np.isfinite(df.loc["a~b", "bf10_lower"])
+        assert np.isnan(df.loc["a~b", "log10_bf10_extrapolated"])
 
     def test_bayes_factor_uses_the_effective_sample_size(self, idata):
         # The table passes the effective sample size of each coefficient (the smaller
@@ -890,8 +1125,9 @@ class TestSummaryMeasures:
         da = idata["posterior"]["chol_corr"].isel(feature=0, feature2=1)
         ess = min(float(az.ess(da, method=m)) for m in ("bulk", "tail"))
         s = correlation_samples(idata, 0, 1)
-        expected = bayes_factor(s, eta=2.0, n_dim=3, ess=ess)
-        assert correlation_summary(idata).loc["a~b", "bf10"] == pytest.approx(expected)
+        expected = bayes_factor(s, eta=2.0, n_dim=3, ess=ess, details=True).bf10_lower
+        assert np.isfinite(expected)
+        assert correlation_summary(idata).loc["a~b", "bf10_lower"] == pytest.approx(expected)
 
     def test_autocorrelated_chains_lower_the_bound(self, rng):
         # Two chains of strongly autocorrelated draws around 0.6: fewer effective
@@ -907,5 +1143,5 @@ class TestSummaryMeasures:
 
         independent = correlation_summary(chains(0.0)).iloc[0]
         correlated = correlation_summary(chains(0.95)).iloc[0]
-        assert independent["bf10_is_lower_bound"] and correlated["bf10_is_lower_bound"]
-        assert correlated["bf10"] < 0.3 * independent["bf10"]
+        assert np.isnan(independent["bf10"]) and np.isnan(correlated["bf10"])
+        assert correlated["bf10_lower"] < 0.3 * independent["bf10_lower"]

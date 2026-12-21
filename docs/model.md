@@ -139,7 +139,7 @@ pybaycor offers four measures. They answer different questions:
 | --- | --- | --- | --- |
 | `prob_positive` | Is the sign of the correlation established? | none | the posterior only |
 | `prob_outside_rope` | Is the correlation large enough to matter? | none | the posterior and a threshold you choose |
-| `bf10` | Do the data favour a correlation over exactly none? | none | the posterior, and directly on the prior; a lower bound when zero is far in the tail |
+| `bf10` | Do the data favour a correlation over exactly none? | none | the posterior, and directly on the prior; only a lower bound (`bf10_lower`) when zero is far in the tail |
 | `null_pvalue()` | How often would uncorrelated data look like this? | `n_sim` fits | the fitted null model |
 
 The first two are read directly from the posterior draws and are stable. They are the
@@ -171,7 +171,7 @@ fraction of posterior draws outside it, a draw exactly at $\pm\delta$ counting a
 inside: there is no density to estimate and no second model to fit, and it is as well
 determined as any other posterior probability. Kruschke's own decision rule compares
 the ROPE with a 95 per cent highest-density interval; the fraction of the whole
-posterior, used here, is the form recommended by Makowski et al. (2019), who report
+posterior, used here, is the form described by Makowski et al. (2019), who report
 its complement (the share *inside* the region). `rope` is the half-width $\delta$ of
 a region centred on `ref_val`; ArviZ's plotting functions take their `rope` argument
 as a pair `(low, high)` instead.
@@ -238,70 +238,117 @@ In practice:
   $z = \operatorname{atanh}\rho$, on which the posterior is unbounded and closer to
   Normal, and converts the density back with the Jacobian $1/(1-\rho^2)$, so the
   quantity is unchanged. What it reports depends on how many draws lie around zero:
-  * **An estimate**, where the equivalent of about ten independent draws lie within a
-    kernel width of zero (five for short chains). It is a Gaussian kernel density
-    estimate of $z$, good to roughly 0.1 to 0.2 dex. With 4000 independent draws this
-    covers a null value out to just short of three standard deviations.
-  * **A lower bound**, where fewer do. The draws then cannot say what the density at
-    zero is, only that it is small. `bf10` is the largest value they support: the
-    density is taken to be no higher at zero than its average over the stretch from
-    zero to the nearest ten or so (effective) draws, and that average is bounded by
-    the share of draws in the stretch, at the upper 97.5 per cent confidence limit.
-    The column `bf10_is_lower_bound` of `correlation_summary()` is `True` for such
-    rows, and `bayes_factor(details=True)` returns the same flag. Read a flagged
-    value as "at least this".
+  * **An estimate**, in the column `bf10`, where the equivalent of ten independent
+    draws lie within a kernel width of zero (five to ten for chains of fewer than 400
+    effective draws). It is a Gaussian kernel density estimate of $z$. With 4000
+    independent draws this covers a null value out to just short of three standard
+    deviations. With zero in the body of the posterior it is good to a few per cent.
+    Close to the limit it is biased towards a *smaller* Bayes factor, because the
+    samples that still give an estimate there are the ones that happen to hold more
+    draws near zero: by 0.1 to 0.2 dex at three standard deviations with 4000 draws,
+    0.3 to 0.4 dex just before the limit, and 0.5 to 0.6 dex for samples of 10 to 100
+    draws.
+  * **A lower bound**, in the column `bf10_lower`, where fewer do. The draws then
+    cannot say what the density at zero is, only that it is small, and `bf10` is
+    `nan`. `bf10_lower` is the largest value the draws support: the density is taken
+    to be no higher at zero than its average over the stretch from zero to the tenth
+    nearest (effective) draw on one side, and that average is bounded by the share of
+    draws in the stretch, at the upper 97.5 per cent confidence limit. Read it as "at
+    least this".
 
-  The bound makes one assumption: that the density does not rise towards zero over
-  that stretch, that is, that zero does not sit on a peak of its own which the draws
-  missed. In tests on distributions with a known density (200 samples of 4000 draws
-  each for Normal, Student-t, skewed and two-mode shapes, exact posteriors of a
-  correlation, and autocorrelated chains) the true Bayes factor was never below it.
-  A second mode does not break it, whichever side of zero it is on, but makes it
-  less informative: a null value in the gap between two modes gets a bound that only
-  says the gap is empty.
+  The two columns are never both filled in: a row has an estimate or a bound, and the
+  other is `nan`. They are separate because they are different quantities. Just
+  beyond the limit the bound is about half the estimate just before it, so in a
+  single column a Bayes factor would appear to fall as the evidence grows.
+  `bayes_factor(details=True)` returns both, as `bf10` and `bf10_lower`. Without
+  `details` it returns the estimate, and `nan` with a warning that states the bound
+  where there is none: a bound returned as a bare number would be read as an estimate.
 
-  The price is that a bound is limited by the number of draws, not by the data. With
-  4000 independent draws it cannot exceed a few hundred, and is typically a few tens,
-  however strong the evidence: a posterior six standard deviations from zero, for
-  which the Bayes factor is of order $10^7$, is reported as "at least 50" or so.
-  The effective sample size is used in place of the number of draws (the smaller of
-  ArviZ's bulk and tail values), so autocorrelated chains give a weaker bound. More
-  draws raise it roughly in proportion.
+  The bound makes one assumption: that the density at zero is no higher than its
+  average over that stretch. That holds where the density rises or stays level from
+  zero towards the draws: in a tail, and in the gap between two modes. On a density
+  that is level next to zero, the worst case that satisfies the assumption, the true
+  Bayes factor was below the bound in 2.2 to 2.6 per cent of 2000 samples, as the
+  confidence level says. In tests on distributions with a known density (Normal,
+  Student-t, skewed and two-mode shapes, exact posteriors of a correlation, and
+  autocorrelated chains given their effective sample size) the true Bayes factor was
+  never below it. A second mode does not break it, whichever side of zero it is on,
+  but makes it less informative: a null value in the gap between two modes gets a
+  bound that only says the gap is empty.
 
-  **The extrapolated value.** The column `bf10_extrapolated` of
-  `correlation_summary()`, and `bayes_factor(details=True).extrapolated`, give a
-  point value for every pair. Where `bf10` is an estimate it is the same number.
-  Where `bf10` is a lower bound it continues the distribution of $z$ beyond its
-  draws with a Normal tail, fitted to two quantiles on the side facing zero and
-  blended with the kernel estimate where a few draws exist. The bound is the number
-  to quote; the extrapolated value is for putting strong correlations in order. It
-  is an order of magnitude at best:
-  * for $z$ that really is Normal it is unbiased, with a scatter of 0.2 dex at four
-    standard deviations and 0.5 dex at six;
+  The assumption fails where zero sits on a peak of its own that is narrower than
+  the stretch: a small second mode at zero. To guard against that, the bound on the
+  density is never smaller than what the draws around zero themselves allow (the
+  kernel estimate there, raised to the upper 97.5 per cent limit for the number of
+  draws it rests on). A peak that holds a handful of draws is then mostly covered:
+  with 0.15 to 0.3 per cent of 4000 draws in a narrow mode at zero the bound was
+  wrong in 12 to 24 per cent of samples, by up to 1 dex (without the guard: in 94 to
+  100 per cent). A peak that happens to hold no draws cannot be seen at all, by this
+  or any other estimate. The same guard covers a sample with so few effective draws
+  (below 30 or so) that no estimate is possible even at the mode of the posterior;
+  `bayes_factor()` warns in that case.
+
+  The bound is only as good as the count of draws. `correlation_summary()` and
+  `BayesianCorrelation.bayes_factor()` use the effective sample size (the smaller of
+  ArviZ's bulk and tail values), so autocorrelated chains give a weaker bound. The
+  function `bayes_factor()` takes it as `ess=`. **Without it the draws are counted
+  as independent, and for autocorrelated draws the bound is then not guaranteed**:
+  for a single chain with autocorrelation 0.95 the values given as bounds two
+  standard deviations out were wrong in most samples.
+
+  The price is that a bound is limited by the number of draws, not by the data. It
+  is about the prior density times $N d / 17$, where $N$ is the number of effective
+  draws and $d$ the distance in $z$ from zero to the tenth nearest of them: 10 to 80
+  for 4000 independent draws of a posterior with a standard deviation of 0.15 in
+  $z$, however strong the evidence. A posterior six standard deviations from zero,
+  for which the Bayes factor is of order $10^7$, is reported as "at least 80" or so.
+  More draws raise it roughly in proportion.
+
+  **The extrapolated value.** The column `log10_bf10_extrapolated` of
+  `correlation_summary()`, and
+  `bayes_factor(details=True).log10_bf10_extrapolated`, give a point value for every
+  pair, as a base-10 logarithm: the value itself overflows a floating-point number
+  once zero is some 38 standard deviations from the draws, and the logarithm is what
+  one ranks by. Where `bf10` is an estimate it is $\log_{10}$ of the same number.
+  Where there is only a bound it continues the distribution of $z$ beyond its draws
+  with a Normal tail, fitted to two quantiles on the side facing zero and blended
+  with the kernel estimate where a few draws exist. The estimate or the bound is the
+  number to quote; the extrapolated value is for putting strong correlations in
+  order. It is an order of magnitude at best:
+  * for $z$ that really is Normal it is unbiased, with a scatter at 4000 draws of
+    0.2 dex at four standard deviations and 0.5 dex at six. With fewer draws the
+    scatter is much larger: 0.6 dex at four and 1.4 dex at six standard deviations
+    with 400 draws, and 0.7 to 1.2 dex for exact posteriors of a correlation with
+    400 to 1000 draws;
   * **for posteriors of a correlation it overstates the evidence**, because their
     tail towards zero is heavier than Normal. Against the exact posterior for
-    bivariate Normal data it was too high by a factor of about two with zero four
-    standard deviations out, a factor of five to ten at six, two orders of magnitude
-    at seven and four at nine, and the error grows without limit beyond;
+    bivariate Normal data, with 4000 draws, it was too high by 0.2 dex with zero four
+    standard deviations out, 0.7 to 1 dex at six, 2 dex at seven, 4.6 dex at nine and
+    9 dex at sixteen, and the error grows without limit beyond;
   * for Student-t tails and mixtures of scales with a few draws near zero it was
-    too high by a factor of up to five, with a scatter of up to 0.9 dex; far beyond
-    the draws of such a tail (zero at 12 to 15 scales) it was too high by ten
-    orders of magnitude;
+    too high by a factor of up to five, with a scatter of up to 0.9 dex. With few
+    draws it is worse: for a Student-t with three degrees of freedom and zero at
+    eight scales it was too high by 3 dex with 400 draws, 1 dex with 1000 and 0.2
+    dex with 4000. Far beyond the draws of such a tail (zero at 12 to 15 scales) it
+    was too high by ten orders of magnitude;
   * for a posterior pressed against $\pm 1$, with a long tail towards zero, it errs
     the other way, and was too *low* by two orders of magnitude in one test;
-  * it never claims less than the bound, needs 400 draws,
-    and is not fitted when more than a small share of draws lie beyond zero (as with
-    a second mode there). It is `nan` when nothing can be fitted and no draw is near
-    zero.
+  * it never claims less than the bound and needs 400 draws: the column has a step
+    between 399 and 400 draws. It is not fitted when more than a small share of draws
+    lie beyond zero (as with a second mode there). It is `nan` when nothing can be
+    fitted and no draw is near zero, which for a heavy tail happened in one sample in
+    seven.
 
   Comparing chains does not reveal these errors. Chains that agree on an
   extrapolated value share the assumed shape of the tail, so their agreement measures
   its noise and not its bias.
 
-  A value of `inf` (possible only with `method="kde"`) means that the estimated
-  density at zero is numerically zero. `bayes_factor(method="kde")` and
-  `correlation_summary(bf_method="kde")` give the estimator of pybaycor 0.3, a kernel
-  density estimate on $\rho$ itself, never flagged. The two methods agree to a few
+  With the default method, no column holds `inf`: `bf10` is a finite estimate or
+  `nan`, `bf10_lower` is finite, and the extrapolated value is a logarithm.
+  `bayes_factor(method="kde")` and `correlation_summary(bf_method="kde")` give the
+  estimator of pybaycor 0.3, a kernel density estimate on $\rho$ itself, which
+  never gives a bound (`bf10_lower` is `nan`) and returns `inf` when its estimate of
+  the density at zero is numerically zero. The two methods agree to a few
   per cent when zero is in the bulk of a posterior of moderate width. They differ by
   a factor of two or more for a wide posterior with the null value close to $\pm 1$,
   where the old estimate is biased by the boundary, and by orders of magnitude in the
@@ -337,6 +384,6 @@ Two points to keep in mind when comparing it with the Bayes factor:
 * Dickey J. M. 1971, Ann. Math. Statist., 42, 204
 * Kruschke J. K. 2018, Adv. Methods Pract. Psychol. Sci., 1, 270
 * Lewandowski D., Kurowicka D. & Joe H. 2009, J. Multivariate Anal., 100, 1989
-* Makowski D., Ben-Shachar M. S. & Lüdecke D. 2019, J. Open Source Softw., 4, 1541
+* Makowski D., Ben-Shachar M. S., Chen S. H. A. & Lüdecke D. 2019, Front. Psychol., 10, 2767
 * Matzke D. et al. 2017, Collabra: Psychology, 3, 25
 * Wagenmakers E.-J. et al. 2010, Cognitive Psychology, 60, 158
