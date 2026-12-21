@@ -5,6 +5,8 @@ Everything that samples with NUTS/SMC/VI is marked ``slow`` except one cheap smo
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -447,3 +449,94 @@ def test_numpyro_sampler(exact_fit):
     )
     assert "vals" in latent.trace["posterior"].data_vars
     assert np.isfinite(latent.correlation()).all()
+
+
+# ------------------------------------------------------------------ Pathfinder
+# Pathfinder needs pymc-extras, which only the ``full`` environment installs; the
+# slow-tests workflow runs in that environment, so these run there and are skipped
+# elsewhere. That workflow sets PYBAYCOR_REQUIRE_PATHFINDER, which turns the skip into
+# a failure, so that the tests cannot silently stop running in CI.
+#
+# ``parallel=False`` runs the Pathfinder paths in this process. By default pymc-extras
+# starts one worker process per path, by fork on Linux, and forking a process in which
+# JAX has been loaded (the full environment has it) can deadlock.
+PATHFINDER_KWARGS = {"parallel": False}
+
+# Tolerances. For n = 100 and rho = 0.8 the posterior sd of the correlation is about
+# (1 - rho^2) / sqrt(n) = 0.036. The posterior mean is compared with the sample
+# correlation of the same data (not with 0.8, which would add the sampling error of the
+# data). In CI the two differed by 0.014 (complete data) and 0.011 (one entry missing),
+# with posterior sd 0.036 and 0.044. 0.07 is two posterior sd and five times the
+# difference seen: a fit that ignored the data (prior mean 0), returned the wrong sign,
+# or was off by more than two posterior sd fails. The bounds on the sd reject a
+# collapsed approximation (one surviving importance weight) and a prior-like one
+# (sd about 0.5).
+PATHFINDER_RHO_TOL = 0.07
+PATHFINDER_RHO_SD = (0.015, 0.08)
+
+
+def require_pymc_extras():
+    if os.environ.get("PYBAYCOR_REQUIRE_PATHFINDER"):
+        import pymc_extras  # noqa: F401  (an ImportError here is the failure wanted)
+    else:
+        pytest.importorskip("pymc_extras")
+
+
+def pearson(x, y):
+    return float(np.corrcoef(x, y)[0, 1])
+
+
+@slow
+def test_pathfinder_exact():
+    require_pymc_extras()
+    data = make_gaussian_data(100, 0.8, seed=21)
+    bc = BayesianCorrelation(data, names=["a", "b"])
+    bc.fit(method="pathfinder", draws=500, random_seed=21, progressbar=False, **PATHFINDER_KWARGS)
+    rho = np.asarray(bc.correlation())
+    assert rho.size == 500
+    assert np.isfinite(rho).all()
+    assert abs(rho.mean() - pearson(data[:, 0], data[:, 1])) < PATHFINDER_RHO_TOL
+    assert PATHFINDER_RHO_SD[0] < rho.std() < PATHFINDER_RHO_SD[1]
+    # Exact data are reported back unchanged.
+    est, est_sd = bc.inferred_values()
+    np.testing.assert_allclose(est, data, rtol=1e-10)
+    np.testing.assert_array_equal(est_sd, 0.0)
+
+
+@slow
+def test_pathfinder_missing_entry():
+    require_pymc_extras()
+    truth = make_gaussian_data(100, 0.8, seed=22)
+    # The entry removed is b in the row whose a is furthest from the mean (a = -2.33),
+    # so that a fit which ignored a would be far off: the regression of b on a predicts
+    # -1.71 there, the marginal mean of b is about 0.
+    row = int(np.argmax(np.abs(truth[:, 0])))
+    data = truth.copy()
+    data[row, 1] = np.nan
+    bc = BayesianCorrelation(data, names=["a", "b"])
+    bc.fit(method="pathfinder", draws=500, random_seed=22, progressbar=False, **PATHFINDER_KWARGS)
+    rho = np.asarray(bc.correlation())
+    assert np.isfinite(rho).all()
+    complete = np.delete(truth, row, axis=0)
+    assert abs(rho.mean() - pearson(complete[:, 0], complete[:, 1])) < PATHFINDER_RHO_TOL
+    assert PATHFINDER_RHO_SD[0] < rho.std() < PATHFINDER_RHO_SD[1]
+
+    # The missing value is compared with the least-squares regression of b on a in the
+    # complete rows, which is what its posterior mean should be up to the priors. In CI
+    # the estimate was -1.667 against a prediction of -1.709. The tolerance of 0.25 is
+    # 0.4 of the residual sd (0.60) and a seventh of the distance to the marginal mean,
+    # so a fit that ignored a, or used a slope wrong by more than 0.1, fails.
+    slope, intercept = np.polyfit(complete[:, 0], complete[:, 1], 1)
+    predicted = intercept + slope * truth[row, 0]
+    residual_sd = np.std(complete[:, 1] - (intercept + slope * complete[:, 0]), ddof=2)
+    est, est_sd = bc.inferred_values()
+    assert np.isfinite(est).all()
+    assert abs(est[row, 1] - predicted) < 0.25
+    # Its posterior sd should be near the residual sd, 0.60. Pathfinder gave 0.38 in CI:
+    # the approximation is too narrow for this latent value, which is a property of the
+    # method, not something this test hides. The bounds separate a conditional
+    # distribution from a collapsed one and from the marginal sd of b (0.97).
+    assert 0.3 * residual_sd < est_sd[row, 1] < 1.3 * residual_sd
+    assert est_sd[row, 1] < 0.85 * np.std(complete[:, 1], ddof=1)
+    observed = np.isfinite(data)
+    np.testing.assert_allclose(est[observed], data[observed], rtol=1e-10)

@@ -42,3 +42,7 @@ jobs:
       # The `full` environment has the optional samplers, so the back-end tests that the
       # ordinary CI job skips run here too.
       - run: pixi run -e full test-all
+        env:
+          # The Pathfinder tests skip where pymc-extras is not installed. Here it must
+          # be, so a `full` environment that lost it fails instead of skipping them.
+          PYBAYCOR_REQUIRE_PATHFINDER: "1"
