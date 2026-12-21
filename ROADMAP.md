@@ -7,7 +7,8 @@ open issue assigned a place in the plan.
 **Status (December 2026).** The modernisation described in sections 1 to 3 is complete
 and was released as 0.3.0 (PyPI, Read the Docs, Zenodo DOI
 [10.5281/zenodo.23523929](https://doi.org/10.5281/zenodo.23523929)); 0.3.1 followed
-with documentation and housekeeping. Section 5 lists the remaining work by release.
+with documentation and housekeeping, and 0.3.2 with a correction to asymmetric
+uncertainties. Section 5 lists the remaining work by release.
 
 ## 1. Where the package stood (v0.2.0)
 
@@ -113,9 +114,11 @@ Data are standardised internally, and `fit()` dispatches to NUTS (`pymc`, `nutpi
 
 ## 5. Remaining work
 
-Every open issue is listed here once, under the release it is planned for. The
-GitHub milestones `0.4.0` and `0.5.0` hold the same issues (the `0.3.2` milestone is
-closed); the items under "Later" and "Waiting on upstream" have no milestone. Issues
+Every open issue is listed here, under the release it is planned for. The GitHub
+milestones `0.4.0` and `0.5.0` hold the same issues, with one exception: #12 spans
+both releases and is in the `0.5.0` milestone, where it will be closed. The `0.3.2`
+milestone is closed; `0.3.1` stays open only for #23, which is waiting to be closed.
+The items under "Later" and "Waiting on upstream" have no milestone. Issues
 opened before this document was reorganised refer to "section 6, item N" and to
 "section 3.1" of the earlier version: those items are the entries below, and the old
 section 3 is now the [model page](https://pybaycor.readthedocs.io/en/latest/model.html).
@@ -149,28 +152,32 @@ No change to the model or to the results of default fits.
   the tests, weekly, and on demand (`.github/workflows/slow-tests.yml`, Linux only).
 * **Publishing** ([#11](https://github.com/pscicluna/pybaycor/issues/11)): trusted
   publishing to PyPI, the Zenodo DOI and Read the Docs are in place (see
-  `RELEASING.md`). What remains is a conda-forge feedstock and the matching
-  installation instructions; these wait on conda-forge's review of the recipe, so the
-  issue no longer has a milestone.
+  `RELEASING.md`). The conda-forge feedstock that remains is listed under "Waiting on
+  upstream".
 
 ### 0.4.0: model checking and performance
 
 * **Posterior predictive checks** ([#10](https://github.com/pscicluna/pybaycor/issues/10)):
-  `sample_posterior_predictive()` and `plot_ppc()`, simulating replicated data through
-  the same measurement and censoring model as the input, and sharing that code with
-  `null_pvalue()`. Optional detection and saturation limits let the replicates be
-  censored as the real data were. The PIT values are computed by pybaycor, with ties
-  from censored entries broken at random, so that the check is valid for censored
-  variables.
-* **Measures of the evidence for a correlation** ([#25](https://github.com/pscicluna/pybaycor/issues/25), raised in [#23](https://github.com/pscicluna/pybaycor/issues/23)): the
-  Savage-Dickey Bayes factor is noisy when zero is far in the tail of the posterior,
-  and it depends directly on the prior density at zero. Decided: the summary always
-  reports the probability of the sign; the probability that the correlation exceeds a
-  threshold in size, $P(|\rho| > \delta)$, is available for a threshold the user
-  chooses (there is no default, because the size that matters depends on the field);
-  and the Bayes factor stays, estimated on the Fisher $z$ scale to reduce its noise,
-  with the previous estimator still available. A comparison by LOO is not part of
-  this release (see "Later").
+  `sample_posterior_predictive()` and `plot_ppc()`. Replicated data are simulated
+  through the same measurement model as the input, with code shared with
+  `null_pvalue()`, and are censored again against the limits of the data; optional
+  detection and saturation limits let that follow what the real survey would have
+  done. (`null_pvalue()` itself keeps the censored entries of the input fixed.) The
+  PIT values are computed by pybaycor, with ties from censored entries broken at
+  random, and the uniformity result is calibrated by simulation by default, with a
+  slower exact option and a faster uncalibrated one. The pairwise overlay in
+  `plot_data` that the issue also asks for is not part of this work.
+* **Measures of the evidence for a correlation**
+  ([#25](https://github.com/pscicluna/pybaycor/issues/25), raised in [#23](https://github.com/pscicluna/pybaycor/issues/23)): the Savage-Dickey Bayes factor is noisy when zero is
+  far in the tail of the posterior, and it depends directly on the prior density at
+  zero. Decided: the summary always reports the probability of the sign; the
+  probability that the correlation exceeds a threshold in size,
+  $P(|\rho| > \delta)$, is available for a threshold the user chooses (there is no
+  default, because the size that matters depends on the field); and the Bayes factor
+  stays, estimated on the Fisher $z$ scale, with the previous estimator still
+  available. Where the draws do not reach zero the Bayes factor is reported as a
+  lower bound, not as a number. A comparison by LOO is not part of this release (see
+  "Later").
 * **Missing entries integrated out** ([#12](https://github.com/pscicluna/pybaycor/issues/12), first step): missing entries of rows
   that are otherwise exact are integrated out analytically instead of being sampled.
   The model has one term per missingness pattern and its compilation time grows with
@@ -198,28 +205,29 @@ No change to the model or to the results of default fits.
   allow $\boldsymbol\Sigma$ (or the error scale) to depend on a covariate, for data
   whose intrinsic scatter is genuinely heteroscedastic. This changes the question
   being asked, so it will be an opt-in `scale_model=` option.
-
 * **LOO comparison** ([#43](https://github.com/pscicluna/pybaycor/issues/43)): comparing the models with and without correlation by
   their out-of-sample predictions. It is a weak test of a correlation (about half the
   classical z-score), needs a second fit and a pointwise likelihood that PyMC cannot
   provide for most pybaycor models, so it is considered as a predictive check only,
   after the batched term.
-* **Bayes factor from the learned harmonic mean estimator**
-  ([#47](https://github.com/pscicluna/pybaycor/issues/47)): an optional cross-check
-  of the Bayes factor from the evidences of the correlated and independent fits,
-  using the `harmonic` package. It suits models with few parameters, so it follows
-  the 0.5.0 work on the marginal likelihood.
-* **Censored entries without an uncertainty** ([#42](https://github.com/pscicluna/pybaycor/issues/42)): their limit is applied to the
-  true value, not to the measurement. From 0.4.0 the data object warns; whether the
-  model should do more is open.
+* **Bayes factor from the learned harmonic mean estimator** ([#47](https://github.com/pscicluna/pybaycor/issues/47)): an optional
+  cross-check of the Bayes factor from the evidences of the correlated and
+  independent fits, using the `harmonic` package. It suits models with few
+  parameters, so it follows the 0.5.0 work on the marginal likelihood.
+* **Censored entries without an uncertainty** ([#42](https://github.com/pscicluna/pybaycor/issues/42)): their limit is applied to
+  the true value, not to the measurement. From 0.4.0 the data object warns; whether
+  the model should do more is open.
 * **Detection limits in `from_xy()` and `plot_data()`** ([#44](https://github.com/pscicluna/pybaycor/issues/44)).
 * **Strict mode for missing data** ([#29](https://github.com/pscicluna/pybaycor/issues/29)): `missing="raise"`.
-* **SMC for the Normal model on mixed data** ([#40](https://github.com/pscicluna/pybaycor/issues/40)): fails inside PyMC's SMC kernel
-  on data mixing exact and uncertain entries; documented as unsupported, with
+* **SMC for the Normal model on mixed data** ([#40](https://github.com/pscicluna/pybaycor/issues/40)): fails inside PyMC's SMC
+  kernel on data mixing exact and uncertain entries; documented as unsupported, with
   `robust=True` or NUTS as the alternatives.
 
 ### Waiting on upstream
 
+* **conda-forge** ([#11](https://github.com/pscicluna/pybaycor/issues/11)): a feedstock and the matching installation
+  instructions wait on conda-forge's review of the recipe
+  ([conda-forge/staged-recipes#36077](https://github.com/conda-forge/staged-recipes/pull/36077)).
 * **Blackjax** ([#13](https://github.com/pscicluna/pybaycor/issues/13)): PyMC 6.3's
   blackjax wrapper is broken against released blackjax versions (it forwards a
   `progress_bar` keyword that the NUTS kernel rejects, and its chain-mapping code fails
@@ -228,5 +236,5 @@ No change to the model or to the results of default fits.
   problem is reported upstream as
   [pymc-devs/pymc#8367](https://github.com/pymc-devs/pymc/issues/8367), with a fix
   proposed in [pymc-devs/pymc#8373](https://github.com/pymc-devs/pymc/pull/8373) that
-  was not yet merged as of PyMC 6.4.0. Re-test when a release contains it, then drop
+  was not yet merged as of PyMC 6.5.1. Re-test when a release contains it, then drop
   the workaround.
