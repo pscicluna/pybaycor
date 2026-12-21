@@ -6,8 +6,46 @@ All notable changes to pybaycor are documented here. The format follows
 
 ## [0.4.0] - unreleased
 
+### Added
+
+- `BayesianCorrelation.sample_posterior_predictive()` simulates replicated data sets
+  from the posterior, in the units of the data, for posterior predictive checks
+  ([#10](https://github.com/pscicluna/pybaycor/issues/10)). It draws new true values
+  from the posterior of `mu`, `cov` and `nu`, applies the measurement model of each
+  entry (two-piece Normal noise, with the inferred error-scale factors), compares the
+  simulated values of censored entries with their limits, and keeps missing entries
+  missing. It works for every model structure, because it does not depend on how the
+  likelihood is expressed in the PyMC model. The result is an `xarray.DataTree` with
+  `posterior_predictive` and `observed_data` groups, which hold all variables in one
+  `(point, feature)` array with `NaN` for missing entries (`observed_data` holds the
+  input as it is recorded for the comparison: a one-sided limit by its limit, an
+  interval by the midpoint of its bounds), and a `censoring` group with the masks of
+  censored entries and the kind of censoring of each. The variables
+  `posterior_chain` and `posterior_draw` are always present and record which
+  posterior draw each replicated data set was simulated from, which with `draws=`
+  cannot be read from its labels. It is not meant to be passed to the
+  `arviz.plot_ppc_*` functions as it is, because they would pool the variables into
+  one distribution.
+- `prob_outside_rope`, the posterior probability `P(|rho - ref_val| > rope)` that a
+  correlation is larger in size than a threshold: as a function, as
+  `BayesianCorrelation.prob_outside_rope(i, j, rope=...)`, and as the column
+  `prob_outside_rope` of `correlation_summary(rope=...)`. There is no default
+  threshold, and the column is absent unless `rope` is given. `rope` is the
+  half-width of a closed region centred on `ref_val`; values that are not positive
+  finite numbers, or that cover every correlation, raise `ValueError`.
+- The model page describes the four measures of significance side by side, and what
+  each depends on.
+
 ### Changed
 
+- The simulation of synthetic data sets in `null_pvalue()` moved to an internal module
+  that `sample_posterior_predictive()` shares. The results of `null_pvalue()` are
+  the same as in 0.3.2, including for a given `random_seed`. The simulator now raises
+  a `ValueError` for a non-finite mean, scale or covariance, for a `nu` that is not
+  finite and positive and for error-scale factors that are not finite and positive
+  (a diverged or failed fit), instead of returning `NaN` data.
+- `CorrelationData` warns when an interval-censored entry is given a value outside
+  its bounds. The value is still accepted, because the model uses only the bounds.
 - **The Bayes factor is estimated differently, so reported `bf10` values change**
   ([#25](https://github.com/pscicluna/pybaycor/issues/25)). The quantity is the same
   Savage-Dickey ratio; what changes is the estimate of the posterior density at the
@@ -42,17 +80,6 @@ All notable changes to pybaycor are documented here. The format follows
   samples that contain `nan`, and returns `nan` for samples that are all equal,
   whichever the method.
 
-### Added
-
-- `prob_outside_rope`, the posterior probability `P(|rho - ref_val| > rope)` that a
-  correlation is larger in size than a threshold: as a function, as
-  `BayesianCorrelation.prob_outside_rope(i, j, rope=...)`, and as the column
-  `prob_outside_rope` of `correlation_summary(rope=...)`. There is no default
-  threshold, and the column is absent unless `rope` is given. `rope` is the
-  half-width of a closed region centred on `ref_val`; values that are not positive
-  finite numbers, or that cover every correlation, raise `ValueError`.
-- The model page describes the four measures of significance side by side, and what
-  each depends on.
 
 ## [0.3.2] - 2026-12-20
 
