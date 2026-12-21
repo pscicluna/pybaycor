@@ -239,7 +239,7 @@ was used:
 | `calibration` | p-value | cost | what it is |
 |---|---|---|---|
 | `"none"` (default) | ArviZ's test of uniformity as it is (median over 10 tie-breaking draws); the panel says "uncalibrated" | fastest | too large for a fitted posterior, so it errs on the side of not rejecting; no stated level |
-| `"single_draw"` | all replicated data sets are simulated from **one** posterior draw, with which the input is exchangeable if the model is correct; the statistic of the input is ranked among those of 99 of them, each treated as the data. Repeated for 9 posterior draws and combined by twice the median of the 9 p-values | a few seconds per variable; no further fit | a valid p-value (at most `a` with probability at most `a`), conservative because of the factor of two |
+| `"single_draw"` | all replicated data sets are simulated from **one** posterior draw, with which the input is exchangeable if the model is correct and its parameters come from the prior; the statistic of the input is ranked among those of 99 of them, each treated as the data. Repeated for 9 posterior draws and combined by 1.8 times the median of the 9 p-values | a few seconds per variable; no further fit | a valid p-value (at most `a` with probability at most `a`) under that condition, and approximately for priors that are weak next to the data; conservative because of the factor |
 | `"refit"` | rank of the statistic among those of 49 data sets replicated from the posterior, each fitted anew and compared with replicates from its own fit | 49 complete fits | accounts for the fit; the only option with much power against mild misfits |
 
 `"single_draw"` and `"refit"` simulate from the fit, so they are options of
@@ -249,7 +249,10 @@ replicated data sets of `ppc`; the calibration changes the p-value, and the pane
 gives the number of draws or refits behind it. `n_calibration=` changes the number of
 reference data sets and `calibration_draws=` the number of posterior draws of
 `"single_draw"`. The smallest p-value that can be shown is `1 / (n_calibration + 1)`
-for `"refit"` and twice that for `"single_draw"` (0.02 by default).
+for `"refit"` and for `"single_draw"` with `calibration_draws=1`, and 1.8 times that
+for the nine draws of `"single_draw"` (0.018 by default). If it is above 0.05 the
+check cannot reject at that level, and a warning says so: fewer than 19 refits, or
+fewer than 35 reference data sets for nine draws.
 
 ```python
 bc.plot_ppc("pit", random_seed=1)  # ArviZ's p-value, uncalibrated
@@ -263,16 +266,36 @@ bc.plot_ppc(  # also accounts for the fit; slow (49 fits)
 )
 ```
 
-Why one posterior draw: the parameters that generated the data, and a draw from the
-posterior given the data, have the same joint distribution with the data. So if the
-model is correct, the input is distributed like the data sets replicated from that
-one draw, and its rank among them is uniform. The p-value of one draw is therefore
-exact, but it depends on which draw was picked (for one data set from the model it
-ranged from 0.10 to 0.95 over 30 seeds), so several draws are combined. Twice the
-median of their p-values is a valid p-value whatever the dependence between them;
-the factor of two is the price, and it is the same for any number of draws. With
-`calibration_draws=1` the p-value of the single draw is shown as it is: exact and
-more powerful, but different for every seed, so fix the seed before looking.
+Why one posterior draw: if the parameters that generated the data were drawn from
+the prior, they and a draw from the posterior given the data have the same joint
+distribution with the data. So if the model is correct, the input is distributed
+like the data sets replicated from that one draw, and its rank among them is
+uniform. Two conditions are attached to this.
+
+* The parameters must come from the prior. For the fixed parameters of a real data
+  set the statement is an approximation: good when the prior is weak next to the
+  data, and worse the more the two disagree. A prior in conflict with the data makes
+  the p-value of one draw too small too often: in a Normal model of 10 points with a
+  standard Normal prior of the mean, a true mean of 0, 2 and 3 gave rejections at
+  0.05 in 4.7%, 6.9% and 9.5% of 1500 data sets. The priors of pybaycor are set in
+  standardised units by default, which keeps them weak next to the data, but this
+  has not been measured with them.
+* The draw must be one from the posterior. A variational approximation
+  (`method="advi"`, `"fullrank_advi"`, `"pathfinder"`) is usually narrower than the
+  posterior, and `plot_ppc()` warns when `"single_draw"` is used with such a fit.
+
+The p-value of one draw also depends on which draw was picked (for one data set from
+the model it ranged from 0.10 to 0.95 over 30 seeds), so several draws are combined.
+The median of `n` p-values, their `k`-th smallest, times `n / k` is a valid p-value
+whenever each of them is, whatever the dependence between them (Rüger 1978): the
+factor is 1.8 for the nine draws of the default and 2 for an even number. It is the
+price of the combination, and it also absorbs a moderate excess of small p-values
+of the single draws. (Against a factor of 2 it lowers the p-value shown, but with 39
+or 99 reference data sets, whose p-values are multiples of 1/40 or 1/100, it rejects
+at 0.05 in exactly the same cases; the rejections in the table below are the same
+with either.) With `calibration_draws=1` the p-value of the single draw is
+shown as it is: more powerful, but different for every seed, so fix the seed before
+looking, and without that margin.
 
 Measured in simulations without a sampler (one variable with a Normal model and the
 exact posterior of its mean and scatter in place of a fit; rejections at 0.05):
@@ -295,9 +318,10 @@ draw was 4.7%, 5.7%, 3.9% and 4.2% at the four fractions of censored entries, ea
 with an error of 0.8%.) The slow test suite repeats these simulations with fewer
 trials (`tests/test_pit_calibration.py`).
 
-Three things follow. First, `"single_draw"` gives the p-value a guaranteed level at
-the cost of a little power: it rejected somewhat less often than `"none"` in every
-case but one. That is why `"none"` remains the default. Second, neither of them has
+Three things follow. First, `"single_draw"` gives the p-value a stated level,
+under the conditions above, at the cost of a little power: it rejected somewhat
+less often than `"none"` in every case but one. That is why `"none"` remains the
+default. Second, neither of them has
 much power against moderately heavy tails (Student-t with 5 degrees of freedom
 above), which is the case `robust=True` is for: a small p-value is evidence against
 the model, but a large one is weak evidence for it. Do not read a large p-value as
@@ -306,8 +330,8 @@ two fits. Third, each panel has a p-value of its own and nothing is corrected fo
 there being several: with `k` variables, compare the smallest with `0.05 / k` to
 test the model as a whole.
 
-For a variable with censored entries `"single_draw"` is conservative rather than
-exact. Only the entries that are censored in the input can be censored in a
+For a variable with censored entries `"single_draw"` is conservative even under
+those conditions. Only the entries that are censored in the input can be censored in a
 replicated data set, so the input is tied with its replicates in every such entry
 and a replicated data set in some of them, and the random numbers of tied entries
 are spread evenly. That makes the PIT values of the input more regular than those of
@@ -337,10 +361,19 @@ except pbc.PitRefitError as err:
         ppc=ppc,
         random_seed=1,
         calibration="refit",
-        refit_reference=err.reference,
+        refit_reference=err,  # or err.reference
         refit_kwargs={"target_accept": 0.95},
     )
 ```
+
+The statistics record what they were computed for (`err.reference.fingerprint`: the
+data, the model, the number of replicated data sets, `method`, the method of the
+fits, and an integer `random_seed`), and a call that differs in any of these refuses
+them, because statistics of other data or settings are not a reference for this
+check. A plain `dict` of statistics is accepted with a warning. Lowering
+`n_calibration` to the number of completed refits, to use them as they are, leaves
+out the data set whose fit failed, and with it the kind of data set that makes the
+fit fail, so that reference is a selected one.
 
 How much the p-value depends on the seed depends on what is random. With a given
 `ppc` only the tie-breaking numbers are, and the uncalibrated p-value hardly moves:
@@ -353,8 +386,8 @@ simulated anew for every call, as they are without `ppc=`, it ranged from 0.445 
 is sensitive to a few entries in the tails and both ranges are wider: 0.060 to 0.115
 and 0.013 to 0.178 for a data set from a Student-t distribution with 5 degrees of
 freedom. The p-value of `"single_draw"` is simulated anew whatever `ppc` is given: it
-ranged from 0.73 to 1 and from 0.27 to 1 for the two data sets from the model, and
-from 0.07 to 0.37 for the Student-t one. Fix `random_seed` before looking at the
+ranged from 0.66 to 1 and from 0.24 to 1 for the two data sets from the model, and
+from 0.06 to 0.33 for the Student-t one. Fix `random_seed` before looking at the
 result, and do not choose among seeds.
 
 `plot_ppc()` warns when the entries of a variable are tied with more than half of
@@ -382,8 +415,8 @@ posterior draw picked at random. This also holds for a fit with a single draw
 they show the scatter of the data but not the uncertainty of the parameters. The PIT
 check warns below 100 replicated data sets: a PIT value is resolved in steps of about
 one over their number, which blurs the curve and costs the check its power.
-`calibration="single_draw"` needs draws from the posterior and is refused for a fit
-with a single one.
+`calibration="single_draw"` needs draws from the posterior: it is refused for a fit
+with a single one (`method="map"`) and warns for a variational approximation.
 
 For the PIT check, `method=` chooses ArviZ's test of uniformity (`"pot_c"` by default,
 `"prit_c"` or `"piet_c"`). `method="envelope"` fails inside ArviZ (arviz-plots 1.3) and

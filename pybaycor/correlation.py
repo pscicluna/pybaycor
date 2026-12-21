@@ -6,6 +6,7 @@ backwards compatibility with pybaycor ≤ 0.2 and only pre-set its options.
 
 from __future__ import annotations
 
+import hashlib
 import operator
 import os
 import warnings
@@ -34,6 +35,7 @@ __all__ = [
     "HierarchicalBayesianCorrelation",
     "HierarchicalRobustBayesianCorrelation",
     "PitRefitError",
+    "RefitReference",
     "RobustBayesianCorrelation",
 ]
 
@@ -52,9 +54,10 @@ class PitRefitError(RuntimeError):
     ----------
     completed : int
         Number of refits that were completed before the failure.
-    reference : dict of str to numpy.ndarray
-        The test statistics of the completed refits, one array per data variable.
-        Pass it as ``refit_reference=`` to
+    reference : RefitReference
+        The test statistics of the completed refits, one array per data variable: a
+        ``dict`` that also records what the statistics were computed for
+        (``fingerprint``). Pass it, or the error itself, as ``refit_reference=`` to
         :meth:`BayesianCorrelation.plot_ppc` to fit only the remaining ones.
     """
 
@@ -62,6 +65,30 @@ class PitRefitError(RuntimeError):
         super().__init__(message)
         self.completed = completed
         self.reference = reference
+
+
+class RefitReference(dict):  # type: ignore[type-arg]
+    """Test statistics of completed refits, with a record of what they belong to.
+
+    A ``dict`` of one array of statistics per data variable, as
+    :attr:`PitRefitError.reference` holds it.
+
+    Attributes
+    ----------
+    fingerprint : dict of str to object
+        What the statistics were computed for: a digest of the data, the number of
+        replicated data sets, the ``method`` of the test, the settings of the model,
+        the method of the fits, and the ``random_seed`` if it was an integer
+        (``None`` otherwise). :meth:`BayesianCorrelation.plot_ppc` compares it with
+        the call in which the statistics are reused.
+    """
+
+    def __init__(self, statistics: Mapping[str, Any], fingerprint: Mapping[str, Any]) -> None:
+        super().__init__(statistics)
+        self.fingerprint = dict(fingerprint)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (type(self), (dict(self), self.fingerprint))
 
 
 def _fit_problems(idata: xr.DataTree) -> tuple[bool, float]:
@@ -1091,7 +1118,8 @@ class BayesianCorrelation:
         ``n_rep`` data sets are replicated from that one draw, and the statistic of
         the PIT check of the input against them is ranked among those of
         ``n_reference`` of the replicated data sets, each treated as the data in turn.
-        The p-values of the draws are combined by twice their median, per variable.
+        The p-values of the draws are combined by their median times ``n / k``
+        (:func:`pybaycor.plotting._combined_p_value`), per variable.
         """
         from . import plotting
 
@@ -1115,6 +1143,29 @@ class BayesianCorrelation:
         combined = {name: plotting._combined_p_value(ps) for name, ps in p_values.items()}
         return combined, int(picks.size)
 
+    def _refit_fingerprint(
+        self,
+        n_rep: int,
+        method: str,
+        build: Mapping[str, Any],
+        settings: Mapping[str, Any],
+        seed: int | None,
+    ) -> dict[str, Any]:
+        """Return what the statistics of refits belong to, for :class:`RefitReference`."""
+        d = self.data
+        digest = hashlib.sha256()
+        for array in (recorded_values(d), d.sigma, d.censoring, d.lower, d.upper):
+            digest.update(np.ascontiguousarray(np.asarray(array, dtype=float)).tobytes())
+        digest.update(repr([str(v) for v in d.names]).encode())
+        return {
+            "data": digest.hexdigest(),
+            "number of replicated data sets": int(n_rep),
+            "method": str(method),
+            "model settings": repr(sorted((key, repr(value)) for key, value in build.items())),
+            "fit method": str(settings.get("method", "nuts")),
+            "random_seed": seed,
+        }
+
     def _pit_refit_reference(
         self,
         n_rep: int,
@@ -1123,6 +1174,7 @@ class BayesianCorrelation:
         method: str,
         refit_kwargs: dict[str, Any] | None,
         given: Any = None,
+        seed: int | None = None,
     ) -> dict[str, np.ndarray]:
         """Return the PIT test statistics of refits, the reference of ``calibration="refit"``.
 
@@ -1136,12 +1188,54 @@ class BayesianCorrelation:
         call (:attr:`PitRefitError.reference`); only the remaining ones are fitted.
         Every refit has a random generator of its own, the child of ``rng`` at its
         index, so the remaining refits are the ones the earlier call would have made.
+        ``seed`` is the ``random_seed`` of the call if it is an integer; it is part
+        of the fingerprint of the statistics, which ``given`` must match.
         """
         from . import plotting
 
         names = [str(v) for v in self.data.names]
         reference: dict[str, list[float]] = {name: [] for name in names}
+        settings = {**self.fit_kwargs, "progressbar": False, **(refit_kwargs or {})}
+        build = {
+            "robust": self.robust,
+            "priors": self.priors,
+            "error_scale": self.error_scale,
+            "standardize": self.standardize,
+            "transform": self.info.transform,
+        }
+        fingerprint = self._refit_fingerprint(n_rep, method, build, settings, seed)
+        skip = (os.path.dirname(__file__) + os.sep,)
+        if isinstance(given, PitRefitError):
+            given = given.reference
         if given is not None:
+            earlier = getattr(given, "fingerprint", None)
+            if earlier is None:
+                warnings.warn(
+                    "refit_reference is a plain mapping, so it cannot be checked that "
+                    "its statistics were computed for these data, this model, this "
+                    "number of replicated data sets and this method; pass the "
+                    "PitRefitError of the earlier call, or its reference attribute, "
+                    "to have that checked.",
+                    UserWarning,
+                    skip_file_prefixes=skip,
+                )
+            else:
+                differing = [
+                    key
+                    for key, value in fingerprint.items()
+                    if earlier.get(key) != value
+                    and not (key == "random_seed" and None in (value, earlier.get(key)))
+                ]
+                if differing:
+                    raise ValueError(
+                        "refit_reference holds statistics of refits that were made for "
+                        f"something else: {', '.join(differing)} differ"
+                        f"{'s' if len(differing) == 1 else ''} from the call that "
+                        "computed them. Statistics of other data, another model, another "
+                        "number of replicated data sets or another method are not a "
+                        "reference for this check; repeat the call without "
+                        "refit_reference=, or with the settings of the earlier call."
+                    )
             try:
                 reference = {
                     name: [float(v) for v in np.asarray(given[name], dtype=float).ravel()]
@@ -1163,14 +1257,6 @@ class BayesianCorrelation:
         post = self._require_fit()["posterior"].to_dataset()
         sizes = [post["mu"].sizes[dd] for dd in ("chain", "draw") if dd in post["mu"].dims]
         n_post = int(np.prod(sizes)) if sizes else 1
-        settings = {**self.fit_kwargs, "progressbar": False, **(refit_kwargs or {})}
-        build = {
-            "robust": self.robust,
-            "priors": self.priors,
-            "error_scale": self.error_scale,
-            "standardize": self.standardize,
-            "transform": self.info.transform,
-        }
         d = self.data
         shared_model: Any = None
         shared_info: ModelInfo | None = None
@@ -1203,15 +1289,20 @@ class BayesianCorrelation:
                 tree = _predictive_tree(rep_data, refit_post, n_rep, child, True)
                 results = plotting._ppc_pit_results(tree, child, method)
             except Exception as err:
-                completed = {name: np.asarray(values) for name, values in reference.items()}
+                completed = RefitReference(
+                    {name: np.asarray(values) for name, values in reference.items()},
+                    fingerprint,
+                )
                 raise PitRefitError(
                     f"Refit {k + 1} of {n_reference} for calibration='refit' failed "
                     f"({type(err).__name__}: {err}); {k} had been completed. Their "
-                    "statistics are in the reference attribute of this error: pass them "
-                    "as refit_reference= with the same random_seed (and ppc=, if one was "
-                    "given) to fit only the remaining ones, after changing refit_kwargs= "
-                    "if the fit itself failed, or lower n_calibration to use them as "
-                    "they are.",
+                    "statistics are in the reference attribute of this error: pass it "
+                    "(or the error) as refit_reference= with the same random_seed (and "
+                    "ppc=, if one was given) to fit only the remaining ones, after "
+                    "changing refit_kwargs= if the fit itself failed. Lowering "
+                    "n_calibration to use them as they are leaves out the data set whose "
+                    "fit failed, and with it the kind of data set that makes the fit "
+                    "fail, so the reference is then a selected one.",
                     completed=k,
                     reference=completed,
                 ) from err
@@ -1226,7 +1317,6 @@ class BayesianCorrelation:
                 )
             )
             fewest = size if fewest is None else min(fewest, size)
-        skip = (os.path.dirname(__file__) + os.sep,)
         if divergent or unconverged:
             warnings.warn(
                 f"Of the {n_reference - done} refits of calibration='refit', {divergent} "
@@ -1327,12 +1417,17 @@ class BayesianCorrelation:
               uniformity without calibration. With a fitted posterior it is too
               large, so the check errs on the side of not rejecting.
             * ``"single_draw"`` compares the input with replicated data sets that all
-              come from one draw of the posterior, with which the input is
-              exchangeable if the model is correct, and ranks the test statistic of
+              come from one draw of the posterior, and ranks the test statistic of
               the input among those of ``n_calibration`` of these replicated data
-              sets. This is repeated for ``calibration_draws`` posterior draws and
-              the p-values are combined by twice their median. No further fit; a
-              few seconds per variable.
+              sets. The input and these data sets are exchangeable if the model is
+              correct and its parameters were drawn from the prior, and nearly so
+              for priors that are weak next to the data. This is repeated for
+              ``calibration_draws`` posterior draws and the p-values are combined by
+              their median times ``n / k`` (1.8 for nine draws). No further fit; a
+              few seconds per variable. It needs draws from the posterior itself: a
+              variational approximation (``method="advi"``, ``"fullrank_advi"`` or
+              ``"pathfinder"``) is not covered by the argument, and a warning says
+              so.
             * ``"refit"`` ranks the statistic among those of ``n_calibration`` data
               sets replicated from the posterior, each fitted anew and compared with
               replicates from its own fit, so that the reference includes the effect
@@ -1349,15 +1444,22 @@ class BayesianCorrelation:
             Number of reference data sets: for ``"single_draw"`` 99 replicated data
             sets per posterior draw (all of them if there are fewer), for ``"refit"``
             49 refits. The smallest p-value that can be shown is
-            ``1 / (n_calibration + 1)`` for ``"refit"`` and twice that for
-            ``"single_draw"``.
+            ``1 / (n_calibration + 1)`` for ``"refit"`` and for ``"single_draw"``
+            with ``calibration_draws=1``, and that times the factor of the
+            combination for ``"single_draw"`` otherwise (1.8 for nine draws, so
+            0.018 by default). A warning is given if it is above 0.05, so that the
+            check could not reject at that level: for ``"refit"`` with fewer than 19
+            refits, for ``"single_draw"`` with fewer than 35 reference data sets
+            for nine draws (39 for an even number of draws).
         calibration_draws : int, optional
             Number of posterior draws of ``calibration="single_draw"``, 9 by default
             (all the draws of the fit if it has fewer). Each costs as many replicated
             data sets as the check of the input uses. With 1, the p-value of the one
-            draw is shown as it is, without the factor of two: exact and more
-            powerful, but it differs from draw to draw, so fix ``random_seed``
-            before looking at it.
+            draw is shown as it is, without a factor: more powerful, but it differs
+            from draw to draw, so fix ``random_seed`` before looking at it. It is a
+            valid p-value under the condition given for ``"single_draw"`` above, and
+            can reject a correct model too often when the prior is in conflict with
+            the data, which the combination of several draws absorbs in part.
         refit_kwargs : dict, optional
             Settings of the fits of ``calibration="refit"``, which override those of
             the fit of the input (``draws``, ``tune``, ``chains``, ``method``,
@@ -1371,13 +1473,17 @@ class BayesianCorrelation:
             posterior draws more than once if it has fewer draws than there are
             replicated data sets, and a warning says so when the fit of the input
             has more.
-        refit_reference : mapping of str to array-like, optional
-            Test statistics of refits completed in an earlier call that failed, the
-            ``reference`` attribute of the :class:`~pybaycor.PitRefitError` it
-            raised. Only the remaining ``n_calibration - len`` refits are fitted.
+        refit_reference : PitRefitError or RefitReference, optional
+            Test statistics of refits completed in an earlier call that failed: the
+            :class:`~pybaycor.PitRefitError` it raised, or its ``reference``
+            attribute. Only the remaining ``n_calibration - len`` refits are fitted.
             With the same ``random_seed`` and the same ``ppc`` these are the refits
             the earlier call had still to make. The statistics are only meaningful
-            for the same data, model, number of replicated data sets and ``method``.
+            for the same data, model, number of replicated data sets, ``method``
+            and method of the fits; they carry a record of these, and of an integer
+            ``random_seed``, and are rejected if this call differs in any of them. A
+            plain mapping of names to statistics is accepted with a warning,
+            because it cannot be checked.
         plotfile : str, optional
             Save the figure to this file.
         show : bool, default False
@@ -1401,8 +1507,9 @@ class BayesianCorrelation:
             ``calibration="single_draw"`` on a fit with a single posterior sample
             (``method="map"``), ``calibration="single_draw"`` or ``"refit"`` with a
             ``ppc`` made with ``recensor=False``, ``random_seed`` in
-            ``refit_kwargs``, an option given with a calibration it does not apply
-            to, and everything :func:`pybaycor.plotting.plot_ppc` rejects.
+            ``refit_kwargs``, a ``refit_reference`` that was computed for other data
+            or settings, an option given with a calibration it does not apply to,
+            and everything :func:`pybaycor.plotting.plot_ppc` rejects.
 
         Warns
         -----
@@ -1410,7 +1517,10 @@ class BayesianCorrelation:
             With ``calibration="refit"``, if refits had divergent transitions or an
             R-hat above 1.05 (their statistics are used all the same), and if the
             refits have fewer posterior draws than replicated data sets are simulated
-            from each while the fit of the input does not. See also
+            from each while the fit of the input does not; if ``refit_reference`` is
+            a plain mapping. With ``calibration="single_draw"``, for a fit by a
+            variational approximation. With either, if the smallest p-value that
+            can be shown is above 0.05. See also
             :func:`pybaycor.plotting.plot_ppc`.
 
         See Also
@@ -1487,18 +1597,53 @@ class BayesianCorrelation:
             # children of rng, and with them the PIT values drawn in the panels, the
             # same as without calibration.
             own = np.random.default_rng(int(rng.integers(2**63)))
+            skip = (os.path.dirname(__file__) + os.sep,)
             if calibration == "single_draw":
+                approximate = self.fit_kwargs.get("method")
+                if approximate in ("advi", "fullrank_advi", "pathfinder"):
+                    warnings.warn(
+                        "calibration='single_draw' rests on draws from the posterior, "
+                        f"and method={approximate!r} draws from an approximation of it, "
+                        "which is usually too narrow: the p-value is then not a "
+                        "calibrated one and tends to be too small.",
+                        UserWarning,
+                        skip_file_prefixes=skip,
+                    )
                 p_values, used = self._pit_single_draw(
                     n_rep, int(calibration_draws), n_calibration, own, method
                 )
                 calibrated = plotting._PitCalibration(
                     p_values=p_values, detail=f"{used} draw{'s' if used != 1 else ''}"
                 )
+                n_ref = min(n_calibration, n_rep)
+                floor = plotting._combination_factor(used) / (n_ref + 1)
+                reason = (
+                    f"{n_ref} reference data sets for each of {used} posterior "
+                    f"draw{'s' if used != 1 else ''}"
+                )
             else:
+                seed = (
+                    int(random_seed)
+                    if isinstance(random_seed, (int, np.integer))
+                    and not isinstance(random_seed, bool)
+                    else None
+                )
                 reference = self._pit_refit_reference(
-                    n_rep, n_calibration, own, method, refit_kwargs, refit_reference
+                    n_rep, n_calibration, own, method, refit_kwargs, refit_reference, seed
                 )
                 used = len(next(iter(reference.values())))
+                floor = 1 / (used + 1)
+                reason = f"{used} refit{'s' if used != 1 else ''}"
+            if floor > 0.05 * (1 + 1e-9):
+                warnings.warn(
+                    f"With {reason}, the p-value of calibration={calibration!r} cannot "
+                    f"be smaller than {floor:.3g}, so the check cannot reject at 0.05; "
+                    "raise n_calibration (and, for 'single_draw', the number of "
+                    "replicated data sets, draws=, if it is the smaller).",
+                    UserWarning,
+                    skip_file_prefixes=skip,
+                )
+            if calibration == "refit":
                 calibrated = plotting._PitCalibration(
                     reference=reference, detail=f"{used} refit{'s' if used != 1 else ''}"
                 )

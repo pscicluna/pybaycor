@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pickle
 import re
 import warnings
 
@@ -17,6 +18,7 @@ from pybaycor.plotting import _GID_OBSERVED as GID_OBSERVED
 from pybaycor.plotting import _GID_PVALUE as GID_PVALUE
 from pybaycor.plotting import _GID_REPLICATE as GID_REPLICATE
 from pybaycor.plotting import (
+    _combination_factor,
     _combined_p_value,
     _pit_ranks,
     _pit_statistic,
@@ -1040,16 +1042,35 @@ def test_pit_statistic_is_ranked_among_reference_statistics():
         pit_result(obs, rep, rng, reference={"w": [0.5]})
 
 
-def test_p_values_are_combined_by_twice_their_median():
-    # The lower of the two middle values for an even number, and never more than 1.
+def test_p_values_are_combined_by_their_median_times_n_over_k():
+    # The k-th smallest of n, with k = (n + 1) // 2 (the lower of the two middle
+    # values for an even number), times n / k, and never more than 1.
+    assert [_combination_factor(n) for n in (1, 2, 3, 4, 5, 9)] == pytest.approx(
+        [1, 2, 1.5, 2, 5 / 3, 1.8]
+    )
     assert _combined_p_value([0.3]) == 0.3  # one p-value needs no correction
     assert _combined_p_value([0.3, 0.3]) == pytest.approx(0.6)
-    assert _combined_p_value([0.04, 0.01, 0.2]) == pytest.approx(0.08)
+    assert _combined_p_value([0.04, 0.01, 0.2]) == pytest.approx(0.06)
     assert _combined_p_value([0.4, 0.01, 0.02, 0.03]) == pytest.approx(0.04)
     assert _combined_p_value([0.9, 0.6, 0.7]) == 1.0
-    assert _combined_p_value(np.full(9, 0.01)) == pytest.approx(0.02)
+    assert _combined_p_value(np.full(9, 0.01)) == pytest.approx(0.018)
     with pytest.raises(ValueError, match="no p-values"):
         _combined_p_value([])
+    # The factor cannot be smaller. Nine p-values of which, with probability 0.05,
+    # five chosen at random are uniform below 0.05 * 5 / 9 and the others above it,
+    # and which otherwise are all uniform above that value: each of them is uniform,
+    # and the combination is at most 0.05 with probability 0.05 exactly.
+    rng = np.random.default_rng(30)
+    cut, small = 0.05 * 5 / 9, 0
+    first = []
+    for _ in range(20000):
+        p = rng.uniform(cut, 1, size=9)
+        if rng.uniform() < 0.05:
+            p[rng.permutation(9)[:5]] = rng.uniform(0, cut, size=5)
+        first.append(p[0])
+        small += _combined_p_value(p) <= 0.05
+    assert abs(np.mean(np.asarray(first) <= cut) - cut) < 4 * np.sqrt(cut / 20000)
+    assert abs(small / 20000 - 0.05) < 4 * np.sqrt(0.05 * 0.95 / 20000)
     # Valid under any dependence: with identical p-values, the worst case for a
     # median, and with independent ones, the result is at most a with probability
     # at most a. (Deterministic: the p-values are an exact grid of 1000 values.)
@@ -1477,11 +1498,11 @@ def test_plot_ppc_single_draw_calibration(monkeypatch):
         # Ranks among 19 replicated data sets of the same draw...
         assert all(abs(p * 20 - round(p * 20)) < 1e-9 and p >= 1 / 20 for p in per_draw)
         assert all(results[name].n_reference == 19 for _, _, results in spy.results)
-        # ...combined by twice their median: the third smallest of five.
+        # ...combined by their median, the third smallest of five, times 5 / 3.
         (text,) = shown[name][1]
         match = re.fullmatch(r"p=([0-9.]+) \(single-draw calibration, 5 draws\)", text)
         assert match
-        assert float(match.group(1)) == pytest.approx(min(1, 2 * sorted(per_draw)[2]), abs=6e-3)
+        assert float(match.group(1)) == pytest.approx(min(1, 5 / 3 * sorted(per_draw)[2]), abs=6e-3)
     # The same seed gives the same p-values; another seed, other posterior draws.
     again = pit_panels_of(bc, calibration_draws=5, n_calibration=19, method="prit_c", **options)
     assert [sample for _, sample, _ in spy.simulations[7:]] == picked
@@ -1530,6 +1551,103 @@ def test_plot_ppc_single_draw_calibration_defaults_and_limits(monkeypatch):
         bc.plot_ppc("pit", draws=120, calibration="single_draw")
 
 
+def test_plot_ppc_single_draw_calibration_with_one_draw(monkeypatch):
+    bc = censored_unfitted(limit=0.0)
+    bc.trace = varying_posterior()
+    spy = SingleDrawSpy(monkeypatch)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        shown = pit_panels_of(
+            bc, draws=120, random_seed=2, calibration="single_draw", calibration_draws=1
+        )
+    # 1 / 100 can be shown, so there is nothing to warn about.
+    assert not [w for w in record if "cannot reject" in str(w.message)]
+    assert len(spy.simulations) == 2 and len(spy.results) == 1
+    for name in ("a", "b"):
+        # The p-value of the one draw as it is, a rank among 99, without a factor.
+        p_value = spy.results[0][2][name].p_value
+        assert abs(p_value * 100 - round(p_value * 100)) < 1e-9
+        (text,) = shown[name][1]
+        match = re.fullmatch(r"p=([0-9.]+) \(single-draw calibration, 1 draw\)", text)
+        assert match and float(match.group(1)) == pytest.approx(p_value, abs=6e-3)
+
+
+def test_plot_ppc_calibration_warns_when_it_cannot_reject(monkeypatch):
+    bc = censored_unfitted(limit=0.0)
+    bc.trace = varying_posterior()
+    options = {"draws": 120, "random_seed": 2, "calibration": "single_draw"}
+    # Five draws: 5 / 3 of a rank among 19 is at least 0.083.
+    with pytest.warns(UserWarning, match="cannot reject at 0.05") as record:
+        plt.close(bc.plot_ppc("pit", calibration_draws=5, n_calibration=19, **options))
+    (warning,) = [w for w in record if "cannot reject" in str(w.message)]
+    assert "19 reference data sets for each of 5 posterior draws" in str(warning.message)
+    assert "cannot be smaller than 0.0833" in str(warning.message)
+    assert warning.filename == THIS_FILE
+    # The number of replicated data sets limits that of the reference data sets.
+    with pytest.warns(UserWarning, match="30 reference data sets for each of 9"):
+        plt.close(bc.plot_ppc("pit", **{**options, "draws": 30}))
+    # Nine draws can reject with 35 reference data sets (1.8 / 36), one with 19.
+    for settings in (
+        {"n_calibration": 35},
+        {"n_calibration": 19, "calibration_draws": 1},
+        {},
+    ):
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            plt.close(bc.plot_ppc("pit", **options, **settings))
+        assert not [w for w in record if "cannot reject" in str(w.message)]
+    # Fewer than 19 refits cannot either.
+    RefitSpy(monkeypatch)
+    with pytest.warns(UserWarning, match="With 5 refits, the p-value .* 0.167"):
+        plt.close(bc.plot_ppc("pit", draws=40, random_seed=2, calibration="refit", n_calibration=5))
+
+
+def test_plot_ppc_single_draw_warns_for_an_approximate_posterior():
+    bc = censored_unfitted(limit=0.0)
+    bc.trace = varying_posterior()
+    options = {"draws": 120, "random_seed": 2, "calibration": "single_draw"}
+    for method in ("advi", "fullrank_advi", "pathfinder"):
+        bc.fit_kwargs = {"method": method}
+        with pytest.warns(UserWarning, match="draws from an approximation") as record:
+            plt.close(bc.plot_ppc("pit", calibration_draws=1, **options))
+        (warning,) = [w for w in record if "approximation" in str(w.message)]
+        assert repr(method) in str(warning.message) and warning.filename == THIS_FILE
+    for method in ("nuts", "smc"):
+        bc.fit_kwargs = {"method": method}
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            plt.close(bc.plot_ppc("pit", calibration_draws=1, **options))
+        assert not [w for w in record if "approximation" in str(w.message)]
+
+
+def test_reference_data_sets_are_ranked_among_all_the_others(monkeypatch):
+    # Every row, the input and each reference data set, is ranked among all the
+    # other rows: a reference data set among the input and the other replicated
+    # data sets, not among the replicated data sets alone.
+    import pybaycor.plotting as plotting
+
+    rng = np.random.default_rng(41)
+    obs, rep = rng.normal(size=25), rng.normal(size=(12, 25))
+    rep[3] = obs + 1e-3  # just above the input in every entry
+    seen = {}
+    statistic = plotting._pit_statistic
+
+    def spy(below, ties, n, *args, **kwargs):
+        seen.update(below=below.copy(), ties=ties.copy(), n=n)
+        return statistic(below, ties, n, *args, **kwargs)
+
+    monkeypatch.setattr(plotting, "_pit_statistic", spy)
+    pit_result(obs, rep, np.random.default_rng(1), n_reference=12)
+    stacked = np.concatenate([obs[None], rep])
+    assert seen["n"] == 13 and seen["below"].shape == (13, 25)
+    for row in range(13):
+        others = np.delete(stacked, row, axis=0)
+        np.testing.assert_array_equal(seen["below"][row], (others < stacked[row]).sum(axis=0))
+        np.testing.assert_array_equal(seen["ties"][row], (others == stacked[row]).sum(axis=0))
+    # Left out, the input would not count for the data set that is just above it.
+    np.testing.assert_array_equal(seen["below"][4], (rep < rep[3]).sum(axis=0) + 1)
+
+
 # -- failures and diagnostics of the refits ----------------------------------------
 def test_plot_ppc_refit_failure_keeps_the_completed_refits(monkeypatch):
     import pybaycor.correlation as module
@@ -1557,6 +1675,12 @@ def test_plot_ppc_refit_failure_keeps_the_completed_refits(monkeypatch):
     assert isinstance(err.value.__cause__, RuntimeError) and err.value.completed == 2
     assert set(err.value.reference) == {"a", "b"}
     assert all(np.shape(values) == (2,) for values in err.value.reference.values())
+    assert "leaves out the data set whose fit failed" in message
+    # The statistics say what they were computed for.
+    fingerprint = err.value.reference.fingerprint
+    assert fingerprint["number of replicated data sets"] == 120
+    assert fingerprint["method"] == "pot_c" and fingerprint["random_seed"] == 2
+    assert pickle.loads(pickle.dumps(err.value.reference)).fingerprint == fingerprint
     # The retry fits the three that were left, with the seeds they would have had...
     monkeypatch.setattr(module, "fit_model", working)
     with warnings.catch_warnings():
@@ -1585,6 +1709,51 @@ def test_plot_ppc_refit_failure_keeps_the_completed_refits(monkeypatch):
         warnings.simplefilter("ignore", UserWarning)
         alone = pit_panels_of(bc, var_names="b", **options)
     assert list(alone) == ["b"] and same_panel(alone["b"], whole["b"])
+    # The error itself is accepted in place of its reference attribute.
+    fits = len(spy.fits)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        by_error = pit_panels_of(bc, refit_reference=err.value, **options)
+    assert len(spy.fits) == fits + 3 and same_panel(by_error["a"], whole["a"])
+    # Statistics of another call are refused: other data under the same names...
+    fits = len(spy.fits)
+    other = censored_unfitted(limit=7.0)
+    other_ppc = other.sample_posterior_predictive(draws=120, random_seed=1)
+    with pytest.raises(ValueError, match="made for something else: data differs"):
+        other.plot_ppc("pit", **{**options, "ppc": other_ppc}, refit_reference=err.value)
+    # ...another number of replicated data sets, test, seed, model or kind of fit.
+    fewer = bc.sample_posterior_predictive(draws=60, random_seed=1)
+    for changed, what in (
+        ({"ppc": fewer}, "number of replicated data sets differs"),
+        ({"method": "prit_c"}, "method differs"),
+        ({"random_seed": 3}, "random_seed differs"),
+        ({"refit_kwargs": {"method": "advi"}}, "fit method differs"),
+        ({"ppc": fewer, "method": "prit_c"}, "replicated data sets, method differ from"),
+    ):
+        with pytest.raises(ValueError, match=what):
+            bc.plot_ppc("pit", **{**options, **changed}, refit_reference=err.value.reference)
+    robust = censored_unfitted(limit=8.0)
+    robust.robust = True
+    with pytest.raises(ValueError, match="model settings differs"):
+        robust.plot_ppc("pit", **options, refit_reference=err.value.reference)
+    assert len(spy.fits) == fits
+    # A seed that is not an integer is not compared, and other settings of the
+    # fits may be changed for the retry.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        plt.close(
+            bc.plot_ppc(
+                "pit",
+                **{**options, "random_seed": np.random.default_rng(2)},
+                refit_kwargs={"draws": 50},
+                refit_reference=err.value.reference,
+            )
+        )
+    # A plain mapping cannot be checked, and says so.
+    with pytest.warns(UserWarning, match="plain mapping, so it cannot be checked") as record:
+        plain = pit_panels_of(bc, refit_reference=dict(err.value.reference), **options)
+    (warning,) = [w for w in record if "plain mapping" in str(w.message)]
+    assert warning.filename == THIS_FILE and same_panel(plain["a"], whole["a"])
 
 
 def test_plot_ppc_refit_calibration_reports_fits_that_did_not_converge(monkeypatch):

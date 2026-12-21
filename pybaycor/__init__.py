@@ -12,6 +12,7 @@ from .correlation import (
     HierarchicalBayesianCorrelation,
     HierarchicalRobustBayesianCorrelation,
     PitRefitError,
+    RefitReference,
     RobustBayesianCorrelation,
 )
 from .data import CorrelationData, Standardisation
@@ -46,6 +47,7 @@ __all__ = [
     "HierarchicalBayesianCorrelation",
     "HierarchicalRobustBayesianCorrelation",
     "PitRefitError",
+    "RefitReference",
     "RobustBayesianCorrelation",
     "Standardisation",
     "__version__",

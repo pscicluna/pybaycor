@@ -46,15 +46,23 @@ All notable changes to pybaycor are documented here. The format follows
   shows ArviZ's p-value uncalibrated, as the median over tie-breaking draws; with a
   fitted posterior it is too large and has no stated level. `"single_draw"`
   simulates all replicated data sets from one draw of the posterior, with which the
-  data are exchangeable if the model is correct, ranks the test statistic of the
-  input among those of the replicated data sets, and combines 9 posterior draws by
-  twice the median of their p-values: a valid p-value without a further fit, with
-  somewhat less power than `"none"` in the simulations of the usage guide, which is
-  why it is not the default. `"refit"` ranks the statistic among those of data sets
+  data are exchangeable if the model is correct and its parameters come from the
+  prior (approximately so for priors that are weak next to the data), ranks the
+  test statistic of the input among those of the replicated data sets, and combines
+  9 posterior draws by 1.8 times the median of their p-values (`n / k` for the
+  `k`-th smallest of `n`): a p-value with a stated level under that condition,
+  without a further fit, with somewhat less power than `"none"` in the simulations
+  of the usage guide, which is why it is not the default. It warns for a fit by a
+  variational approximation, whose draws are not draws from the posterior, and
+  either calibration warns when it has too few reference data sets to reject at
+  0.05. `"refit"` ranks the statistic among those of data sets
   replicated from the posterior and fitted anew (49 fits by default), which accounts
   for the fit and is the only option with much power against mildly heavy tails. A
   failed refit raises `pybaycor.PitRefitError`, which says how many refits were
-  completed and carries their statistics for `refit_reference=`; refits with
+  completed and carries their statistics for `refit_reference=`, with a record
+  of the data, model, number of replicated data sets, methods and seed they were
+  computed for (`pybaycor.RefitReference`), so that they are refused in a call that
+  differs in any of these; refits with
   divergent transitions or an R-hat above 1.05 are reported in a warning. The usage
   guide gives the measured level and power of each option, and the slow test suite
   repeats the measurement. Each panel has a p-value of its own, without a correction

@@ -10,14 +10,15 @@ exactly; with censored entries it is drawn from a grid.
 The rates the tests measure are printed at the end of the test run ("PIT
 calibration"), and are the source of the figures quoted in the documentation of
 :func:`pybaycor.plotting.plot_ppc`. ``PYBAYCOR_PIT_SCALE`` multiplies the number of
-trials (6 for the figures in the documentation, which takes about a quarter of an
-hour on one core); the bounds of the assertions follow the number of trials.
+trials (6 for the figures in the documentation, which takes about half an hour on
+one core); the bounds of the assertions follow the number of trials.
 """
 
 from __future__ import annotations
 
 import functools
 import os
+import types
 
 import numpy as np
 import pytest
@@ -25,6 +26,7 @@ import xarray as xr
 from scipy import stats
 
 import conftest
+from pybaycor import BayesianCorrelation, CorrelationData
 from pybaycor.plotting import (
     PPC_PIT_SINGLE_DRAWS,
     _combined_p_value,
@@ -205,6 +207,8 @@ def rejections(none, draws):
         "none": int(np.sum(none <= ALPHA)),
         "one draw": int(np.sum(draws[:, 0] <= ALPHA)),
         "single_draw": int(np.sum(combined <= ALPHA)),
+        # The rule before the factor n / k: twice the median, for comparison.
+        "twice the median": int(np.sum(2 * np.median(draws, axis=1) <= ALPHA)),
         "twice the mean": int(np.sum(np.minimum(1.0, 2 * draws.mean(axis=1)) <= ALPHA)),
     }
 
@@ -222,12 +226,13 @@ def test_level_for_a_correct_fitted_model(fraction):
     Four sizes of problem for each fraction of censored entries. The counts of the
     four are added, and the bound is the nominal number, 5% of the trials: a check
     with a true level of 10% exceeds it with probability 0.96 for 120 trials. That
-    it is not exceeded by chance rests on the checks being conservative: twice the
-    median of nine p-values rejects far less often than any one of them, and the
+    it is not exceeded by chance rests on the checks being conservative: 1.8 times
+    the median of nine p-values rejects far less often than any one of them, and the
     uncalibrated p-value of a fitted model is too large.
     """
     n_trials = trials(30)
-    total = {"none": 0, "one draw": 0, "single_draw": 0, "twice the mean": 0}
+    total = dict.fromkeys(("none", "one draw", "single_draw", "twice the median"), 0)
+    total["twice the mean"] = 0
     for n, n_rep, n_ref in LEVEL_SIZES:
         counts = rejections(*simulated_case("normal", n, n_rep, n_ref, fraction, n_trials))
         describe(
@@ -310,16 +315,20 @@ def test_power_against_a_wrong_model(kind):
     draw. The alternatives are mild on purpose, so that a loss of power shows. Each
     bound is the count that the rate measured in 180 trials falls below with
     probability 0.001: with 30 trials, 22 of 30 for a rate of 92% and 4 of 30 for one
-    of 37%. For the two lowest rates, those of ``"none"`` and ``"single_draw"``
-    against 5 degrees of freedom (20% and 14%), that count is 0; there the bound is
-    one rejection, which a check that had lost its power would miss and which rates
-    of 20% and 14% miss with probability 0.001 and 0.01.
+    of 37%. For the lowest rates, those of ``"none"`` and ``"single_draw"`` against 5
+    degrees of freedom, that count is 0 with 30 trials, so these two are tested only
+    with more trials (``PYBAYCOR_PIT_SCALE``) and reported otherwise: a bound of one
+    rejection would fail by chance about once in a hundred runs.
     """
     n_trials = trials(30)
     counts = rejections(*simulated_case(kind, 300, 200, 39, 0.0, n_trials))
     describe(f"power, {kind}, 300 points, 200 replicates", counts, n_trials)
     for name, rate in POWER[kind].items():
-        assert counts[name] >= max(1, at_least(n_trials, rate)), name
+        assert counts[name] >= at_least(n_trials, rate), name
+    # The factor 1.8 in place of 2 can only add rejections. (With 39 reference data
+    # sets it adds none at 0.05: a p-value is a multiple of 1/40, and 1.8 / 40 and
+    # 2 / 40 are both at most 0.05 where 1.8 * 2 / 40 and 2 * 2 / 40 are not.)
+    assert counts["single_draw"] >= counts["twice the median"]
 
 
 # ------------------------------------------------------------------------------ refit
@@ -346,15 +355,19 @@ def refit_p_value(rng, kind, n, n_rep, n_reference):
 REFIT_POWER = {"t3": 0.98, "t5": 0.81}
 
 
-def test_refit_calibration_restores_the_level_and_the_power():
+def test_refit_calibration_is_not_far_off_its_level_and_restores_the_power():
     """Ranking among refits corrects the uncalibrated p-value: level and power.
 
     With 39 refits the p-value is a multiple of 0.025. For data from the model it is
-    uniform: at most 0.05 in about 5% of the data sets and at most 0.5 in about half
-    of them, where the uncalibrated one is never that small. The bounds are the
-    counts that the nominal rates exceed, or fall below, with probability 0.001. For
-    data from a Student-t distribution the bounds follow from the rates measured in
-    90 trials, as in the test above.
+    about uniform: at most 0.05 in about 5% of the data sets and at most 0.5 in
+    about half of them, where the uncalibrated one is never that small. The bounds
+    are the counts that the nominal rates exceed, or fall below, with probability
+    0.001. With the 40 data sets of the default scale that is 7 rejections at 0.05,
+    which a true level of 10% exceeds with probability 0.04 and one of 15% with
+    probability 0.24, and 10 to 30 at 0.5: the test shows that the calibration is
+    not far off, not that its level is the nominal one (measured with six times
+    the trials: 19 of 240). For data from a Student-t distribution the bounds follow
+    from the rates measured in 90 trials, as in the test above.
     """
     rng = np.random.default_rng(20261223)
     n_level = trials(40)
@@ -377,6 +390,73 @@ def test_refit_calibration_restores_the_level_and_the_power():
         assert np.sum(power[:, 0] <= ALPHA) >= at_least(n_power, rate)
         # ...and more often than the uncalibrated p-value does.
         assert np.sum(power[:, 0] <= ALPHA) >= np.sum(power[:, 1] <= ALPHA)
+
+
+# -------------------------------------------------------------- the simulation itself
+def patterned_data(rng, n):
+    """Two variables with measurement errors and every kind of entry, from the model.
+
+    The first variable has a detection limit in a third of its points (an upper
+    limit where the measurement is below it) and is missing in some others; the
+    second has a saturation limit in some points (a lower limit above it) and is
+    reported as an interval in others, where the measurement falls inside a bin.
+    Returns the data and the parameters that generated them.
+    """
+    mu = np.array([0.3, -0.2])
+    cov = np.array([[1.0, 0.5], [0.5, 1.3]])
+    sigma = np.broadcast_to([0.3, 0.2], (n, 2)).copy()
+    values = rng.multivariate_normal(mu, cov, size=n) + sigma * rng.normal(size=(n, 2))
+    lower = np.full((n, 2), np.nan)
+    upper = np.full((n, 2), np.nan)
+    third = n // 3
+    detection = values[:third, 0] < -0.2
+    upper[:third, 0][detection] = -0.2
+    saturation = values[third : 2 * third, 1] > 0.6
+    lower[third : 2 * third, 1][saturation] = 0.6
+    binned = (values[2 * third :, 1] > -0.9) & (values[2 * third :, 1] < 0.1)
+    lower[2 * third :, 1][binned] = -0.9
+    upper[2 * third :, 1][binned] = 0.1
+    values[np.isfinite(lower) | np.isfinite(upper)] = np.nan
+    values[2 * third :: 4, 0] = np.nan  # missing
+    data = CorrelationData(values, sigma=sigma, lower=lower, upper=upper, names=["a", "b"])
+    return data, mu, cov
+
+
+def test_single_draw_p_value_of_the_real_simulation():
+    """The p-value of one draw, through the simulation that ``plot_ppc`` uses.
+
+    The tests above replicate the data with a stand-in. Here the data have
+    measurement errors, upper limits, lower limits, intervals and missing entries,
+    and ``BayesianCorrelation._pit_single_draw`` replicates them itself, from the
+    parameters that generated them: the one case in which the input and the
+    replicated data sets are exchangeable whatever the prior (up to the censored
+    entries, which make the p-value conservative). The p-value must then be at
+    most 0.05 in no more than about 5% of the data sets, and not trivially large.
+    The bound at 0.05 is the count that a rate of 5% exceeds with probability 0.001;
+    with 120 data sets a level of 15% exceeds it with probability 0.81.
+    """
+    rng = np.random.default_rng(20261225)
+    n_trials = trials(120)
+    p_values = {"a": [], "b": []}
+    for _ in range(n_trials):
+        data, mu, cov = patterned_data(rng, 90)
+        assert data.is_censored.any(axis=0).all() and data.is_missing.any()
+        fit = types.SimpleNamespace(
+            data=data,
+            _require_fit=lambda mu=mu, cov=cov: conftest.posterior_tree(mu, cov, n_draw=2),
+        )
+        one, used = BayesianCorrelation._pit_single_draw(fit, 100, 1, 39, rng, "pot_c")
+        assert used == 1
+        for name in p_values:
+            p_values[name].append(one[name])
+    for name, values in p_values.items():
+        p = np.asarray(values)
+        report(
+            f"single draw through the real simulation, variable {name}: "
+            f"{np.sum(p <= ALPHA)}/{n_trials} at {ALPHA}, median p {np.median(p):.2f}"
+        )
+        assert np.sum(p <= ALPHA) <= at_most(n_trials, ALPHA)
+        assert 0.3 < np.median(p) < 0.85
 
 
 # ------------------------------------------------------------------------------ seeds

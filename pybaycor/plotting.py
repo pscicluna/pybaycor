@@ -703,17 +703,17 @@ PPC_PIT_DRAWS = 500
 #: which blurs the PIT values.
 PPC_PIT_MIN_DRAWS = 100
 #: Number of posterior draws that ``calibration="single_draw"`` uses, each with
-#: replicated data sets of its own. The p-values of the draws are combined by twice
-#: their median, which is valid whatever the dependence between them. The factor of
-#: two is the price of using more than one draw, and it is the same for any number
-#: of them; nine make the median, and with it the result, depend little on which
-#: draws were picked, at nine times the cost of one. The number is odd, so that the
-#: median is one of the p-values.
+#: replicated data sets of its own. The p-values of the draws are combined by their
+#: median times ``n / k`` (:func:`_combined_p_value`), which is valid whatever the
+#: dependence between them. The factor is the price of using more than one draw: 2
+#: for an even number and less for an odd one, 1.8 for nine. Nine make the median,
+#: and with it the result, depend little on which draws were picked, at nine times
+#: the cost of one.
 PPC_PIT_SINGLE_DRAWS = 9
 #: Number of replicated data sets that ``calibration="single_draw"`` treats as data in
 #: turn, for each posterior draw, to obtain the reference distribution of the test
 #: statistic (all of them if there are fewer). The p-value of one draw is at least
-#: ``1 / (n + 1)``, 0.01, and the combined one at least twice that.
+#: ``1 / (n + 1)``, 0.01, and the combined one at least 1.8 times that.
 PPC_PIT_REFERENCE = 99
 #: Number of replicated data sets that ``calibration="refit"`` fits the model to. Each
 #: is a complete fit, so the default is small; the smallest p-value is then 0.02.
@@ -1140,25 +1140,36 @@ def _ppc_pit_results(
     return {labels[key]: result for key, result in results.items()}
 
 
-def _combined_p_value(p_values: ArrayLike) -> float:
-    """Combine p-values of one hypothesis by twice their median, at most 1.
+def _combination_factor(n: int) -> float:
+    """Factor by which the lower median of ``n`` p-values is multiplied when combined.
 
-    The median is the smallest of the values that at least half of them do not
-    exceed (the lower of the two middle ones for an even number). If each p-value is
-    valid, so that it is at most ``a`` with probability at most ``a``, then so is the
-    result, whatever the dependence between them: the result is at most ``a`` only
-    if at least half of the p-values are at most ``a / 2``, the expected fraction of
-    such p-values is at most ``a / 2``, and a fraction with that expectation reaches
-    one half with probability at most ``a`` (Markov's inequality; Rüger 1978,
-    Meinshausen, Meier & Bühlmann 2009). A single p-value needs no factor and is
-    returned as it is.
+    ``n / k`` for the ``k``-th smallest of ``n`` p-values (Rüger 1978), with ``k`` the
+    rank of the lower median, ``(n + 1) // 2``: 1 for one p-value, 2 for an even
+    number, 1.5 for three and 1.8 for nine. See :func:`_combined_p_value`.
+    """
+    return n / ((n + 1) // 2)
+
+
+def _combined_p_value(p_values: ArrayLike) -> float:
+    """Combine p-values of one hypothesis by their median times ``n / k``, at most 1.
+
+    The median is the smallest of the ``n`` values that at least half of them do not
+    exceed, the ``k``-th smallest with ``k = (n + 1) // 2`` (the lower of the two
+    middle ones for an even number). If each p-value is valid, so that it is at most
+    ``a`` with probability at most ``a``, then so is the result, whatever the
+    dependence between them (Rüger 1978; Meinshausen, Meier & Bühlmann 2009). The
+    result is at most ``a`` only if at least ``k`` of the p-values are at most
+    ``a * k / n``. The expected number of such p-values is at most ``n * a * k / n =
+    a * k``, and a count with that expectation reaches ``k`` with probability at most
+    ``a`` (Markov's inequality). The factor is 2 for an even number of p-values and
+    less for an odd one (1.8 for nine); a single p-value has ``k = n = 1``, needs no
+    factor and is returned as it is.
     """
     p = np.sort(np.asarray(p_values, dtype=float).ravel())
     if p.size == 0:
         raise ValueError("no p-values to combine")
-    if p.size == 1:
-        return float(p[0])
-    return float(min(1.0, 2.0 * p[(p.size + 1) // 2 - 1]))
+    k = (p.size + 1) // 2
+    return float(min(1.0, _combination_factor(p.size) * p[k - 1]))
 
 
 def _ppc_generators(
@@ -1408,8 +1419,10 @@ def plot_ppc(
         * ``"single_draw"``: the input is compared with replicated data sets that
           all come from one draw of the posterior, and its test statistic is ranked
           among those of such replicated data sets; several posterior draws are
-          combined by twice the median of their p-values. A valid p-value without a
-          further fit, at some cost in power.
+          combined by the median of their p-values times a factor (1.8 for nine
+          draws). No further fit, at some cost in power; a valid p-value for a
+          correct model whose parameters come from the prior, and approximately
+          for priors that are weak next to the data (see the Notes).
         * ``"refit"``: the statistic of the input is ranked among those of replicated
           data sets to each of which the model was fitted anew, which accounts for
           the fit. It costs one complete fit per reference data set.
@@ -1525,14 +1538,26 @@ def plot_ppc(
     which therefore lies closer to the middle of its replicates than a new data set
     would. The PIT values are then more evenly spread than uniform numbers, and they
     are not independent of one another, because the entries of a replicated data set
-    share one posterior draw. It is the case, for a correct model, when all the
-    replicated data sets come from one draw of the posterior: the parameters that
-    generated the data and a draw from the posterior given the data have the same
-    joint distribution with the data, so the input is distributed like the data sets
-    replicated from that draw (Johnson 2004; Gosselin 2011). This is what
-    ``calibration="single_draw"`` uses.
+    share one posterior draw. It is the case when all the replicated data sets come
+    from one draw of the posterior, if the model is correct and the parameters that
+    generated the data were themselves drawn from the prior: those parameters and a
+    draw from the posterior given the data then have the same joint distribution
+    with the data, so the input is distributed like the data sets replicated from
+    that draw (Johnson 2004; Gosselin 2011). This is what
+    ``calibration="single_draw"`` uses. For parameters that are simply fixed, as the
+    true ones are, the statement is an approximation, which is good when the prior
+    is weak next to the data and worse the more the prior and the data disagree.
+    With a prior that is in conflict with the data the p-value of one draw is too
+    small too often: in a Normal model of 10 points with a standard Normal prior of
+    the mean, a true mean of 0, 2 and 3 gave rejections at 0.05 in 4.7%, 6.9% and
+    9.5% of 1500 data sets. The priors of pybaycor are set in standardised units by
+    default, which keeps them weak, but this was not measured with them. The
+    argument is also one about draws from the posterior itself: draws from a
+    variational approximation (``method="advi"``, ``"fullrank_advi"``,
+    ``"pathfinder"``), which is usually narrower, are not covered, and
+    :meth:`pybaycor.BayesianCorrelation.plot_ppc` warns for such a fit.
 
-    For a variable with censored entries the exactness is lost in one direction only.
+    For a variable with censored entries the uniformity is lost in one direction only.
     Only the entries that are censored in the input can be censored in a replicated
     data set, so the input is tied in every such entry and a replicated data set in
     some of them, and the numbers ``u`` of tied entries are spread evenly. The PIT
@@ -1554,15 +1579,24 @@ def plot_ppc(
       statistic of the input against them; and ranks it among the statistics of
       ``n_calibration`` of these replicated data sets, each treated as the data and
       compared with all the others (the input included): ``(1 + #{reference <=
-      observed}) / (n + 1)``. For a correct model the input and the replicated data
-      sets of one draw are exchangeable, so this rank is a valid p-value: at most
-      ``a`` with probability at most ``a`` (exactly so without censored entries).
-      It depends on the draw, though: for one data set from the model it ranged
-      from 0.10 to 0.95 over 30 seeds. So the p-values of several draws are combined
-      by twice their median (at most 1), which is a valid p-value whatever the
-      dependence between them. The factor of two makes the combined p-value
-      conservative, and it costs power. With ``calibration_draws=1`` the p-value of
-      the one draw is shown as it is.
+      observed}) / (n + 1)``. Under the condition above (a correct model whose
+      parameters come from the prior; approximately, a prior that is weak next to
+      the data) the input and the replicated data sets of one draw are
+      exchangeable, so this rank is a valid p-value: at most ``a`` with probability
+      at most ``a`` (exactly so without censored entries). It depends on the draw,
+      though: for one data set from the model it ranged from 0.10 to 0.95 over 30
+      seeds. So the p-values of several draws are combined by their median times
+      ``n / k``, where the median is the ``k``-th smallest of the ``n`` (at most
+      1; a factor of 1.8 for the nine draws of the default, 2 for an even
+      number). That is a valid p-value whenever those of the draws are, whatever
+      the dependence between them (Rüger 1978). The factor makes the combined
+      p-value conservative, and it costs power; it also absorbs a moderate excess
+      of small p-values of the single draws. (With 39 or 99 reference data sets
+      the p-values of a draw are multiples of 1/40 or 1/100, and 1.8 times the
+      median is at most 0.05 exactly when twice the median is: the smaller factor
+      of an odd number of draws lowers the p-value shown, but in the simulations
+      below it did not change a single rejection at 0.05.) With ``calibration_draws=1`` the
+      p-value of the one draw is shown as it is.
     * ``"refit"`` ranks the statistic among those of data sets replicated from the
       posterior, to each of which the model is fitted and whose PIT values are
       computed against replicates from its own fit. The reference then includes the
@@ -1623,8 +1657,8 @@ def plot_ppc(
     0.013 to 0.178 without; with 3 degrees of freedom, 0.028 to 0.029 and 0.011 to
     0.069. The p-value of ``"single_draw"`` (here 200 replicated data sets and 59
     reference data sets per draw) is always simulated anew, for whichever ``ppc``:
-    it ranged from 0.73 to 1 and from 0.27 to 1 for the two data sets from the
-    model, from 0.07 to 0.37 with 5 degrees of freedom and from 0.03 to 0.13 with 3.
+    it ranged from 0.66 to 1 and from 0.24 to 1 for the two data sets from the
+    model, from 0.06 to 0.33 with 5 degrees of freedom and from 0.03 to 0.12 with 3.
     Fix ``random_seed`` before looking at the result, and do not pick among seeds.
 
     :func:`arviz.plot_ppc_pit` is not used, because its PIT values are not valid for
