@@ -114,13 +114,13 @@ Data are standardised internally, and `fit()` dispatches to NUTS (`pymc`, `nutpi
 ## 5. Remaining work
 
 Every open issue is listed here once, under the release it is planned for. The
-GitHub milestones `0.3.1`, `0.3.2` and `0.4.0` hold the same issues; the items under "Later"
-and "Waiting on upstream" have no milestone. Issues
+GitHub milestones `0.4.0` and `0.5.0` hold the same issues (the `0.3.2` milestone is
+closed); the items under "Later" and "Waiting on upstream" have no milestone. Issues
 opened before this document was reorganised refer to "section 6, item N" and to
 "section 3.1" of the earlier version: those items are the entries below, and the old
 section 3 is now the [model page](https://pybaycor.readthedocs.io/en/latest/model.html).
 
-### 0.3.2: bug fix
+### 0.3.2: bug fix (released 2026-12-20)
 
 * **Asymmetric uncertainties** ([#35](https://github.com/pscicluna/pybaycor/issues/35)):
   `sigma_lower` and `sigma_upper` were applied to the wrong sides of the measurement.
@@ -150,34 +150,47 @@ No change to the model or to the results of default fits.
 * **Publishing** ([#11](https://github.com/pscicluna/pybaycor/issues/11)): trusted
   publishing to PyPI, the Zenodo DOI and Read the Docs are in place (see
   `RELEASING.md`). What remains is a conda-forge feedstock and the matching
-  installation instructions; these wait on conda-forge's review of the recipe and
-  follow the 0.3.1 release.
+  installation instructions; these wait on conda-forge's review of the recipe, so the
+  issue no longer has a milestone.
 
 ### 0.4.0: model checking and performance
 
 * **Posterior predictive checks** ([#10](https://github.com/pscicluna/pybaycor/issues/10)):
   `sample_posterior_predictive()` and `plot_ppc()`, simulating replicated data through
   the same measurement and censoring model as the input, and sharing that code with
-  `null_pvalue()`.
-* **Model comparison beyond Savage-Dickey**
-  ([#25](https://github.com/pscicluna/pybaycor/issues/25), raised in
-  [#23](https://github.com/pscicluna/pybaycor/issues/23)): the Savage-Dickey Bayes
-  factor is noisy when zero is far in the tail of the posterior, and it depends
-  directly on the prior density at zero. pybaycor will offer an alternative measure of
-  the evidence for a correlation. Which one is still open: candidates are predictive
-  measures such as LOO or WAIC, a less noisy estimate of the marginal likelihoods, or
-  an interval-based measure. LOO and WAIC need a pointwise log-likelihood per data
-  point, which pybaycor does not store at present. To be established: for which model
-  cases PyMC can compute it directly (rows that enter through a potential have no
-  observed variable to attach it to), and, where there are latent true values, whether
-  the likelihood should be conditional on them or marginalised over them, which give
-  different answers. This overlaps with #10, so the two are designed together.
-* **Marginalised likelihood** ([#12](https://github.com/pscicluna/pybaycor/issues/12)):
-  for Gaussian, uncensored rows with symmetric uncertainties the latent values can be
-  integrated out, $x_i \sim \mathcal N(\mu, \Sigma + \mathrm{diag}(\sigma_i^2))$, which
-  removes the per-entry parameters for large `n_points`. Missing entries can be
-  integrated out in the same way, row by row (see the discussion in the issue and the
-  deferred idea in #18).
+  `null_pvalue()`. Optional detection and saturation limits let the replicates be
+  censored as the real data were. The PIT values are computed by pybaycor, with ties
+  from censored entries broken at random, so that the check is valid for censored
+  variables.
+* **Measures of the evidence for a correlation** ([#25](https://github.com/pscicluna/pybaycor/issues/25), raised in [#23](https://github.com/pscicluna/pybaycor/issues/23)): the
+  Savage-Dickey Bayes factor is noisy when zero is far in the tail of the posterior,
+  and it depends directly on the prior density at zero. Decided: the summary always
+  reports the probability of the sign; the probability that the correlation exceeds a
+  threshold in size, $P(|\rho| > \delta)$, is available for a threshold the user
+  chooses (there is no default, because the size that matters depends on the field);
+  and the Bayes factor stays, estimated on the Fisher $z$ scale to reduce its noise,
+  with the previous estimator still available. A comparison by LOO is not part of
+  this release (see "Later").
+* **Missing entries integrated out** ([#12](https://github.com/pscicluna/pybaycor/issues/12), first step): missing entries of rows
+  that are otherwise exact are integrated out analytically instead of being sampled.
+  The model has one term per missingness pattern and its compilation time grows with
+  their number, so the formulation is chosen automatically from the number of
+  patterns; the trace records which entries were integrated out.
+* **`null_pvalue()`** ([#37](https://github.com/pscicluna/pybaycor/issues/37)): the simulated data use the error scale inferred by
+  the null fit. The method remains conditional on the observed censoring pattern,
+  which is documented.
+
+### 0.5.0: marginal likelihood
+
+* **One batched term** ([#41](https://github.com/pscicluna/pybaycor/issues/41)): replace the one-term-per-pattern construction by a
+  single batched term whose cost does not grow with the number of missingness
+  patterns.
+* **Uncertain Gaussian rows** ([#12](https://github.com/pscicluna/pybaycor/issues/12), second step): for uncensored rows with
+  symmetric uncertainties in the Normal model the latent values can be integrated out,
+  $x_i \sim \mathcal N(\mu, \Sigma + \mathrm{diag}(\sigma_i^2))$, which removes the
+  per-entry parameters for large `n_points`. It needs a covariance per row, the same
+  machinery as the batched term. The robust model keeps its latent values, because a
+  Student-t population with Normal noise has no closed form.
 
 ### Later
 
@@ -185,6 +198,20 @@ No change to the model or to the results of default fits.
   allow $\boldsymbol\Sigma$ (or the error scale) to depend on a covariate, for data
   whose intrinsic scatter is genuinely heteroscedastic. This changes the question
   being asked, so it will be an opt-in `scale_model=` option.
+
+* **LOO comparison** ([#43](https://github.com/pscicluna/pybaycor/issues/43)): comparing the models with and without correlation by
+  their out-of-sample predictions. It is a weak test of a correlation (about half the
+  classical z-score), needs a second fit and a pointwise likelihood that PyMC cannot
+  provide for most pybaycor models, so it is considered as a predictive check only,
+  after the batched term.
+* **Censored entries without an uncertainty** ([#42](https://github.com/pscicluna/pybaycor/issues/42)): their limit is applied to the
+  true value, not to the measurement. From 0.4.0 the data object warns; whether the
+  model should do more is open.
+* **Detection limits in `from_xy()` and `plot_data()`** ([#44](https://github.com/pscicluna/pybaycor/issues/44)).
+* **Strict mode for missing data** ([#29](https://github.com/pscicluna/pybaycor/issues/29)): `missing="raise"`.
+* **SMC for the Normal model on mixed data** ([#40](https://github.com/pscicluna/pybaycor/issues/40)): fails inside PyMC's SMC kernel
+  on data mixing exact and uncertain entries; documented as unsupported, with
+  `robust=True` or NUTS as the alternatives.
 
 ### Waiting on upstream
 
