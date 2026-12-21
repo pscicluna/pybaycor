@@ -228,9 +228,12 @@ def _check_self_describing(idata, values, tmp_path, seed):
     assert np.isnan(flat[:, miss]).all()
     np.testing.assert_allclose(flat[:, ~miss], np.broadcast_to(values[~miss], flat[:, ~miss].shape))
     # A trace written to disk and read back in another session: the two groups are
-    # all that is needed.
-    idata["posterior"].to_dataset().to_netcdf(tmp_path / "posterior.nc", engine="scipy")
-    idata["constant_data"].to_dataset().to_netcdf(tmp_path / "constant.nc", engine="scipy")
+    # all that is needed. (The attributes of the groups, such as the list of sample
+    # dimensions, are left out because the NetCDF 3 writer of scipy cannot store them.)
+    for group, name in (("posterior", "posterior.nc"), ("constant_data", "constant.nc")):
+        dataset = idata[group].to_dataset()
+        dataset.attrs = {}
+        dataset.to_netcdf(tmp_path / name, engine="scipy")
     with (
         xr.open_dataset(tmp_path / "posterior.nc", engine="scipy") as post,
         xr.open_dataset(tmp_path / "constant.nc", engine="scipy") as constant,
