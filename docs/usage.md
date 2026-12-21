@@ -207,11 +207,11 @@ bc.plot_ppc("pit", random_seed=1)  # probability integral transform
   at the limits that the replicated data sets lack, and they have a tail beyond the
   limits that the input cannot have. Use the PIT check for such variables.
 * `"pit"` computes, for every entry, the position of the observed value among its
-  replicated values (the probability integral transform). For a model that describes
-  the data the PIT values are uniform between 0 and 1, also for variables with
-  censored entries; the panel shows the difference between their empirical
-  distribution and the uniform one, which should stay close to zero, and ArviZ
-  annotates it with the p-value of a test of uniformity.
+  replicated values (the probability integral transform). If the input and the
+  replicated data sets come from the same distribution, the PIT values are uniform
+  between 0 and 1, also for variables with censored entries; the panel shows the
+  difference between their empirical distribution and the uniform one, which should
+  stay close to zero, and is annotated with a p-value (see below for what it means).
 
 pybaycor computes the PIT values itself. For an entry with `n_rep` replicated values,
 of which `below` are smaller than the observed value and `ties` are equal to it, the
@@ -219,12 +219,87 @@ PIT is `(below + u * (ties + 1)) / (n_rep + 1)` with `u` a random number between
 and 1: the rank of the observed value among itself and its replicates, with ties
 broken at random. The ties are those of censored entries, which are recorded at
 their limit in the input and in every replicated data set where they are censored
-again. For a correct model every rank is equally likely, so these values are uniform
-for any number of replicated data sets and any fraction of censored entries. They
-contain random numbers, so pass `random_seed=` for a reproducible figure. ArviZ's own
-`plot_ppc_pit` is not used: it replaces the PIT values in the tails by a smoothed
-estimate, which undoes the random tie-breaking and makes its test reject a correct
-model when a few per cent of a variable's entries are censored.
+again. The values contain random numbers, so pass `random_seed=` for a reproducible
+figure. ArviZ's own `plot_ppc_pit` is not used: it replaces the PIT values in the
+tails by a smoothed estimate, which undoes the random tie-breaking and makes its test
+reject a correct model when a few per cent of a variable's entries are censored.
+
+#### What the p-value of the PIT check means
+
+The PIT values are exactly uniform only when the input is exchangeable with its
+replicates, that is, when the replicated data sets are simulated from the parameters
+that generated the data. In practice they are simulated from a posterior that was
+fitted to the input. The input then lies closer to the middle of its replicates than
+a new data set would, the PIT values are more evenly spread than uniform numbers,
+and they are not independent of one another. A test that takes them for independent
+uniform numbers rejects a correct model too seldom, and a wrong one too seldom as
+well. `calibration=` chooses what the p-value in the panel is:
+
+| `calibration` | p-value | cost | corrects for |
+|---|---|---|---|
+| `"simulation"` (default) | rank of the test statistic of the input among those of 199 replicated data sets, each treated as the data and compared with all the others | a fraction of a second per variable | the dependence between the entries and the ties of censored entries; exact for replicates from the true parameters. **Not** for the fit: with a fitted posterior it errs on the side of not rejecting |
+| `"refit"` | rank of the statistic among those of 49 data sets replicated from the posterior, each fitted anew and compared with replicates from its own fit | 49 complete fits | the fit as well |
+| `"none"` | ArviZ's test of uniformity as it is (median over 10 tie-breaking draws) | fastest | nothing: slightly liberal for replicates from the true parameters, conservative for a fitted posterior |
+
+`n_calibration=` changes the number of reference data sets; the smallest p-value that
+can be shown is `1 / (n_calibration + 1)`.
+
+```python
+bc.plot_ppc("pit", random_seed=1)  # calibrated by simulation
+bc.plot_ppc("pit", random_seed=1, calibration="none")  # ArviZ's p-value
+bc.plot_ppc(  # also accounts for the fit; slow (49 fits)
+    "pit",
+    random_seed=1,
+    calibration="refit",
+    n_calibration=49,
+    refit_kwargs={"draws": 500, "tune": 500, "chains": 2},
+)
+```
+
+Measured in simulations without a sampler (one variable, 300 points, 500 replicated
+data sets, 200 data sets per row; a Normal model with its conjugate posterior stands
+in for the fit, with one posterior draw per replicated data set):
+
+| case | `"simulation"` | `"none"` | `"refit"` |
+|---|---|---|---|
+| correct model, replicates from the true parameters: p < 0.01 / p < 0.05 | 1.5% / 5% | 2.5% / 7% | |
+| the same with 40% of the entries censored | 2% / 4% | 2% / 5% | |
+| correct model, fitted posterior: p < 0.05 | 0% (median p 0.95) | 0% (median p 0.45) | 4.5% |
+| replicates with 1.25 times the scatter: p < 0.05 | 90% | 92% | |
+| Student-t data, 3 degrees of freedom, fitted: p < 0.05 | 54% | 88% | 100% |
+| Student-t data, 5 degrees of freedom, fitted: p < 0.05 | 6% | 23% | 83% |
+| 5% outliers of five times the scatter, fitted: p < 0.05 | 74% | 93% | |
+
+(The `"refit"` column used 39 refits and 200 replicated data sets, in 100 data sets
+per row; its level is from 200 data sets of 50 points.) Two things follow. First,
+with a fitted posterior the default seldom rejects anything mild: a small p-value
+is strong evidence against the model, but a large one is weak evidence for it. In
+particular the fast options have little power against moderately heavy tails
+(Student-t with 5 degrees of freedom above), which is the case `robust=True` is for;
+do not read a large p-value as showing that `robust=True` is unnecessary. Use
+`calibration="refit"`, or compare the two fits. Second, `"none"` is more powerful than
+the default for a fitted posterior, but its p-value has no stated level.
+
+`calibration="refit"` is a parametric bootstrap: the reference data sets come from
+the posterior, not from the unknown truth, so it is exact to the extent that the
+distribution of the statistic does not depend on the parameters (it does not in the
+Normal example above), and up to the Monte Carlo error of the fits. A replicated data
+set whose censored entries are those of the input reuses one compiled model; one in
+which an entry that is censored in the input came out as a measurement needs a model
+of its own, which is compiled for it, so the cost is highest for data whose limits
+lie within the distribution. The refits use the settings of the original fit unless
+`refit_kwargs=` overrides them.
+
+The p-value depends little on the seed: over 30 seeds for one data set (300 points,
+500 replicated data sets) the p-value calibrated by simulation stayed within 0.02 of
+its median with none, 10%, 40% and 80% of the entries censored (0.303 to 0.308,
+0.299 to 0.318, 0.925 to 0.940 and 0.910 to 0.940), because the random numbers of
+the tied entries of a variable are spread evenly over the unit interval. With
+independent numbers it ranged from 0.34 to 0.99 at 80%. With 20 replicated data sets
+it did not vary at all, but it cannot then be smaller than 1/21. `plot_ppc()` warns
+when more than half of a variable's entries are tied with more than half of their
+replicates (censored in the input and again in most replicated data sets): the PIT
+values of such entries are mostly random numbers, and the check says little.
 
 The distribution panels are drawn by ArviZ's `plot_ppc_dist` and the PIT panels by
 its `plot_ecdf_pit`, which receive any further keyword arguments. Missing entries are
@@ -238,8 +313,9 @@ posterior draw picked at random. This also holds for a fit with a single draw
 (`method="map"`): the data sets are then all simulated from the point estimate, so
 they show the scatter of the data but not the uncertainty of the parameters. The PIT
 check warns below 100 replicated data sets: a PIT value is resolved in steps of about
-one over their number, which blurs the curve and costs the check its power. The test
-itself stays valid.
+one over their number, which blurs the curve and costs the check its power, and the
+p-value calibrated by simulation cannot be smaller than one over the number of
+reference data sets plus one.
 
 For the PIT check, `method=` chooses ArviZ's test of uniformity (`"pot_c"` by default,
 `"prit_c"` or `"piet_c"`). `method="envelope"` fails inside ArviZ (arviz-plots 1.3) and
@@ -249,8 +325,9 @@ names. With more variables than ArviZ's `rcParams["plot.max_subplots"]` (40
 unless changed), choose some with `var_names=`.
 
 Both checks look at one variable at a time. They test the marginal distributions and
-the measurement model (for example, whether the Normal population should be replaced
-by `robust=True`), not the correlation itself.
+the measurement model, not the correlation itself. Heavy tails that `robust=True`
+would absorb are among the things the PIT check can show, but with the fast
+calibrations it has little power against mild ones (see the table above).
 
 ## Censoring conventions
 

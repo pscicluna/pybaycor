@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import xarray as xr
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 
 from .data import CorrelationData
 from .model import ModelInfo
@@ -699,14 +699,32 @@ PPC_NUM_SAMPLES = 50
 #: for the PIT check unless ``draws`` says otherwise.
 PPC_PIT_DRAWS = 500
 #: Below this number of replicated data sets the PIT check warns. The PIT of an entry is
-#: its rank among its replicates, so it is resolved in steps of ``1 / (n_rep + 1)``.
-#: The randomised PIT that pybaycor computes is uniform for a correct model whatever
-#: the number of replicates, so few replicates do not make the test reject; they blur
-#: the PIT values and cost the check its power. 100 keeps the steps at 0.01.
+#: its rank among its replicates, so it is resolved in steps of ``1 / (n_rep + 1)``,
+#: which blurs the PIT values, and the p-value calibrated by simulation cannot be
+#: smaller than one over the number of reference data sets plus one.
 PPC_PIT_MIN_DRAWS = 100
+#: Number of replicated data sets that ``calibration="simulation"`` treats as data in
+#: turn to obtain the reference distribution of the test statistic (all of them if
+#: there are fewer). The smallest p-value it can report is ``1 / (n + 1)``, 0.005.
+PPC_PIT_REFERENCE = 199
+#: Number of replicated data sets that ``calibration="refit"`` fits the model to. Each
+#: is a complete fit, so the default is small; the smallest p-value is then 0.02.
+PPC_PIT_REFITS = 49
+#: Number of tie-breaking draws over which the test statistic of the PIT check (the
+#: p-value of ArviZ's test of uniformity) is the median.
+PPC_PIT_TIE_DRAWS = 10
+
+_PPC_CALIBRATIONS = ("simulation", "refit", "none")
+_PPC_PIT_METHODS = ("pot_c", "prit_c", "piet_c")
+_PPC_CALIBRATION_LABELS = {
+    "simulation": "calibrated by simulation",
+    "refit": "calibrated by refitting",
+    "none": "uncalibrated",
+}
 
 _GID_OBSERVED = "pybaycor-ppc-observed"
 _GID_REPLICATE = "pybaycor-ppc-replicate"
+_GID_PVALUE = "pybaycor-ppc-pvalue"
 
 
 def _ppc_options(kind: Any, kwargs: dict[str, Any]) -> tuple[str | None, int | None]:
@@ -766,6 +784,11 @@ def _ppc_options(kind: Any, kwargs: dict[str, Any]) -> tuple[str | None, int | N
                     "default"
                 )
             kwargs["method"] = key
+        if method is not None and kwargs["method"] not in _PPC_PIT_METHODS:
+            raise ValueError(
+                f"method={method!r} is not supported by the PIT check; use one of "
+                f"{', '.join(repr(m) for m in _PPC_PIT_METHODS)}"
+            )
         return kind, None
     num_samples = kwargs.get("num_samples", PPC_NUM_SAMPLES)
     if (
@@ -775,6 +798,35 @@ def _ppc_options(kind: Any, kwargs: dict[str, Any]) -> tuple[str | None, int | N
     ):
         raise ValueError(f"num_samples must be a positive integer; got {num_samples!r}")
     return kind, int(num_samples)
+
+
+def _ppc_calibration(
+    kind: str | None, calibration: Any, n_calibration: Any
+) -> tuple[str | None, int | None]:
+    """Validate ``calibration`` and ``n_calibration`` and fill in their defaults."""
+    if kind != "pit":
+        for option, value in (("calibration", calibration), ("n_calibration", n_calibration)):
+            if value is not None:
+                raise ValueError(f"{option}= applies to the PIT check (kind='pit') only")
+        return None, None
+    if calibration is None:
+        calibration = "simulation"
+    key = calibration.strip().lower() if isinstance(calibration, str) else calibration
+    if key not in _PPC_CALIBRATIONS:
+        raise ValueError(
+            f"Unknown calibration {calibration!r}; use 'simulation', 'refit' or 'none'"
+        )
+    if n_calibration is None:
+        n_calibration = PPC_PIT_REFITS if key == "refit" else PPC_PIT_REFERENCE
+    elif key == "none":
+        raise ValueError("n_calibration= does not apply to calibration='none'")
+    elif (
+        isinstance(n_calibration, bool)
+        or not isinstance(n_calibration, (int, np.integer))
+        or n_calibration < 1
+    ):
+        raise ValueError(f"n_calibration must be a positive integer; got {n_calibration!r}")
+    return key, int(n_calibration)
 
 
 def _ppc_per_variable(
@@ -839,20 +891,115 @@ def _ppc_per_variable(
     return tree, labels, columns
 
 
-def _ppc_pit_values(tree: xr.DataTree, rng: np.random.Generator) -> xr.Dataset:
-    """Return the randomised PIT value of every entry of a per-variable predictive tree.
+def _pit_ranks(values: NDArray[np.float64]) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    """Rank every value among the values of the same entry in the other data sets.
+
+    ``values`` has shape ``(n_sets, n_entries)``. Returns, with the same shape, the
+    number of other data sets with a smaller value of the entry (``below``) and the
+    number with an equal one (``ties``).
+    """
+    from scipy.stats import rankdata
+
+    lowest = rankdata(values, method="min", axis=0).astype(np.int64)
+    highest = rankdata(values, method="max", axis=0).astype(np.int64)
+    return lowest - 1, highest - lowest
+
+
+def _tie_uniforms(rng: np.random.Generator, tied: NDArray[np.bool_]) -> NDArray[np.float64]:
+    """Draw the random numbers that place every entry within the step of its rank.
+
+    ``tied`` has shape ``(n_sets, n_entries)``. Each number is uniform between 0 and 1,
+    as the randomised PIT requires, but within a data set the numbers are not drawn
+    independently: the ``m`` tied entries of a data set get one number from each of
+    the ``m`` equal parts of the unit interval, in random order, and so do the entries
+    without ties. The tied entries (the censored ones) thereby fill their steps evenly
+    instead of in the clumps of ``m`` independent draws, which is what made the result
+    of the test depend on the seed.
+    """
+    n = tied.shape[-1]
+    order = np.argsort(np.argsort(rng.uniform(size=tied.shape) + tied, axis=-1), axis=-1)
+    n_untied = n - tied.sum(axis=-1, keepdims=True)
+    position = np.where(tied, order - n_untied, order)
+    size = np.where(tied, n - n_untied, n_untied)
+    return (position + rng.uniform(size=tied.shape)) / size
+
+
+def _pit_statistic(
+    below: NDArray[np.int64],
+    ties: NDArray[np.int64],
+    n_values: int,
+    rng: np.random.Generator,
+    method: str,
+    n_draws: int = PPC_PIT_TIE_DRAWS,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Return the test statistic of data sets, and one set of their PIT values.
+
+    ``below`` and ``ties`` are the ranks from :func:`_pit_ranks` of the data sets to
+    test, shape ``(n_sets, n_entries)``, among ``n_values`` values per entry. The PIT
+    of an entry is ``(below + u * (ties + 1)) / n_values`` with ``u`` from
+    :func:`_tie_uniforms`. The statistic of a data set is the p-value of ArviZ's test
+    of uniformity (``method``) of its PIT values, as the median over ``n_draws``
+    independent sets of ``u``; a small value speaks against the model. The PIT values
+    returned are those of the first set.
+    """
+    from arviz_stats.base import array_stats
+
+    tied = ties > 0
+    p_values = np.empty((n_draws, below.shape[0]))
+    first: NDArray[np.float64] | None = None
+    for j in range(n_draws):
+        pit = (below + _tie_uniforms(rng, tied) * (ties + 1)) / n_values
+        p_values[j] = np.asarray(array_stats.uniformity_test(pit, axis=-1, method=method)[0])
+        if first is None:
+            first = pit
+    assert first is not None
+    return np.median(p_values, axis=0), first
+
+
+@dataclass
+class _PitResult:
+    """The outcome of the PIT check of one variable."""
+
+    p_value: float  #: as reported: calibrated, or the statistic itself
+    statistic: float  #: median p-value of ArviZ's test over the tie-breaking draws
+    n_reference: int  #: number of reference data sets behind ``p_value`` (0: none)
+    uninformative: float  #: fraction of entries tied with most of their replicates
+
+
+def _variable_arrays(
+    tree: xr.DataTree, key: str
+) -> tuple[xr.DataArray, NDArray[np.float64], NDArray[np.float64]]:
+    """Return the observed variable, its values and its replicates ``(n_rep, n)``."""
+    obs = tree["observed_data"][key]
+    pred = tree["posterior_predictive"][key]
+    sample_dims = [d for d in _SAMPLE_DIMS if d in pred.dims]
+    rep = pred.transpose(*sample_dims, *obs.dims).to_numpy()
+    return obs, obs.to_numpy(), rep.reshape(-1, *obs.shape)
+
+
+def _ppc_pit_test(
+    tree: xr.DataTree,
+    generators: Mapping[str, np.random.Generator],
+    method: str = "pot_c",
+    calibration: str = "simulation",
+    n_calibration: int = PPC_PIT_REFERENCE,
+    reference: Mapping[str, ArrayLike] | None = None,
+) -> tuple[xr.Dataset, dict[str, _PitResult]]:
+    """Compute the randomised PIT values of a per-variable tree and test them.
 
     For an entry with the observed value ``y`` and ``n_rep`` replicated values, of which
     ``below`` are smaller than ``y`` and ``ties`` are equal to it, the PIT is ::
 
         (below + u * (ties + 1)) / (n_rep + 1)
 
-    with ``u`` uniform between 0 and 1. This is the rank of ``y`` among the
-    ``n_rep + 1`` values (itself and its replicates), with ties broken at random and the
-    rank spread evenly over its step. If ``y`` and its replicates are exchangeable, which
-    is what a correct model means here, the rank is equally likely to be any of the
-    ``n_rep + 1`` positions, so the PIT is exactly uniform between 0 and 1, for any
-    number of replicates and any number of ties, and never exactly 0 or 1.
+    with ``u`` uniform between 0 and 1 (:func:`_tie_uniforms`). This is the rank of
+    ``y`` among the ``n_rep + 1`` values (itself and its replicates), with ties broken
+    at random and the rank spread evenly over its step. If ``y`` and its replicates are
+    exchangeable, the rank is equally likely to be any of the ``n_rep + 1`` positions,
+    so the PIT is exactly uniform between 0 and 1, for any number of replicates and
+    any number of ties, and never exactly 0 or 1. Replicates that were simulated from
+    a posterior fitted to ``y`` are not exchangeable with it, which is what the
+    calibration is for.
 
     Ties are what a censored entry produces: it is recorded at its limit in the input
     and in every replicated data set in which it is censored again.
@@ -865,20 +1012,88 @@ def _ppc_pit_values(tree: xr.DataTree, rng: np.random.Generator) -> xr.Dataset:
     estimate and thereby undoes the random tie-breaking for the censored entries of a
     variable with few of them.
 
-    The variables are processed in the order of ``tree``, one uniform deviate per entry.
+    The test statistic is that of :func:`_pit_statistic`. ``calibration`` says what is
+    reported as the p-value:
+
+    * ``"none"``: the statistic itself;
+    * ``"simulation"``: the rank of the statistic among those of ``n_calibration``
+      replicated data sets, each treated as the data and ranked, entry by entry, among
+      all the other data sets (the input included), ``(1 + #{reference <= observed}) /
+      (n + 1)``. The reference data sets are spread evenly over the replicated ones;
+    * ``"refit"``: the same rank among the statistics in ``reference`` (one array per
+      variable of ``tree``), which the caller computed from refits.
+
+    ``generators`` holds one random generator per variable of ``tree``, so that the
+    values of a variable do not depend on which other variables are tested.
+
+    Returns the PIT values of the input (one tie-breaking draw, for plotting) and the
+    result of the test per variable.
     """
-    out: dict[str, xr.DataArray] = {}
-    for key, obs in tree["observed_data"].data_vars.items():
-        pred = tree["posterior_predictive"][key]
-        sample_dims = [d for d in _SAMPLE_DIMS if d in pred.dims]
-        rep = pred.transpose(*sample_dims, *obs.dims).to_numpy()
-        rep = rep.reshape(-1, *obs.shape)
-        y = obs.to_numpy()
-        below = (rep < y).sum(axis=0)
-        ties = (rep == y).sum(axis=0)
-        pit = (below + rng.uniform(size=y.shape) * (ties + 1)) / (rep.shape[0] + 1)
-        out[str(key)] = xr.DataArray(pit, dims=obs.dims, coords=obs.coords)
-    return xr.Dataset(out)
+    pits: dict[str, xr.DataArray] = {}
+    results: dict[str, _PitResult] = {}
+    for name in tree["observed_data"].data_vars:
+        key = str(name)
+        obs, y, rep = _variable_arrays(tree, key)
+        if not np.isfinite(rep).all():
+            raise ValueError(
+                "The replicated data of ppc hold non-finite values where the input has a "
+                "value, so the position of the input among them is not defined; pass the "
+                "result of BayesianCorrelation.sample_posterior_predictive()"
+            )
+        n_rep = rep.shape[0]
+        below, ties = _pit_ranks(np.concatenate([y[None], rep]))
+        rows = np.zeros(1, dtype=np.int64)
+        if calibration == "simulation":
+            n_ref = min(int(n_calibration), n_rep)
+            rows = np.concatenate([rows, 1 + (np.arange(n_ref) * n_rep) // n_ref])
+        statistic, pit = _pit_statistic(below[rows], ties[rows], n_rep + 1, generators[key], method)
+        ref: NDArray[np.float64] | None = None
+        if calibration == "simulation":
+            ref = statistic[1:]
+        elif calibration == "refit":
+            if reference is None or key not in reference:
+                raise ValueError("calibration='refit' needs the statistics of the refits")
+            ref = np.asarray(reference[key], dtype=float)
+        observed = float(statistic[0])
+        p_value = observed if ref is None else float((1 + np.sum(ref <= observed)) / (ref.size + 1))
+        results[key] = _PitResult(
+            p_value=p_value,
+            statistic=observed,
+            n_reference=0 if ref is None else int(ref.size),
+            uninformative=float(np.mean(2 * (ties[0] + 1) > n_rep + 1)),
+        )
+        pits[key] = xr.DataArray(pit[0], dims=obs.dims, coords=obs.coords)
+    return xr.Dataset(pits), results
+
+
+def _ppc_pit_statistics(
+    ppc: xr.DataTree,
+    var_names: Sequence[str] | str | None,
+    random_seed: int | np.random.Generator | None,
+    method: str = "pot_c",
+) -> dict[str, float]:
+    """Return the test statistic of the PIT check for each variable of a predictive tree.
+
+    The statistic is the one that ``calibration`` refers to (:func:`_pit_statistic`),
+    keyed by the names of the data variables.
+    """
+    tree, labels, columns = _ppc_per_variable(ppc, var_names)
+    generators = _ppc_generators(random_seed, labels, columns)
+    _, results = _ppc_pit_test(tree, generators, method=method, calibration="none")
+    return {labels[key]: result.statistic for key, result in results.items()}
+
+
+def _ppc_generators(
+    random_seed: int | np.random.Generator | None, labels: Mapping[str, str], columns: Sequence[int]
+) -> dict[str, np.random.Generator]:
+    """One random generator per plotted variable, chosen by the position of the variable.
+
+    The generator of a variable is the child, at the index of its column in the data,
+    of the generator made from ``random_seed``. The random numbers of a variable are
+    therefore the same whichever other variables are plotted with it.
+    """
+    children = np.random.default_rng(random_seed).spawn(max(columns) + 1)
+    return {key: children[column] for key, column in zip(labels, columns, strict=True)}
 
 
 def _flags_of_variable(flags: xr.DataArray, name: str, column: int) -> NDArray[np.bool_]:
@@ -970,7 +1185,8 @@ def _ppc_censoring_warnings(
         "freely, also beyond the limits. For a correct model the input therefore shows a "
         "peak at the limits that the replicated data sets lack, and they show a tail "
         "beyond the limits that the input cannot have: the distribution panels of these "
-        "variables are not a valid check. kind='pit' remains valid.",
+        "variables are not a valid check. kind='pit' compares each entry with its own "
+        "replicates and is not affected.",
         UserWarning,
         skip_file_prefixes=skip,
     )
@@ -1045,8 +1261,11 @@ def plot_ppc(
     *,
     var_names: Sequence[str] | str | None = None,
     random_seed: int | np.random.Generator | None = None,
+    calibration: str | None = None,
+    n_calibration: int | None = None,
     plotfile: str | None = None,
     show: bool = False,
+    _reference: Mapping[str, ArrayLike] | None = None,
     **kwargs: Any,
 ) -> Figure:
     """Posterior predictive check of each variable, one panel per variable.
@@ -1060,11 +1279,12 @@ def plot_ppc(
       variable without censored entries, the input should look like one more
       replicated data set;
     * ``kind="pit"``: for every entry, the position of the observed value among its
-      replicated values (the probability integral transform, PIT). For a model that
-      describes the data the PIT values are uniformly distributed, and the panel shows
-      the difference between their empirical distribution and the uniform one, with
-      the result of a test of uniformity. pybaycor computes the PIT values itself (see
-      the Notes) and ArviZ draws and tests them (:func:`arviz.plot_ecdf_pit`).
+      replicated values (the probability integral transform, PIT). If the input and
+      the replicated data sets come from the same distribution, the PIT values are
+      uniformly distributed; the panel shows the difference between their empirical
+      distribution and the uniform one, with the p-value of a test of uniformity.
+      pybaycor computes the PIT values and the p-value (see ``calibration`` and the
+      Notes) and ArviZ draws them (:func:`arviz.plot_ecdf_pit`).
 
     Missing entries are left out. A censored entry is recorded by one number, in the
     input and in the replicated data alike (a limit for upper and lower limits, the
@@ -1087,8 +1307,34 @@ def plot_ppc(
         Names of the data variables to show; all of them by default.
     random_seed : int or numpy.random.Generator, optional
         Seed, or a generator to draw from, of the random numbers in the PIT values
-        (see the Notes). Without it the PIT panels differ slightly from call to call.
-        The distribution kinds do not use it.
+        (see the Notes). Without it the PIT panels and their p-values differ from
+        call to call; by how much is given in the Notes. Every variable has random
+        numbers of its own, so its panel does not depend on which other variables are
+        shown. The distribution kinds do not use it.
+    calibration : {"simulation", "refit", "none"}, optional
+        For the PIT check only: what the p-value in each panel is (see the Notes).
+
+        * ``"simulation"`` (the default): the test statistic of the input is ranked
+          among those of replicated data sets, each treated as the data in turn and
+          compared with all the others. This takes no further fit and a fraction of a
+          second per variable. It makes the p-value exact when the replicated data
+          sets were simulated from the true parameters, and accounts for the
+          dependence between the entries and for the ties of censored entries. It
+          does not account for the model having been fitted to the input, so with a
+          fitted posterior the check errs on the side of not rejecting.
+        * ``"refit"``: the statistic of the input is ranked among those of replicated
+          data sets to each of which the model was fitted anew, which also accounts
+          for the fit. It needs the fitted object, so it is available through
+          :meth:`pybaycor.BayesianCorrelation.plot_ppc` only, and costs one complete
+          fit per reference data set.
+        * ``"none"``: the p-value of ArviZ's test of uniformity as it is (the median
+          over a few tie-breaking draws). Fastest; it treats the PIT values as
+          independent uniform numbers, which they are not for a fitted model.
+    n_calibration : int, optional
+        Number of reference data sets of the calibration: by default 199 of the
+        replicated data sets (all of them if there are fewer) for ``"simulation"``,
+        and 49 refits for ``"refit"``. The smallest p-value that can be reported is
+        ``1 / (n_calibration + 1)``.
     plotfile : str, optional
         Save the figure to this path.
     show : bool, default False
@@ -1100,8 +1346,10 @@ def plot_ppc(
         ``ppc``); it is not accepted for the PIT check, which uses all of them. For
         the PIT check, ``method`` chooses ArviZ's test of uniformity (``"pot_c"`` by
         default, ``"prit_c"`` or ``"piet_c"``; upper and lower case are not
-        distinguished). ``visuals={"title": False}`` leaves the panels without titles;
+        distinguished), whose p-value is the test statistic that ``calibration``
+        refers to. ``visuals={"title": False}`` leaves the panels without titles;
         a PIT panel then names its variable in the label of its x axis.
+        ``visuals={"p_value_text": False}`` leaves out the p-value.
         ``backend`` may be omitted, ``None`` or ``"matplotlib"``; the figure is a
         matplotlib one in each case. ``sample_dims`` and ``coords``, and for the PIT
         check ``group`` and ``filter_vars``, are not supported, because the variables
@@ -1116,8 +1364,12 @@ def plot_ppc(
     ValueError
         For an unknown ``kind``, variable names that are not unique, an empty
         ``var_names``, an invalid ``num_samples``, ``num_samples`` or
-        ``method="envelope"`` (in any case), ``group=`` or ``filter_vars=`` with the
-        PIT check, ``sample_dims=`` or ``coords=``, a backend other than matplotlib,
+        ``method="envelope"`` (in any case) or an unknown ``method``, ``group=`` or
+        ``filter_vars=`` with the PIT check, an unknown ``calibration``, ``calibration``
+        or ``n_calibration`` with a distribution kind, ``calibration="refit"`` (use the
+        method of the fitted object), an ``n_calibration`` that is not a positive
+        integer, replicated data that are not finite where the input has a value,
+        ``sample_dims=`` or ``coords=``, a backend other than matplotlib,
         more variables than ArviZ's ``rcParams["plot.max_subplots"]`` allows panels
         (choose some with
         ``var_names=``), a PIT check of fewer than two replicated data sets,
@@ -1132,16 +1384,22 @@ def plot_ppc(
         * A distribution kind is used for a variable with censored entries. Only the
           entries that are censored in the input can be censored in a replicated data
           set, so the input has a peak at the limits that the replicates lack, also for
-          a correct model. The PIT check is not affected: a censored entry is tied
-          with the replicates that are censored again, and the ties are broken at
-          random.
+          a correct model. The PIT check is not affected: it compares each entry with
+          its own replicates, and a censored entry is tied with the replicates that
+          are censored again.
         * ``ppc`` was made with ``recensor=False`` and the input has censored entries.
           For a tree that does not record how it was made, the warning says that it may
           have been, when no replicated entry of a variable with censored input entries
           is censored.
         * The PIT check has fewer than 100 replicated data sets: the PIT values are then
-          resolved in steps of about 0.01 or more, which blurs the curve and costs the
-          check its power. The test stays valid.
+          resolved in steps of about 0.01 or more, which blurs the curve, and the
+          p-value calibrated by simulation cannot be smaller than one over the number
+          of reference data sets plus one.
+        * In the PIT check, more than half of the entries of a variable are tied with
+          more than half of their replicates (entries that are censored in the input
+          and again in most replicated data sets). The PIT value of such an entry is
+          mostly a random number, so the check says little about the variable, and a
+          large p-value is no evidence for the model.
 
     Notes
     -----
@@ -1154,31 +1412,93 @@ def plot_ppc(
         (below + u * (ties + 1)) / (n_rep + 1)
 
     with ``u`` a random number between 0 and 1 (``random_seed``). This is the rank of
-    ``y`` among itself and its replicates, with ties broken at random. For a model that
-    describes the data, ``y`` is equally likely to take any rank, so the PIT values are
-    uniform whatever the number of replicated data sets and the number of ties, and
-    none is exactly 0 or 1. The ties are those of censored entries: an entry that is
-    censored in the input is recorded at its limit, and so is each of its replicates
-    that is censored again. An upper limit of which 6% of the replicates are censored
-    again gets a PIT value drawn uniformly between 0 and about 0.06, which is the range
-    that such entries fill for a correct model.
+    ``y`` among itself and its replicates, with ties broken at random. The ties are
+    those of censored entries: an entry that is censored in the input is recorded at
+    its limit, and so is each of its replicates that is censored again. An upper limit
+    of which 6% of the replicates are censored again gets a PIT value drawn uniformly
+    between 0 and about 0.06. The numbers ``u`` of the tied entries of a variable are
+    spread evenly over the unit interval (one from each of as many equal parts as
+    there are tied entries), which keeps the result from depending much on the seed.
 
-    The panels are annotated by ArviZ with the p-value of its test of uniformity.
+    **What is exact, and what is not.** If ``y`` and its replicates are exchangeable,
+    ``y`` is equally likely to take any rank, and the PIT value is exactly uniform,
+    whatever the number of replicated data sets and of ties, and never 0 or 1. That is
+    the case for replicated data sets simulated from the parameters that generated
+    the data. It is not the case in practice: the replicated data sets come from a
+    posterior that was fitted to the input, which therefore lies closer to the middle
+    of its replicates than a new data set would. The PIT values are then more evenly
+    spread than uniform numbers, and they are not independent of one another, because
+    the entries of a replicated data set share one posterior draw.
+
+    **The p-value.** The test statistic is the p-value of ArviZ's test of uniformity
+    of the PIT values (``method``), as the median over 10 sets of the numbers ``u``.
+    ``calibration`` says how it is turned into the p-value shown:
+
+    * ``"simulation"`` ranks it among the statistics of replicated data sets that are
+      treated as the data in turn, each ranked entry by entry among all the other data
+      sets (the input included): ``(1 + #{reference <= observed}) / (n + 1)``. For
+      replicated data sets from the true parameters this p-value is exact (in 200
+      simulated cases each: 1.5% below 0.01 and 5% below 0.05 without censoring,
+      and the same within the error with 10% or 40% of a variable censored). With a
+      fitted posterior it is larger than a uniform number, more so than the
+      uncalibrated one: a reference data set comes from a single posterior draw,
+      which differs from the average of the draws by about as much as the fit is
+      uncertain, so its statistic is typically more extreme than that of the input
+      of a correct model. The check then seldom rejects a correct model (in none of
+      200 simulated cases of a Normal model fitted to 300 points, as without
+      calibration) and has about half the power of the uncalibrated one: of 200 such
+      fits it rejected, at 0.01, data from a Student-t distribution with 3 degrees of
+      freedom in 29% (uncalibrated 63%), data with 5% of outliers of five times the
+      scatter in 46% (81%), and data from a Student-t distribution with 5 degrees of
+      freedom in 0.5% (8.5%).
+    * ``"refit"`` ranks it among the statistics of data sets replicated from the
+      posterior, to each of which the model is fitted and whose PIT values are
+      computed against replicates from its own fit. The reference then includes the
+      effect of the fit (a parametric bootstrap of the statistic); it is exact to the
+      extent that the distribution of the statistic does not depend on the
+      parameters, and up to the Monte Carlo error of the fits. With a Normal model
+      and its conjugate posterior in place of the fit, and 39 reference data sets,
+      it was at most 0.05 for 4.5% of 200 data sets from the model, for all of 100
+      data sets from a Student-t distribution with 3 degrees of freedom, and for
+      83% of 100 with 5 degrees of freedom (uncalibrated: 0%, 87% and 33% below
+      0.05).
+    * ``"none"`` reports the statistic. ArviZ's test takes the PIT values for uniform
+      numbers; on such numbers it rejects somewhat too often (2 to 2.5% at 0.01),
+      and with a fitted posterior it rejects too seldom, though less so than the
+      calibration by simulation.
+
+    The seed matters little for the first and the last: over 30 seeds, for one data
+    set of 300 points with 500 replicated data sets, the p-value calibrated by
+    simulation stayed within 0.02 of its median with none, 10%, 40% and 80% of the
+    entries censored (with independent numbers ``u`` it ranged from 0.34 to 0.99 at
+    80%).
+
+    Whatever the calibration, the check has little power against mildly heavy tails
+    (see above), so a large p-value is weak evidence that ``robust=True`` is not
+    needed; compare the fits.
+
     :func:`arviz.plot_ppc_pit` is not used, because its PIT values are not valid for
     censored data: it replaces the values in the tails by a smoothed estimate, which
     gives the censored entries of a variable nearly the same value when fewer than
     about ``3 / sqrt(n_rep)`` of their replicates are censored (13% for 500), and the
-    test then rejects a correct model.
+    test then rejects a correct model. The points that ArviZ highlights in a panel are
+    those its own, uncalibrated test finds suspicious.
 
-    The validity of the PIT check for a censored entry rests on the limit of the entry
-    being known whether or not the entry was detected, which is the case for the
-    entries that are censored in the input. It also assumes that the limit applies to
-    the measured value in the way the model says, see
+    For a censored entry the PIT check rests on the limit of the entry being known
+    whether or not the entry was detected, which is the case for the entries that are
+    censored in the input. It also assumes that the limit applies to the measured
+    value in the way the model says, see
     :meth:`~pybaycor.BayesianCorrelation.sample_posterior_predictive`.
     """
     import arviz as az
 
     kind, num_samples = _ppc_options(kind, kwargs)
+    calibration, n_calibration = _ppc_calibration(kind, calibration, n_calibration)
+    if calibration == "refit" and _reference is None:
+        raise ValueError(
+            "calibration='refit' fits the model to replicated data sets, which needs the "
+            "fitted object: call the plot_ppc method of the BayesianCorrelation"
+        )
     tree, labels, columns = _ppc_per_variable(ppc, var_names)
     max_panels = az.rcParams["plot.max_subplots"]
     if max_panels is not None and len(labels) > max_panels:
@@ -1193,7 +1513,6 @@ def plot_ppc(
     predictive = tree["posterior_predictive"].to_dataset()
     n_rep = int(np.prod([predictive.sizes[d] for d in _SAMPLE_DIMS if d in predictive.sizes]))
     kwargs["backend"] = "matplotlib"
-    rng = np.random.default_rng(random_seed)
     skip = (os.path.dirname(__file__) + os.sep,)
     if kind == "pit":
         if n_rep < 2:
@@ -1202,23 +1521,55 @@ def plot_ppc(
                 'Simulate more: bc.plot_ppc("pit", draws=500), or '
                 "ppc = bc.sample_posterior_predictive(draws=500) before passing ppc="
             )
+        assert calibration is not None and n_calibration is not None
         if n_rep < PPC_PIT_MIN_DRAWS:
+            floor = (
+                f", and the p-value calibrated by simulation cannot be smaller than "
+                f"{1 / (min(n_calibration, n_rep) + 1):.2g}"
+                if calibration == "simulation"
+                else ""
+            )
             warnings.warn(
                 f"The PIT check uses only {n_rep} replicated data sets, so the PIT values "
-                f"are resolved in steps of {1 / (n_rep + 1):.2g} and the check has little "
-                f"power below about {PPC_PIT_MIN_DRAWS}. Simulate more: "
+                f"are resolved in steps of {1 / (n_rep + 1):.2g}{floor}. Simulate at "
+                f"least {PPC_PIT_MIN_DRAWS}: "
                 'bc.plot_ppc("pit", draws=500), or '
                 "ppc = bc.sample_posterior_predictive(draws=500) before passing ppc=",
                 UserWarning,
                 skip_file_prefixes=skip,
             )
         _ppc_censoring_warnings(ppc, list(labels.values()), columns, pit=True)
-        pit = _ppc_pit_values(tree, rng)
+        reference = None
+        if _reference is not None:
+            names = {name: key for key, name in labels.items()}
+            reference = {names[name]: ref for name, ref in _reference.items() if name in names}
+        pit, results = _ppc_pit_test(
+            tree,
+            _ppc_generators(random_seed, labels, columns),
+            method=kwargs.get("method") or "pot_c",
+            calibration=calibration,
+            n_calibration=n_calibration,
+            reference=reference,
+        )
+        vague = [labels[key] for key, result in results.items() if result.uninformative > 0.5]
+        if vague:
+            warnings.warn(
+                f"The PIT check says little about {vague}: more than half of their "
+                "entries are tied with more than half of their replicates (censored in "
+                "the input and again in most replicated data sets), and the PIT value "
+                "of such an entry is mostly a random number. A large p-value is then "
+                "no evidence for the model.",
+                UserWarning,
+                skip_file_prefixes=skip,
+            )
         # The defaults of arviz.plot_ppc_pit for the y axis, which plot_ecdf_pit would
-        # otherwise leave without a label.
+        # otherwise leave without a label. ArviZ's own p-value (of one tie-breaking
+        # draw, uncalibrated) is replaced by the one computed here.
         pit_visuals = dict(visuals) if isinstance(visuals, Mapping) else {}
         pit_visuals.setdefault("ylabel", {})
         pit_visuals.setdefault("remove_axis", False)
+        annotate = pit_visuals.get("p_value_text") is not False
+        pit_visuals["p_value_text"] = False
         kwargs["visuals"] = pit_visuals
         pc = az.plot_ecdf_pit(
             xr.DataTree.from_dict({"ecdf_pit": pit}),
@@ -1226,6 +1577,20 @@ def plot_ppc(
             sample_dims=list(pit.dims),
             **kwargs,
         )
+        if annotate:
+            for key, result in results.items():
+                ax = pc.viz["plot"][key].item()
+                digits = 3 if result.p_value < 0.095 else 2
+                ax.text(
+                    0.02,
+                    0.97,
+                    f"p={result.p_value:.{digits}f} ({_PPC_CALIBRATION_LABELS[calibration]})",
+                    transform=ax.transAxes,
+                    ha="left",
+                    va="top",
+                    fontsize="small",
+                    gid=_GID_PVALUE,
+                )
     else:
         sizes = {name: tree["observed_data"][key].size for key, name in labels.items()}
         if kind == "dot" and len(set(sizes.values())) > 1:

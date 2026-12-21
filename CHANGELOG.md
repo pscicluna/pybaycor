@@ -33,13 +33,23 @@ All notable changes to pybaycor are documented here. The format follows
   ([#10](https://github.com/pscicluna/pybaycor/issues/10)). The distribution panels
   are not a valid check for variables with censored entries, because entries that
   were measured in the input are replicated freely beyond the limits; `plot_ppc()`
-  warns in that case. The PIT check is valid for them: pybaycor computes the PIT
-  values itself, as the rank of each observed value among its replicated values with
-  ties broken at random (`random_seed=`), so that a censored entry, which is tied
-  with the replicates that are censored again, gets a random position among them.
-  ArviZ draws and tests the values (`plot_ecdf_pit`); its own `plot_ppc_pit` is not
-  used, because it smooths the PIT values in the tails and then rejects a correct
-  model when a few per cent of a variable's entries are censored.
+  warns in that case. The PIT check is not affected by this: pybaycor computes the
+  PIT values itself, as the rank of each observed value among its replicated values
+  with ties broken at random (`random_seed=`), so that a censored entry, which is
+  tied with the replicates that are censored again, gets a random position among
+  them. ArviZ draws the values (`plot_ecdf_pit`); its own `plot_ppc_pit` is not used,
+  because it smooths the PIT values in the tails and then rejects a correct model
+  when a few per cent of a variable's entries are censored. The PIT values are
+  exactly uniform only for replicated data sets that are exchangeable with the data;
+  those of a fitted posterior are not, so `calibration=` says how the p-value in
+  each panel is obtained. `"simulation"` (the default) ranks the test statistic of
+  the input among those of replicated data sets treated as data: no further fit,
+  exact for replicates from the true parameters, and conservative, with reduced
+  power, for a fitted posterior. `"refit"` ranks it among the statistics of data
+  sets replicated from the posterior and fitted anew (49 fits by default), which
+  also accounts for the fit. `"none"` shows ArviZ's p-value uncalibrated, as the
+  median over tie-breaking draws. The usage guide gives the measured level and power
+  of each; the fast options have little power against mildly heavy tails.
 
 ### Changed
 

@@ -88,8 +88,10 @@ the measurements are skewed the opposite way to the likelihood in $\theta$: for
 $\sigma^+ > \sigma^-$ they scatter further below the true value than above it. Real
 measurements whose errors are multiplicative (roughly lognormal), quoted in linear
 units with the longer error bar upwards, are skewed towards high values instead, the
-same way as their likelihood. The inference does not depend on this, because it uses
-the likelihood only as a function of $\theta$. A posterior predictive check of such a
+same way as their likelihood. For a measured entry the inference does not depend on this, because it uses the
+likelihood only as a function of $\theta$. For a censored entry with asymmetric
+uncertainties it does: the probability that the measurement falls beyond the limit
+is computed from $p(x \mid \theta)$, so the direction of its skew enters the fit. A posterior predictive check of such a
 variable can, however, show a difference in skewness between the input and the
 replicated data that says nothing against the population model.
 
