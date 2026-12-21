@@ -7,7 +7,9 @@ backwards compatibility with pybaycor ≤ 0.2 and only pre-set its options.
 from __future__ import annotations
 
 import operator
+import os
 import warnings
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -31,8 +33,69 @@ __all__ = [
     "BayesianCorrelation",
     "HierarchicalBayesianCorrelation",
     "HierarchicalRobustBayesianCorrelation",
+    "PitRefitError",
     "RobustBayesianCorrelation",
 ]
+
+
+#: R-hat above which a refit of ``calibration="refit"`` counts as not converged. The
+#: refits are short, so this is looser than the 1.01 asked of a fit to report.
+_REFIT_RHAT = 1.05
+
+
+class PitRefitError(RuntimeError):
+    """A fit of ``calibration="refit"`` in :meth:`BayesianCorrelation.plot_ppc` failed.
+
+    The error that stopped the fit is its ``__cause__``.
+
+    Attributes
+    ----------
+    completed : int
+        Number of refits that were completed before the failure.
+    reference : dict of str to numpy.ndarray
+        The test statistics of the completed refits, one array per data variable.
+        Pass it as ``refit_reference=`` to
+        :meth:`BayesianCorrelation.plot_ppc` to fit only the remaining ones.
+    """
+
+    def __init__(self, message: str, completed: int, reference: dict[str, np.ndarray]) -> None:
+        super().__init__(message)
+        self.completed = completed
+        self.reference = reference
+
+
+def _fit_problems(idata: xr.DataTree) -> tuple[bool, float]:
+    """Return whether a fit had divergent transitions, and its largest R-hat.
+
+    The R-hat is that of ``mu`` and ``cov`` and is ``nan`` where it is not defined
+    (a single chain, very few draws, a method without chains).
+    """
+    diverging = False
+    try:
+        diverging = bool(np.any(idata["sample_stats"]["diverging"].to_numpy()))
+    except (KeyError, AttributeError):
+        pass
+    rhat = float("nan")
+    try:
+        import arviz as az
+
+        post = idata["posterior"].to_dataset()
+        if post.sizes.get("chain", 1) >= 2 and post.sizes.get("draw", 1) >= 4:
+            # Constant elements (a fixed parameter) have no R-hat; NumPy would warn
+            # about the division.
+            with warnings.catch_warnings(), np.errstate(all="ignore"):
+                warnings.simplefilter("ignore", RuntimeWarning)
+                values = az.rhat(post[["mu", "cov"]])
+            finite = [
+                float(np.nanmax(v.to_numpy()))
+                for v in values.data_vars.values()
+                if np.isfinite(v.to_numpy()).any()
+            ]
+            if finite:
+                rhat = max(finite)
+    except Exception:  # a diagnostic only: never fail the check for it
+        pass
+    return diverging, rhat
 
 
 def _predictive_tree(
@@ -41,11 +104,14 @@ def _predictive_tree(
     draws: int | None,
     rng: np.random.Generator,
     recensor: bool,
+    sample: int | None = None,
 ) -> xr.DataTree:
     """Simulate replicated data sets of ``data`` from the posterior ``post``.
 
     The work of :meth:`BayesianCorrelation.sample_posterior_predictive`, which
-    documents the result; ``draws`` is ``None`` or a positive integer.
+    documents the result; ``draws`` is ``None`` or a positive integer. With
+    ``sample``, the position of a posterior draw in the order of the stacked chains,
+    all ``draws`` replicated data sets are simulated from that one draw.
     """
     sample_dims = [dd for dd in ("chain", "draw") if dd in post["mu"].dims]
 
@@ -68,7 +134,12 @@ def _predictive_tree(
     # ``isel(chain=0)``, say, which leaves ``chain`` as a scalar coordinate) has
     # the single position 0.
     n_draw_post = int(post.sizes["draw"]) if "draw" in sample_dims else 1
-    if draws is None:
+    if sample is not None:
+        assert draws is not None
+        index = np.full(draws, int(sample))
+        chain = np.arange(1)
+        draw = np.arange(draws)
+    elif draws is None:
         index = np.arange(n_samp)
         chain = post["chain"].to_numpy() if "chain" in sample_dims else np.arange(1)
         draw = post["draw"].to_numpy() if "draw" in sample_dims else np.arange(1)
@@ -969,36 +1040,129 @@ class BayesianCorrelation:
             **kwargs,
         )
 
+    def _check_ppc(self, ppc: xr.DataTree) -> None:
+        """Raise if ``ppc`` was not simulated for the data of this object."""
+        try:
+            obs = ppc["observed_data"]["obs"]
+            given = obs.transpose("point", "feature").to_numpy()
+            names = [str(v) for v in obs["feature"].to_numpy()]
+        except (KeyError, ValueError, AttributeError, TypeError):
+            return  # not a predictive tree: plotting.plot_ppc says what is missing
+        expected = recorded_values(self.data)
+        if (
+            given.shape != expected.shape
+            or names != [str(v) for v in self.data.names]
+            or not np.array_equal(given, expected, equal_nan=True)
+        ):
+            raise ValueError(
+                "ppc was not simulated for the data of this object: its observed_data "
+                f"group ({given.shape[0]} points of {names}) does not hold the values "
+                f"that a check of this BayesianCorrelation records ({self.npoints} points "
+                f"of {list(self.names)}). Pass the result of this object's "
+                "sample_posterior_predictive(), or use pybaycor.plotting.plot_ppc for a "
+                "tree from elsewhere."
+            )
+
+    @staticmethod
+    def _ppc_n_rep(ppc: xr.DataTree, calibration: str) -> int:
+        """Return the number of replicated data sets of ``ppc``; refuse ``recensor=False``."""
+        flags = ppc["censoring"].to_dataset() if "censoring" in ppc.children else None
+        if flags is not None and flags.attrs.get("recensor") == 0:
+            raise ValueError(
+                f"calibration={calibration!r} replicates the data with their censoring, "
+                "so it needs a ppc made with the default recensor=True"
+            )
+        predictive = ppc["posterior_predictive"]["obs"]
+        return int(
+            np.prod([predictive.sizes[dd] for dd in ("chain", "draw") if dd in predictive.dims])
+        )
+
+    def _pit_single_draw(
+        self,
+        n_rep: int,
+        n_draws: int,
+        n_reference: int,
+        rng: np.random.Generator,
+        method: str,
+    ) -> tuple[dict[str, float], int]:
+        """Return the p-values of ``calibration="single_draw"`` and the number of draws used.
+
+        For each of ``n_draws`` posterior draws (all of them if the fit has fewer),
+        ``n_rep`` data sets are replicated from that one draw, and the statistic of
+        the PIT check of the input against them is ranked among those of
+        ``n_reference`` of the replicated data sets, each treated as the data in turn.
+        The p-values of the draws are combined by twice their median, per variable.
+        """
+        from . import plotting
+
+        post = self._require_fit()["posterior"].to_dataset()
+        sizes = [post["mu"].sizes[dd] for dd in ("chain", "draw") if dd in post["mu"].dims]
+        n_samp = int(np.prod(sizes)) if sizes else 1
+        if n_samp < 2:
+            raise ValueError(
+                "calibration='single_draw' needs draws from the posterior, but this fit "
+                "holds a single point estimate (method='map'); use calibration='none'"
+            )
+        picks = rng.choice(n_samp, size=min(n_draws, n_samp), replace=False)
+        p_values: dict[str, list[float]] = {}
+        # A generator of its own for every draw, so that a draw gives the same result
+        # however many are used.
+        for pick, child in zip(picks, rng.spawn(picks.size), strict=True):
+            tree = _predictive_tree(self.data, post, n_rep, child, True, sample=int(pick))
+            results = plotting._ppc_pit_results(tree, child, method, n_reference=n_reference)
+            for name, result in results.items():
+                p_values.setdefault(name, []).append(result.p_value)
+        combined = {name: plotting._combined_p_value(ps) for name, ps in p_values.items()}
+        return combined, int(picks.size)
+
     def _pit_refit_reference(
         self,
-        ppc: xr.DataTree,
-        var_names: Any,
+        n_rep: int,
         n_reference: int,
         rng: np.random.Generator,
         method: str,
         refit_kwargs: dict[str, Any] | None,
+        given: Any = None,
     ) -> dict[str, np.ndarray]:
         """Return the PIT test statistics of refits, the reference of ``calibration="refit"``.
 
         ``n_reference`` data sets are replicated from the posterior, one posterior draw
         each, with the censored entries of the input compared with their limits. The
-        model is fitted to each, as many replicated data sets as ``ppc`` holds are
-        simulated from that fit, and the statistic of the PIT check is computed as it
-        is for the input. Returns one array of ``n_reference`` statistics per variable.
+        model is fitted to each, ``n_rep`` replicated data sets are simulated from that
+        fit, and the statistic of the PIT check is computed as it is for the input.
+        Returns one array of ``n_reference`` statistics per variable of the data.
+
+        ``given`` holds the statistics of refits that were completed in an earlier
+        call (:attr:`PitRefitError.reference`); only the remaining ones are fitted.
+        Every refit has a random generator of its own, the child of ``rng`` at its
+        index, so the remaining refits are the ones the earlier call would have made.
         """
         from . import plotting
 
-        flags = ppc["censoring"].to_dataset() if "censoring" in ppc.children else None
-        if flags is not None and flags.attrs.get("recensor") == 0:
-            raise ValueError(
-                "calibration='refit' replicates the data with their censoring, so it "
-                "needs a ppc made with the default recensor=True"
-            )
-        predictive = ppc["posterior_predictive"]["obs"]
-        n_rep = int(
-            np.prod([predictive.sizes[dd] for dd in ("chain", "draw") if dd in predictive.dims])
-        )
+        names = [str(v) for v in self.data.names]
+        reference: dict[str, list[float]] = {name: [] for name in names}
+        if given is not None:
+            try:
+                reference = {
+                    name: [float(v) for v in np.asarray(given[name], dtype=float).ravel()]
+                    for name in names
+                }
+            except (KeyError, TypeError, ValueError, IndexError):
+                raise ValueError(
+                    "refit_reference must map the name of every data variable "
+                    f"({names}) to the statistics of the completed refits, as the "
+                    "reference attribute of a PitRefitError does"
+                ) from None
+            lengths = {len(v) for v in reference.values()}
+            if len(lengths) != 1 or not all(np.isfinite(v).all() for v in reference.values()):
+                raise ValueError(
+                    "refit_reference must hold the same number of finite statistics "
+                    "for every data variable"
+                )
+        done = len(reference[names[0]])
         post = self._require_fit()["posterior"].to_dataset()
+        sizes = [post["mu"].sizes[dd] for dd in ("chain", "draw") if dd in post["mu"].dims]
+        n_post = int(np.prod(sizes)) if sizes else 1
         settings = {**self.fit_kwargs, "progressbar": False, **(refit_kwargs or {})}
         build = {
             "robust": self.robust,
@@ -1010,42 +1174,96 @@ class BayesianCorrelation:
         d = self.data
         shared_model: Any = None
         shared_info: ModelInfo | None = None
-        reference: dict[str, list[float]] = {}
-        for _ in range(n_reference):
-            one = _predictive_tree(d, post, 1, rng, True)
-            rep_data = replicated_data(
-                d,
-                one["posterior_predictive"]["obs"].to_numpy()[0, 0],
-                one["censoring"]["predictive_kind"].to_numpy()[0, 0],
-            )
-            if np.array_equal(rep_data.censoring, d.censoring):
-                # The censored entries are those of the input, at the same limits: one
-                # model with mutable values serves every such data set.
-                if shared_model is None:
-                    shared_model, shared_info = build_model(rep_data, mutable_values=True, **build)
+        divergent = unconverged = 0
+        fewest: int | None = None
+        for k, child in enumerate(rng.spawn(max(n_reference, done))):
+            if k < done:
+                continue
+            try:
+                one = _predictive_tree(d, post, 1, child, True)
+                rep_data = replicated_data(
+                    d,
+                    one["posterior_predictive"]["obs"].to_numpy()[0, 0],
+                    one["censoring"]["predictive_kind"].to_numpy()[0, 0],
+                )
+                if np.array_equal(rep_data.censoring, d.censoring):
+                    # The censored entries are those of the input, at the same limits:
+                    # one model with mutable values serves every such data set.
+                    if shared_model is None:
+                        shared_model, shared_info = build_model(
+                            rep_data, mutable_values=True, **build
+                        )
+                    else:
+                        set_model_values(shared_model, shared_info, rep_data)
+                    model = shared_model
                 else:
-                    set_model_values(shared_model, shared_info, rep_data)
-                model = shared_model
-            else:
-                model, _ = build_model(rep_data, **build)
-            idata, _ = fit_model(model, random_seed=int(rng.integers(2**31)), **settings)
-            tree = _predictive_tree(rep_data, idata["posterior"].to_dataset(), n_rep, rng, True)
-            statistics = plotting._ppc_pit_statistics(tree, var_names, rng, method)
-            for name, value in statistics.items():
-                reference.setdefault(name, []).append(value)
+                    model, _ = build_model(rep_data, **build)
+                idata, _ = fit_model(model, random_seed=int(child.integers(2**31)), **settings)
+                refit_post = idata["posterior"].to_dataset()
+                tree = _predictive_tree(rep_data, refit_post, n_rep, child, True)
+                results = plotting._ppc_pit_results(tree, child, method)
+            except Exception as err:
+                completed = {name: np.asarray(values) for name, values in reference.items()}
+                raise PitRefitError(
+                    f"Refit {k + 1} of {n_reference} for calibration='refit' failed "
+                    f"({type(err).__name__}: {err}); {k} had been completed. Their "
+                    "statistics are in the reference attribute of this error: pass them "
+                    "as refit_reference= with the same random_seed (and ppc=, if one was "
+                    "given) to fit only the remaining ones, after changing refit_kwargs= "
+                    "if the fit itself failed, or lower n_calibration to use them as "
+                    "they are.",
+                    completed=k,
+                    reference=completed,
+                ) from err
+            for name in names:
+                reference[name].append(results[name].statistic)
+            has_divergences, rhat = _fit_problems(idata)
+            divergent += has_divergences
+            unconverged += rhat > _REFIT_RHAT
+            size = int(
+                np.prod(
+                    [refit_post.sizes[dd] for dd in ("chain", "draw") if dd in refit_post.sizes]
+                )
+            )
+            fewest = size if fewest is None else min(fewest, size)
+        skip = (os.path.dirname(__file__) + os.sep,)
+        if divergent or unconverged:
+            warnings.warn(
+                f"Of the {n_reference - done} refits of calibration='refit', {divergent} "
+                f"had divergent transitions and {unconverged} had an R-hat above "
+                f"{_REFIT_RHAT} for mu or cov. Their statistics are part of the reference "
+                "all the same, so the p-value may be off; give the refits more draws or "
+                "a higher target_accept through refit_kwargs=.",
+                UserWarning,
+                skip_file_prefixes=skip,
+            )
+        if fewest is not None and fewest < min(n_rep, n_post):
+            warnings.warn(
+                f"The refits of calibration='refit' have {fewest} posterior draws each, "
+                f"fewer than the {n_rep} replicated data sets that are simulated from "
+                f"each of them and fewer than the {n_post} draws of the fit of the input: "
+                "their replicated data sets use posterior draws more than once, which "
+                "the input's do not, so the input and the reference are not treated "
+                "alike. Give the refits at least as many draws (refit_kwargs=), or "
+                "fewer replicated data sets (draws=).",
+                UserWarning,
+                skip_file_prefixes=skip,
+            )
         return {name: np.asarray(values) for name, values in reference.items()}
 
     def plot_ppc(
         self,
         kind: str | None = None,
         *,
-        var_names: list[str] | None = None,
+        var_names: Sequence[str] | str | None = None,
         draws: int | None = None,
         random_seed: int | np.random.Generator | None = None,
         ppc: xr.DataTree | None = None,
         calibration: str | None = None,
         n_calibration: int | None = None,
+        calibration_draws: int | None = None,
         refit_kwargs: dict[str, Any] | None = None,
+        refit_reference: Mapping[str, ArrayLike] | None = None,
         plotfile: str | None = None,
         show: bool = False,
         **kwargs: Any,
@@ -1091,24 +1309,32 @@ class BayesianCorrelation:
             fit with between 2 and ``num_samples`` draws there is one replicated data
             set per draw instead.
         random_seed : int or numpy.random.Generator, optional
-            Seed of the simulation, of the refits of ``calibration="refit"`` and of
-            the random numbers in the PIT values (which break the ties of censored
-            entries).
+            Seed of the simulation, of the calibration (its simulations and refits)
+            and of the random numbers in the PIT values (which break the ties of
+            censored entries).
         ppc : xarray.DataTree, optional
             Replicated data sets from an earlier call of
-            :meth:`sample_posterior_predictive`, to use instead of simulating new
-            ones; ``draws`` is then ignored and ``random_seed`` does not seed a
-            simulation.
-        calibration : {"simulation", "refit", "none"}, optional
+            :meth:`sample_posterior_predictive` of this object, to use instead of
+            simulating new ones; ``draws`` is then ignored and ``random_seed`` does not
+            seed that simulation. A tree whose ``observed_data`` group does not hold
+            the data of this object is rejected.
+        calibration : {"none", "single_draw", "refit"}, optional
             For the PIT check: how the p-value in each panel is obtained; see
-            :func:`pybaycor.plotting.plot_ppc` for what each accounts for.
+            :func:`pybaycor.plotting.plot_ppc` for what each accounts for and how
+            they compare.
 
-            * ``"simulation"`` (the default) ranks the test statistic of the input
-              among those of replicated data sets treated as data. No further fit;
-              exact for replicated data from the true parameters, and erring on the
-              side of not rejecting for a fitted posterior.
-            * ``"refit"`` ranks it among the statistics of ``n_calibration`` data sets
-              replicated from the posterior, each fitted anew and compared with
+            * ``"none"`` (the default) shows the p-value of ArviZ's test of
+              uniformity without calibration. With a fitted posterior it is too
+              large, so the check errs on the side of not rejecting.
+            * ``"single_draw"`` compares the input with replicated data sets that all
+              come from one draw of the posterior, with which the input is
+              exchangeable if the model is correct, and ranks the test statistic of
+              the input among those of ``n_calibration`` of these replicated data
+              sets. This is repeated for ``calibration_draws`` posterior draws and
+              the p-values are combined by twice their median. No further fit; a
+              few seconds per variable.
+            * ``"refit"`` ranks the statistic among those of ``n_calibration`` data
+              sets replicated from the posterior, each fitted anew and compared with
               replicates from its own fit, so that the reference includes the effect
               of fitting. This is slow: ``n_calibration`` complete fits, each
               followed by as many replicated data sets as the check of the input
@@ -1116,20 +1342,42 @@ class BayesianCorrelation:
               input reuses one compiled model; any other (an entry that is censored
               in the input may come out as a measurement) needs a model of its own,
               which is built and compiled for it.
-            * ``"none"`` shows the p-value of ArviZ's test of uniformity without
-              calibration.
+
+            The panel always shows the PIT values of the input among the replicated
+            data sets of ``ppc``; the calibration changes the p-value only.
         n_calibration : int, optional
-            Number of reference data sets: 199 replicated data sets by default for
-            ``"simulation"``, 49 refits for ``"refit"``. The smallest p-value that
-            can be shown is ``1 / (n_calibration + 1)``.
+            Number of reference data sets: for ``"single_draw"`` 99 replicated data
+            sets per posterior draw (all of them if there are fewer), for ``"refit"``
+            49 refits. The smallest p-value that can be shown is
+            ``1 / (n_calibration + 1)`` for ``"refit"`` and twice that for
+            ``"single_draw"``.
+        calibration_draws : int, optional
+            Number of posterior draws of ``calibration="single_draw"``, 9 by default
+            (all the draws of the fit if it has fewer). Each costs as many replicated
+            data sets as the check of the input uses. With 1, the p-value of the one
+            draw is shown as it is, without the factor of two: exact and more
+            powerful, but it differs from draw to draw, so fix ``random_seed``
+            before looking at it.
         refit_kwargs : dict, optional
             Settings of the fits of ``calibration="refit"``, which override those of
             the fit of the input (``draws``, ``tune``, ``chains``, ``method``,
             ``nuts_sampler``, ``target_accept``), e.g. ``{"draws": 300, "tune":
             300, "chains": 2}``. Other entries are passed to the sampler; the fit
             of the input does not record those it was given, so repeat them here.
-            The refits should use the method of the original fit, and no fewer
-            draws, so that the input and the reference are treated alike.
+            ``random_seed`` is not accepted: every refit has a seed of its own,
+            derived from ``random_seed`` above. The refits should use the method of
+            the original fit, and no fewer draws, so that the input and the
+            reference are treated alike: the replicated data sets of a refit use its
+            posterior draws more than once if it has fewer draws than there are
+            replicated data sets, and a warning says so when the fit of the input
+            has more.
+        refit_reference : mapping of str to array-like, optional
+            Test statistics of refits completed in an earlier call that failed, the
+            ``reference`` attribute of the :class:`~pybaycor.PitRefitError` it
+            raised. Only the remaining ``n_calibration - len`` refits are fitted.
+            With the same ``random_seed`` and the same ``ppc`` these are the refits
+            the earlier call had still to make. The statistics are only meaningful
+            for the same data, model, number of replicated data sets and ``method``.
         plotfile : str, optional
             Save the figure to this file.
         show : bool, default False
@@ -1141,6 +1389,29 @@ class BayesianCorrelation:
         Returns
         -------
         matplotlib.figure.Figure
+
+        Raises
+        ------
+        PitRefitError
+            If a fit of ``calibration="refit"`` fails. The message says how many
+            refits were completed, and the error carries their statistics
+            (``reference``) for ``refit_reference=``.
+        ValueError
+            For a ``ppc`` that was not simulated for the data of this object,
+            ``calibration="single_draw"`` on a fit with a single posterior sample
+            (``method="map"``), ``calibration="single_draw"`` or ``"refit"`` with a
+            ``ppc`` made with ``recensor=False``, ``random_seed`` in
+            ``refit_kwargs``, an option given with a calibration it does not apply
+            to, and everything :func:`pybaycor.plotting.plot_ppc` rejects.
+
+        Warns
+        -----
+        UserWarning
+            With ``calibration="refit"``, if refits had divergent transitions or an
+            R-hat above 1.05 (their statistics are used all the same), and if the
+            refits have fewer posterior draws than replicated data sets are simulated
+            from each while the fit of the input does not. See also
+            :func:`pybaycor.plotting.plot_ppc`.
 
         See Also
         --------
@@ -1155,6 +1426,9 @@ class BayesianCorrelation:
         >>> idata = bc.fit(draws=500, tune=500)  # doctest: +SKIP
         >>> fig = bc.plot_ppc(random_seed=1)  # doctest: +SKIP
         >>> fig = bc.plot_ppc("pit", random_seed=1)  # doctest: +SKIP
+        >>> fig = bc.plot_ppc(  # doctest: +SKIP
+        ...     "pit", random_seed=1, calibration="single_draw"
+        ... )
         """
         from . import plotting
 
@@ -1162,10 +1436,33 @@ class BayesianCorrelation:
         # Fail on a wrong kind or num_samples before simulating anything.
         kind, num_samples = plotting._ppc_options(kind, kwargs)
         calibration, n_calibration = plotting._ppc_calibration(kind, calibration, n_calibration)
-        if refit_kwargs is not None and calibration != "refit":
-            raise ValueError("refit_kwargs= applies to calibration='refit' only")
-        # One generator for the simulation, the refits and then the PIT values. For an
-        # integer seed the simulation is the one sample_posterior_predictive() gives
+        for option, value, mode in (
+            ("refit_kwargs", refit_kwargs, "refit"),
+            ("refit_reference", refit_reference, "refit"),
+            ("calibration_draws", calibration_draws, "single_draw"),
+        ):
+            if value is not None and calibration != mode:
+                raise ValueError(f"{option}= applies to calibration={mode!r} only")
+        if calibration_draws is None:
+            calibration_draws = plotting.PPC_PIT_SINGLE_DRAWS
+        elif (
+            isinstance(calibration_draws, bool)
+            or not isinstance(calibration_draws, (int, np.integer))
+            or calibration_draws < 1
+        ):
+            raise ValueError(
+                f"calibration_draws must be a positive integer; got {calibration_draws!r}"
+            )
+        if refit_kwargs is not None:
+            if not isinstance(refit_kwargs, Mapping):
+                raise ValueError(f"refit_kwargs must be a dict; got {refit_kwargs!r}")
+            if "random_seed" in refit_kwargs:
+                raise ValueError(
+                    "refit_kwargs cannot hold random_seed: every refit gets a seed of its "
+                    "own, derived from the random_seed= of plot_ppc; pass the seed there"
+                )
+        # One generator for the simulation, the calibration and then the PIT values. For
+        # an integer seed the simulation is the one sample_posterior_predictive() gives
         # with it.
         rng = np.random.default_rng(random_seed)
         if ppc is None:
@@ -1179,18 +1476,39 @@ class BayesianCorrelation:
                     # times, instead of giving a single faint curve.
                     draws = num_samples if n_post == 1 else min(num_samples, n_post)
             ppc = self.sample_posterior_predictive(draws=draws, random_seed=rng)
-        if calibration == "refit":
+        else:
+            self._check_ppc(ppc)
+        calibrated = None
+        if calibration in ("single_draw", "refit"):
             assert n_calibration is not None
-            kwargs["_reference"] = self._pit_refit_reference(
-                ppc, var_names, n_calibration, rng, kwargs.get("method") or "pot_c", refit_kwargs
-            )
-        return plotting.plot_ppc(
+            n_rep = self._ppc_n_rep(ppc, calibration)
+            method = kwargs.get("method") or "pot_c"
+            # A generator that is seeded from the stream of rng, which leaves the
+            # children of rng, and with them the PIT values drawn in the panels, the
+            # same as without calibration.
+            own = np.random.default_rng(int(rng.integers(2**63)))
+            if calibration == "single_draw":
+                p_values, used = self._pit_single_draw(
+                    n_rep, int(calibration_draws), n_calibration, own, method
+                )
+                calibrated = plotting._PitCalibration(
+                    p_values=p_values, detail=f"{used} draw{'s' if used != 1 else ''}"
+                )
+            else:
+                reference = self._pit_refit_reference(
+                    n_rep, n_calibration, own, method, refit_kwargs, refit_reference
+                )
+                used = len(next(iter(reference.values())))
+                calibrated = plotting._PitCalibration(
+                    reference=reference, detail=f"{used} refit{'s' if used != 1 else ''}"
+                )
+        return plotting._plot_ppc(
             ppc,
             kind,
             var_names=var_names,
             random_seed=rng,
             calibration=calibration,
-            n_calibration=n_calibration,
+            calibrated=calibrated,
             plotfile=plotfile,
             show=show,
             **kwargs,

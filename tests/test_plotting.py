@@ -17,6 +17,7 @@ from pybaycor.plotting import _GID_OBSERVED as GID_OBSERVED
 from pybaycor.plotting import _GID_PVALUE as GID_PVALUE
 from pybaycor.plotting import _GID_REPLICATE as GID_REPLICATE
 from pybaycor.plotting import (
+    _combined_p_value,
     _pit_ranks,
     _pit_statistic,
     _ppc_generators,
@@ -410,8 +411,8 @@ def test_plot_ppc_pit_panels(tmp_path):
         # ArviZ's own annotation (uncalibrated, one tie-breaking draw) is left out.
         (text,) = [t.get_text() for t in ax.texts if t.get_text().strip()]
         assert [t.get_text() for t in artists(ax, GID_PVALUE)] == [text]
-        match = re.fullmatch(r"p=([0-9.]+) \(calibrated by simulation\)", text)
-        assert match and 1 / 121 <= float(match.group(1)) <= 1.0
+        match = re.fullmatch(r"p=([0-9.]+) \(uncalibrated\)", text)
+        assert match and 0.0 <= float(match.group(1)) <= 1.0
         # The curve itself: the PIT values lie between 0 and 1.
         assert ax.lines
         x = np.concatenate([np.asarray(line.get_xdata(), dtype=float) for line in ax.lines])
@@ -424,6 +425,26 @@ def test_plot_ppc_pit_panels(tmp_path):
     fig = plot_ppc(ppc, "pit", visuals={"p_value_text": False})
     assert not any(t.get_text().strip() for ax in panels(fig) for t in ax.texts)
     plt.close(fig)
+    # A dict styles the p-value; its text and its id stay pybaycor's.
+    style = {"color": "red", "x": 0.5, "ha": "center", "s": "mine", "gid": "mine"}
+    fig = plot_ppc(ppc, "pit", random_seed=1, visuals={"p_value_text": style})
+    plain = plot_ppc(ppc, "pit", random_seed=1, visuals={"p_value_text": True})
+    for ax, other in zip(panels(fig), panels(plain), strict=True):
+        (text,) = artists(ax, GID_PVALUE)
+        (default,) = artists(other, GID_PVALUE)
+        assert text.get_text() == default.get_text() and text.get_text().startswith("p=")
+        assert text.get_color() == "red" and text.get_position()[0] == 0.5
+        assert text.get_ha() == "center" and default.get_ha() == "left"
+        assert default.get_position() == (0.02, 0.97)
+    plt.close(fig)
+    plt.close(plain)
+    for bad in ("large", 3):
+        with pytest.raises(ValueError, match=r"p_value_text.*must be False"):
+            plot_ppc(ppc, "pit", visuals={"p_value_text": bad})
+    # ArviZ would draw folded values, of which the p-value shown is not the test.
+    with pytest.raises(ValueError, match="coverage=True is not supported by the PIT check"):
+        plot_ppc(ppc, "pit", coverage=True)
+    plt.close(plot_ppc(ppc, "pit", coverage=False))
 
 
 def test_plot_ppc_pit_needs_enough_replicates():
@@ -438,13 +459,8 @@ def test_plot_ppc_pit_needs_enough_replicates():
     (warning,) = ppc_warnings(record)
     assert 'bc.plot_ppc("pit", draws=500)' in str(warning.message)
     assert "sample_posterior_predictive(draws=500)" in str(warning.message)
-    # 60 replicated data sets serve as 60 reference data sets, so 1/61 is the floor.
-    assert "cannot be smaller than 0.016" in str(warning.message)
+    assert "steps of 0.016" in str(warning.message)
     assert warning.filename == THIS_FILE
-    with pytest.warns(UserWarning, match="only 60 replicated data sets") as record:
-        fig = plot_ppc(synthetic_ppc(n_rep=60), "pit", calibration="none")
-    plt.close(fig)
-    assert "cannot be smaller" not in str(ppc_warnings(record)[0].message)
 
 
 def test_plot_ppc_rejects_options_that_do_not_apply():
@@ -476,18 +492,29 @@ def test_plot_ppc_rejects_options_that_do_not_apply():
     with pytest.raises(ValueError, match="backend='bokeh'"):
         plot_ppc(ppc, backend="bokeh")
     # The calibration of the PIT check.
-    with pytest.raises(ValueError, match=r"Unknown calibration 'exact'.*'simulation'"):
-        plot_ppc(ppc, "pit", calibration="exact")
+    # The mode that ranked the input among one replicate per posterior draw is gone.
+    for unknown in ("exact", "simulation"):
+        with pytest.raises(
+            ValueError, match=rf"Unknown calibration '{unknown}'.*'none', 'single_draw'"
+        ):
+            plot_ppc(ppc, "pit", calibration=unknown)
     for option in ({"calibration": "none"}, {"n_calibration": 50}):
         with pytest.raises(ValueError, match="applies to the PIT check"):
             plot_ppc(ppc, "ecdf", **option)
     for bad in (0, -3, 2.5, True, "50"):
         with pytest.raises(ValueError, match="n_calibration must be a positive integer"):
-            plot_ppc(ppc, "pit", n_calibration=bad)
-    with pytest.raises(ValueError, match="does not apply to calibration='none'"):
-        plot_ppc(ppc, "pit", calibration="none", n_calibration=10)
-    with pytest.raises(ValueError, match="plot_ppc method of the BayesianCorrelation"):
-        plot_ppc(ppc, "pit", calibration="refit")
+            plot_ppc(ppc, "pit", calibration="refit", n_calibration=bad)
+    for options in ({"calibration": "none"}, {}):
+        with pytest.raises(ValueError, match="does not apply to calibration='none'"):
+            plot_ppc(ppc, "pit", n_calibration=10, **options)
+    # Both calibrations simulate from the fit, which a tree alone does not allow.
+    for calibration in ("refit", "single_draw", "Single-Draw", " single draw "):
+        with pytest.raises(ValueError, match="plot_ppc method of the BayesianCorrelation"):
+            plot_ppc(ppc, "pit", calibration=calibration)
+    # The reference statistics are not an argument of the public function.
+    import inspect
+
+    assert not [name for name in inspect.signature(plot_ppc).parameters if name.startswith("_")]
     with pytest.raises(ValueError, match="method='nonsense' is not supported by the PIT check"):
         plot_ppc(ppc, "pit", method="nonsense")
 
@@ -905,7 +932,7 @@ def test_ppc_pit_values_are_randomised_ranks():
     ranks = _pit_ranks(np.concatenate([obs[None], rep]))
     np.testing.assert_array_equal(ranks[0][0], below)
     np.testing.assert_array_equal(ranks[1][0], ties)
-    pit, result = pit_result(obs, rep, np.random.default_rng(11), calibration="none")
+    pit, result = pit_result(obs, rep, np.random.default_rng(11))
     assert pit.dims == ("p",)
     u = _tie_uniforms(np.random.default_rng(11), (ties > 0)[None])[0]
     np.testing.assert_allclose(pit.values, (below + u * (ties + 1)) / 10)
@@ -914,8 +941,8 @@ def test_ppc_pit_values_are_randomised_ranks():
     assert ((pit.values > lower) & (pit.values < upper)).all()
     # Without calibration the p-value is the statistic, and nothing is a reference.
     assert result.p_value == result.statistic and result.n_reference == 0
-    # Two of the five entries are tied with replicates, one with most of them.
-    assert result.uninformative == pytest.approx(1 / 5)
+    # Two of the five entries are tied with replicates, with 3 and with 7 of the 9.
+    assert result.tied == pytest.approx((3 + 7) / 9 / 5)
     # The order of the sample dimensions does not matter.
     tree = per_variable_tree(obs, rep)
     swapped = xr.DataTree.from_dict(
@@ -926,7 +953,7 @@ def test_ppc_pit_values_are_randomised_ranks():
             "observed_data": tree["observed_data"].to_dataset(),
         }
     )
-    again, _ = _ppc_pit_test(swapped, {"v": np.random.default_rng(11)}, calibration="none")
+    again, _ = _ppc_pit_test(swapped, {"v": np.random.default_rng(11)})
     np.testing.assert_allclose(again["v"].values, pit.values)
 
 
@@ -988,28 +1015,49 @@ def test_pit_statistic_is_the_median_of_arviz_p_values():
     assert first.shape == (3, 80)
 
 
-def test_calibration_by_simulation_ranks_the_input_among_replicates():
+def test_pit_statistic_is_ranked_among_reference_statistics():
     rng = np.random.default_rng(16)
     obs, rep = rng.normal(size=60), rng.normal(size=(150, 60))
-    _, plain = pit_result(obs, rep, np.random.default_rng(1), calibration="none")
-    _, result = pit_result(obs, rep, np.random.default_rng(1))
-    # 150 replicated data sets are all used when the default of 199 exceeds them.
+    _, plain = pit_result(obs, rep, np.random.default_rng(1))
+    assert plain.n_reference == 0 and plain.p_value == plain.statistic
+    # Replicated data sets treated as data in turn: all 150 when 199 are asked for.
+    _, result = pit_result(obs, rep, np.random.default_rng(1), n_reference=199)
     assert result.n_reference == 150
     # The statistic of the input is the uncalibrated p-value (other random numbers).
     assert abs(result.statistic - plain.statistic) < 0.05
     assert result.p_value * 151 == pytest.approx(round(result.p_value * 151))
     assert 1 / 151 <= result.p_value <= 1.0
-    _, fewer = pit_result(obs, rep, np.random.default_rng(1), n_calibration=30)
+    _, fewer = pit_result(obs, rep, np.random.default_rng(1), n_reference=30)
     assert fewer.n_reference == 30
     # An input far from its replicates has the most extreme statistic of all.
-    _, shifted = pit_result(obs + 3.0, rep, np.random.default_rng(1))
+    _, shifted = pit_result(obs + 3.0, rep, np.random.default_rng(1), n_reference=199)
     assert shifted.p_value == pytest.approx(1 / 151)
     # A reference supplied by the caller (the refits) is ranked in the same way.
     given = {"v": [0.0, plain.statistic, 0.9, 1.0]}
-    _, refit = pit_result(obs, rep, np.random.default_rng(1), calibration="refit", reference=given)
+    _, refit = pit_result(obs, rep, np.random.default_rng(1), reference=given)
     assert refit.p_value == pytest.approx(3 / 5) and refit.n_reference == 4
-    with pytest.raises(ValueError, match="needs the statistics of the refits"):
-        pit_result(obs, rep, rng, calibration="refit")
+    with pytest.raises(ValueError, match="statistics of the refits do not include 'v'"):
+        pit_result(obs, rep, rng, reference={"w": [0.5]})
+
+
+def test_p_values_are_combined_by_twice_their_median():
+    # The lower of the two middle values for an even number, and never more than 1.
+    assert _combined_p_value([0.3]) == 0.3  # one p-value needs no correction
+    assert _combined_p_value([0.3, 0.3]) == pytest.approx(0.6)
+    assert _combined_p_value([0.04, 0.01, 0.2]) == pytest.approx(0.08)
+    assert _combined_p_value([0.4, 0.01, 0.02, 0.03]) == pytest.approx(0.04)
+    assert _combined_p_value([0.9, 0.6, 0.7]) == 1.0
+    assert _combined_p_value(np.full(9, 0.01)) == pytest.approx(0.02)
+    with pytest.raises(ValueError, match="no p-values"):
+        _combined_p_value([])
+    # Valid under any dependence: with identical p-values, the worst case for a
+    # median, and with independent ones, the result is at most a with probability
+    # at most a. (Deterministic: the p-values are an exact grid of 1000 values.)
+    grid = (np.arange(1000) + 1) / 1000
+    assert np.mean([_combined_p_value([p] * 9) <= 0.05 for p in grid]) <= 0.05
+    rng = np.random.default_rng(31)
+    independent = [_combined_p_value(rng.permutation(grid)[:9]) for _ in range(2000)]
+    assert np.mean(np.asarray(independent) <= 0.05) <= 0.05
 
 
 def test_plot_ppc_pit_hands_its_own_values_to_arviz(monkeypatch):
@@ -1035,7 +1083,7 @@ def test_plot_ppc_pit_hands_its_own_values_to_arviz(monkeypatch):
     assert seen["kwargs"]["visuals"]["p_value_text"] is False  # pybaycor writes its own
     given = seen["tree"]["ecdf_pit"].to_dataset()
     tree, labels, columns = _ppc_per_variable(ppc, None)
-    expected, _ = _ppc_pit_test(tree, _ppc_generators(7, labels, columns))
+    expected, _ = _ppc_pit_test(tree, _ppc_generators(7, labels, columns, 2))
     assert list(given.data_vars) == list(labels)
     for key in labels:
         np.testing.assert_array_equal(given[key].values, expected[key].values)
@@ -1122,7 +1170,7 @@ def test_plot_ppc_pit_of_a_variable_does_not_depend_on_the_others():
         array = twins[group]["obs"].values
         array[..., 1] = array[..., 2]
     tree, labels, columns = _ppc_per_variable(twins, ["b", "c"])
-    pit, _ = _ppc_pit_test(tree, _ppc_generators(4, labels, columns))
+    pit, _ = _ppc_pit_test(tree, _ppc_generators(4, labels, columns, 3))
     key_b, key_c = labels
     assert not np.array_equal(pit[key_b].values, pit[key_c].values)
     # With one generator for both they would be equal.
@@ -1181,11 +1229,11 @@ def test_plot_ppc_method_seeds_the_simulation_and_the_pit(monkeypatch):
     tree, labels, columns = _ppc_per_variable(ppc, None)
     rng = np.random.default_rng(3)
     bc.sample_posterior_predictive(draws=120, random_seed=rng)  # advance past the simulation
-    assert seen[0].equals(_ppc_pit_test(tree, _ppc_generators(rng, labels, columns))[0])
+    assert seen[0].equals(_ppc_pit_test(tree, _ppc_generators(rng, labels, columns, 2))[0])
     for seed in (5, 5, 6):
         plt.close(bc.plot_ppc("pit", ppc=ppc, random_seed=seed))
     assert seen[3].equals(seen[4]) and not seen[3].equals(seen[5])
-    assert seen[3].equals(_ppc_pit_test(tree, _ppc_generators(5, labels, columns))[0])
+    assert seen[3].equals(_ppc_pit_test(tree, _ppc_generators(5, labels, columns, 2))[0])
 
 
 # -- calibration by refitting ------------------------------------------------------
@@ -1261,7 +1309,7 @@ def test_plot_ppc_refit_calibration_fits_replicated_data_sets(monkeypatch):
     assert not np.array_equal(fitted[0].values[5:], fitted[1].values[5:])
     for name in ("a", "b"):
         (text,) = shown[name][1]
-        match = re.fullmatch(r"p=([0-9.]+) \(calibrated by refitting\)", text)
+        match = re.fullmatch(r"p=([0-9.]+) \(calibrated by refitting, 5 refits\)", text)
         # Five reference data sets: the p-value is a multiple of 1/6.
         assert match and min(abs(float(match.group(1)) - k / 6) for k in range(1, 7)) < 0.006
     # The same seed gives the same refits and the same panels.
@@ -1323,171 +1371,275 @@ def test_plot_ppc_refit_calibration_options():
     with pytest.raises(ValueError, match="calibration= applies to the PIT check"):
         bc.plot_ppc(calibration="refit")
     ppc = bc.sample_posterior_predictive(draws=120, random_seed=1, recensor=False)
-    with pytest.raises(ValueError, match="needs a ppc made with the default recensor=True"):
-        bc.plot_ppc("pit", ppc=ppc, calibration="refit", n_calibration=2)
+    for calibration in ("refit", "single_draw"):
+        with pytest.raises(ValueError, match="needs a ppc made with the default recensor=True"):
+            bc.plot_ppc("pit", ppc=ppc, calibration=calibration, n_calibration=2)
+    # The seed of the refits is that of plot_ppc, not an entry of refit_kwargs.
+    with pytest.raises(ValueError, match="refit_kwargs cannot hold random_seed"):
+        bc.plot_ppc("pit", calibration="refit", refit_kwargs={"random_seed": 3})
+    with pytest.raises(ValueError, match="refit_kwargs must be a dict"):
+        bc.plot_ppc("pit", calibration="refit", refit_kwargs=[("draws", 100)])
+    for option, value in (("refit_reference", {"a": [0.5], "b": [0.5]}), ("calibration_draws", 5)):
+        with pytest.raises(ValueError, match=f"{option}= applies to calibration="):
+            bc.plot_ppc("pit", **{option: value})
+    for bad in (0, -2, 2.5, True, "9"):
+        with pytest.raises(ValueError, match="calibration_draws must be a positive integer"):
+            bc.plot_ppc("pit", calibration="single_draw", calibration_draws=bad)
+    good = bc.sample_posterior_predictive(draws=120, random_seed=1)
+    for given, message in (
+        ({"a": [0.5]}, "must map the name of every data variable"),
+        ([0.5, 0.2], "must map the name of every data variable"),
+        ({"a": [0.5], "b": [0.5, 0.2]}, "same number of finite statistics"),
+        ({"a": [0.5], "b": [np.nan]}, "same number of finite statistics"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            bc.plot_ppc("pit", ppc=good, calibration="refit", refit_reference=given)
 
 
-# -- level and power of the PIT check ----------------------------------------------
-def simulated_variable(rng, kind, n, n_rep, fraction=0.0):
-    """One simulated variable and its replicated data sets (no model is fitted).
-
-    ``kind`` is ``"true"`` (standard Normal input, replicates from the same
-    distribution), ``"scale"`` (replicates with 1.25 times the scatter of the input),
-    or the distribution of the input for a Normal model with its conjugate posterior:
-    ``"normal"``, ``"t3"`` (Student-t, 3 degrees of freedom), ``"lognormal"`` or
-    ``"outliers"`` (5% of the points with five times the scatter). In the fitted cases
-    every replicated data set comes from one posterior draw of the mean and the
-    variance, shared by its points, as in a posterior predictive simulation.
-
-    With ``fraction`` the input has a common upper limit at that quantile, and the rule
-    of ``sample_posterior_predictive`` applies: only the entries that are censored in
-    the input are censored in a replicated data set.
-    """
-    if kind in ("true", "scale"):
-        obs = rng.normal(size=n)
-        rep = (1.25 if kind == "scale" else 1.0) * rng.normal(size=(n_rep, n))
-    else:
-        if kind == "normal":
-            obs = rng.normal(size=n)
-        elif kind == "t3":
-            obs = rng.standard_t(3, size=n)
-        elif kind == "lognormal":
-            obs = rng.lognormal(0.0, 0.5, size=n)
-        elif kind == "outliers":
-            obs = rng.normal(size=n) * np.where(rng.uniform(size=n) < 0.05, 5.0, 1.0)
-        else:
-            raise ValueError(kind)
-        var = (n - 1) * obs.var(ddof=1) / rng.chisquare(n - 1, size=n_rep)
-        mean = obs.mean() + np.sqrt(var / n) * rng.normal(size=n_rep)
-        rep = mean[:, None] + np.sqrt(var)[:, None] * rng.normal(size=(n_rep, n))
-    if fraction > 0:
-        limit = np.quantile(obs, fraction)
-        censored = obs < limit
-        obs = np.where(censored, limit, obs)
-        rep = np.where(censored & (rep < limit), limit, rep)
-    return obs, rep
+def test_plot_ppc_method_rejects_a_ppc_of_other_data():
+    bc = censored_unfitted(limit=0.0)
+    ppc = bc.sample_posterior_predictive(draws=120, random_seed=1)
+    plt.close(bc.plot_ppc("pit", ppc=ppc))
+    shifted = unfitted(
+        bc.data.values + 1.0,
+        bc.trace,
+        censoring=bc.data.censoring,
+        names=["a", "b"],
+    )
+    renamed = unfitted(bc.data.values, bc.trace, censoring=bc.data.censoring, names=["a", "c"])
+    shorter = unfitted(bc.data.values[:20], bc.trace, names=["a", "b"])
+    for other in (shifted, renamed, shorter):
+        foreign = other.sample_posterior_predictive(draws=120, random_seed=1)
+        for options in ({}, {"kind": "pit"}, {"kind": "pit", "calibration": "single_draw"}):
+            with pytest.raises(ValueError, match="ppc was not simulated for the data of this"):
+                bc.plot_ppc(ppc=foreign, **options)
+        # The function, which has no data to compare with, draws any tree.
+        plt.close(plot_ppc(foreign, "pit"))
 
 
-def pit_pvalues(rng, trials, *args, **kwargs):
-    """The calibrated and the uncalibrated p-value of ``trials`` simulated variables."""
-    out = np.empty((trials, 2))
-    for trial in range(trials):
-        _, result = pit_result(*simulated_variable(rng, *args, **kwargs), rng)
-        out[trial] = result.p_value, result.statistic
-    return out[:, 0], out[:, 1]
+# -- calibration on single posterior draws -----------------------------------------
+def varying_posterior(n_draw=60):
+    """A posterior whose draws differ, so that the data replicated from each do."""
+    trace = posterior_tree([0.0, 0.0], np.eye(2), n_draw=n_draw)
+    trace["posterior"]["mu"].values[0, :, 0] = 0.05 * np.arange(n_draw)
+    return trace
 
 
-@pytest.mark.parametrize("n_rep", [300, 20])
-@pytest.mark.parametrize("fraction", [0.0, 0.10, 0.40, 0.80])
-def test_pit_check_keeps_its_level_for_replicates_of_the_true_model(fraction, n_rep):
-    """Replicates exchangeable with the data: the calibrated p-value is exact.
+class SingleDrawSpy:
+    """Record the simulations and the tests of ``calibration="single_draw"``."""
 
-    With ArviZ's own PIT values (arviz-stats 1.3) a correct model with 5% or 10% of a
-    variable censored was rejected in about 90% and 100% of such trials, because the
-    smoothing of the tails gives the censored entries nearly the same value; and the
-    plain fraction ``(below + u * ties) / n_rep`` is rejected in a third or more of
-    them, because it is exactly 0 or 1 for entries beyond all their replicates.
+    def __init__(self, monkeypatch):
+        import pybaycor.correlation as module
+        import pybaycor.plotting as plotting
 
-    100 trials of 100 points. The p-value calibrated by simulation is a rank among
-    exchangeable statistics, so it is at most 0.05 with probability at most 0.05: the
-    number of such trials is Binomial(100, 0.05) at most, which exceeds 13 with
-    probability 5e-4. (With 20 replicated data sets the p-value is a multiple of 1/21,
-    and 0.048 is its smallest value.) The uncalibrated p-value, the median over
-    tie-breaking draws of ArviZ's, was below 0.01 in 2 to 2.5% of 200 such trials with
-    300 points and 500 replicates; here the bound is 8 of 100, which a rate of 2.5%
-    exceeds with probability 1e-3 and a broken PIT, rejecting a third of the time,
-    always. The seed is fixed, so the outcome only changes with the versions of NumPy
-    and ArviZ. No model is fitted.
-    """
-    rng = np.random.default_rng([20261221, int(1000 * fraction), n_rep])
-    calibrated, plain = pit_pvalues(rng, 100, "true", 100, n_rep, fraction)
-    assert np.sum(calibrated <= 0.05) <= 13
-    assert np.sum(calibrated <= 0.01) <= 6
-    assert np.sum(plain < 0.01) <= 8
-    # Not by never rejecting: the calibrated p-values spread over the unit interval.
-    assert 0.3 < np.median(calibrated) < 0.7
+        self.simulations, self.results = [], []
+        simulate, test = module._predictive_tree, plotting._ppc_pit_results
+        spy = self
+
+        def predictive_tree(data, post, draws, rng, recensor, sample=None):
+            tree = simulate(data, post, draws, rng, recensor, sample=sample)
+            spy.simulations.append((draws, sample, tree))
+            return tree
+
+        def pit_results(tree, random_seed, method="pot_c", n_reference=0):
+            results = test(tree, random_seed, method, n_reference=n_reference)
+            spy.results.append((n_reference, method, results))
+            return results
+
+        monkeypatch.setattr(module, "_predictive_tree", predictive_tree)
+        monkeypatch.setattr(plotting, "_ppc_pit_results", pit_results)
 
 
-def test_pit_check_is_conservative_for_a_fitted_posterior():
-    """A fitted posterior: neither fast option rejects a correct model too often.
-
-    The replicated data sets of a posterior fitted to the input are not exchangeable
-    with it. Both p-values are then too large, the one calibrated by simulation more
-    so (its median was 0.95 and that of the uncalibrated one 0.45 in 200 trials with
-    300 points; neither was below 0.05 once). This test pins that direction, which
-    the documentation states; only ``calibration="refit"`` corrects it.
-    """
-    rng = np.random.default_rng(20261222)
-    calibrated, plain = pit_pvalues(rng, 60, "normal", 100, 300)
-    assert np.sum(calibrated <= 0.05) <= 3 and np.sum(plain < 0.05) <= 3
-    assert np.median(calibrated) > np.median(plain) > 0.3
-
-
-@pytest.mark.parametrize(
-    ("kind", "n", "calibrated_min", "plain_min"),
-    [
-        # Rejections at 0.05 in 200 trials (calibrated by simulation, uncalibrated):
-        ("scale", 300, 21, 21),  # 90%, 92%
-        ("outliers", 300, 15, 21),  # 74%, 93%
-        ("t3", 300, 9, 20),  # 54%, 88%
-        ("lognormal", 100, 2, 15),  # 24%, 73%
-    ],
-)
-def test_pit_check_detects_a_wrong_model(kind, n, calibrated_min, plain_min):
-    """The power of the two fast options, of 30 trials at 0.05 with 500 replicates.
-
-    The level alone could be kept by a test without power. The alternatives are mild
-    on purpose (replicates with 1.25 times the scatter of the input; a Normal model
-    fitted to data with heavy tails, a skew or outliers), so that a loss of power
-    shows: each bound is about 2.5 standard deviations of the count below the number
-    expected from the rates measured in 200 trials, given beside the case.
-    """
-    rng = np.random.default_rng([20261221, n, len(kind)])
-    calibrated, plain = pit_pvalues(rng, 30, kind, n, 500)
-    assert np.sum(calibrated <= 0.05) >= calibrated_min
-    assert np.sum(plain < 0.05) >= plain_min
-
-
-def refit_pvalue(rng, kind, n, n_rep, n_reference):
-    """The scheme of ``calibration="refit"`` for a Normal model with a conjugate posterior.
-
-    The statistic of the input against replicates from its posterior is ranked among
-    those of ``n_reference`` data sets replicated from that posterior, each against
-    replicates from the posterior fitted to it.
-    """
-    obs, rep = simulated_variable(rng, kind, n, n_rep)
-    reference = np.empty(n_reference)
-    for k in range(n_reference):
-        # A data set replicated from one posterior draw, refitted and replicated anew.
-        again = np.concatenate([rep[k][None], np.empty((n_rep, n))])
-        var = (n - 1) * rep[k].var(ddof=1) / rng.chisquare(n - 1, size=n_rep)
-        mean = rep[k].mean() + np.sqrt(var / n) * rng.normal(size=n_rep)
-        again[1:] = mean[:, None] + np.sqrt(var)[:, None] * rng.normal(size=(n_rep, n))
-        _, result = pit_result(again[0], again[1:], rng, calibration="none")
-        reference[k] = result.statistic
-    _, result = pit_result(obs, rep, rng, calibration="refit", reference={"v": reference})
-    return result.p_value
+def test_plot_ppc_single_draw_calibration(monkeypatch):
+    bc = censored_unfitted(limit=0.0)
+    bc.trace = varying_posterior()
+    spy = SingleDrawSpy(monkeypatch)
+    options = {"draws": 120, "random_seed": 2, "calibration": "single_draw"}
+    shown = pit_panels_of(bc, calibration_draws=5, n_calibration=19, method="prit_c", **options)
+    # The simulation for the panels, from 120 posterior draws, then 120 replicated
+    # data sets from each of five different posterior draws.
+    (draws, sample, main), *single = spy.simulations
+    assert (draws, sample) == (120, None) and len(single) == 5
+    assert len(np.unique(main["posterior_predictive"]["posterior_draw"].values)) > 30
+    picked = [sample for _, sample, _ in single]
+    assert len(set(picked)) == 5 and all(0 <= sample < 60 for sample in picked)
+    for draws, sample, tree in single:
+        assert draws == 120
+        np.testing.assert_array_equal(tree["posterior_predictive"]["posterior_draw"].values, sample)
+        # ...of this object's data, censored as the input is.
+        np.testing.assert_array_equal(
+            tree["observed_data"]["obs"].values, main["observed_data"]["obs"].values
+        )
+        assert tree["censoring"].attrs["recensor"] == 1
+    assert [(n, method) for n, method, _ in spy.results] == [(19, "prit_c")] * 5
+    for name in ("a", "b"):
+        per_draw = [results[name].p_value for _, _, results in spy.results]
+        # Ranks among 19 replicated data sets of the same draw...
+        assert all(abs(p * 20 - round(p * 20)) < 1e-9 and p >= 1 / 20 for p in per_draw)
+        assert all(results[name].n_reference == 19 for _, _, results in spy.results)
+        # ...combined by twice their median: the third smallest of five.
+        (text,) = shown[name][1]
+        match = re.fullmatch(r"p=([0-9.]+) \(single-draw calibration, 5 draws\)", text)
+        assert match
+        assert float(match.group(1)) == pytest.approx(min(1, 2 * sorted(per_draw)[2]), abs=6e-3)
+    # The same seed gives the same p-values; another seed, other posterior draws.
+    again = pit_panels_of(bc, calibration_draws=5, n_calibration=19, method="prit_c", **options)
+    assert [sample for _, sample, _ in spy.simulations[7:]] == picked
+    assert all(same_panel(shown[name], again[name]) for name in ("a", "b"))
+    spy.simulations.clear()
+    pit_panels_of(bc, calibration_draws=5, n_calibration=19, **{**options, "random_seed": 3})
+    assert [sample for _, sample, _ in spy.simulations[1:]] != picked
+    # The panels show the PIT values of the input among the replicated data sets of
+    # ppc, whatever the calibration: the curves are those of calibration="none".
+    plain = pit_panels_of(bc, draws=120, random_seed=2, method="prit_c")
+    for name in ("a", "b"):
+        assert all(
+            np.array_equal(a, b) for a, b in zip(plain[name][0], shown[name][0], strict=True)
+        )
+        assert plain[name][1][0].endswith("(uncalibrated)")
+    # A variable has the same p-value whichever variables are shown.
+    alone = pit_panels_of(
+        bc, calibration_draws=5, n_calibration=19, method="prit_c", var_names="b", **options
+    )
+    assert list(alone) == ["b"] and same_panel(alone["b"], shown["b"])
 
 
-def test_refit_calibration_restores_the_level_and_the_power():
-    """Ranking among refits corrects what the fast options leave: level and power.
+def test_plot_ppc_single_draw_calibration_defaults_and_limits(monkeypatch):
+    bc = censored_unfitted(limit=0.0)
+    bc.trace = varying_posterior()
+    spy = SingleDrawSpy(monkeypatch)
+    ppc = bc.sample_posterior_predictive(draws=120, random_seed=1)
+    spy.simulations.clear()
+    shown = pit_panels_of(bc, ppc=ppc, random_seed=2, calibration="Single-Draw")
+    # Nine posterior draws, each with as many replicated data sets as ppc holds and
+    # 99 of them as the reference.
+    assert [(draws, sample is not None) for draws, sample, _ in spy.simulations] == [
+        (120, True)
+    ] * 9
+    assert [n for n, _, _ in spy.results] == [99] * 9
+    assert all(text[0].endswith("(single-draw calibration, 9 draws)") for _, text in shown.values())
+    # A fit with fewer posterior draws uses them all, once each, and says how many.
+    bc.trace = varying_posterior(n_draw=4)
+    spy.simulations.clear()
+    few = pit_panels_of(bc, draws=120, random_seed=2, calibration="single_draw")
+    assert sorted(sample for _, sample, _ in spy.simulations[1:]) == [0, 1, 2, 3]
+    assert all(text[0].endswith("(single-draw calibration, 4 draws)") for _, text in few.values())
+    # A point estimate is not a draw from the posterior.
+    bc.trace = posterior_tree([0.0, 0.0], np.eye(2))
+    with pytest.raises(ValueError, match="holds a single point estimate"):
+        bc.plot_ppc("pit", draws=120, calibration="single_draw")
 
-    A Normal model with its conjugate posterior stands in for the fit, so no model is
-    sampled. With 19 refits the p-value is a multiple of 0.05. For data from the
-    model it was at most 0.05 in 4.5% and at most 0.1 in 9% of 200 trials with 50
-    points, 100 replicates and 39 refits (the uncalibrated p-value was never below
-    0.05), and for data from a Student-t distribution with 3 degrees of freedom and
-    300 points it was at most 0.05 in all of 100 trials (uncalibrated: 87%;
-    calibrated by simulation: 54%). Here: 60 and 15 trials.
-    """
-    rng = np.random.default_rng(20261223)
-    level = np.array([refit_pvalue(rng, "normal", 40, 80, 19) for _ in range(60)])
-    # Binomial(60, 0.05) exceeds 9 with probability 5e-4; (60, 0.5) falls below 18
-    # with probability 6e-4.
-    assert np.sum(level <= 0.05) <= 9
-    assert 18 <= np.sum(level <= 0.5) <= 42
-    power = np.array([refit_pvalue(rng, "t3", 300, 100, 19) for _ in range(15)])
-    assert np.sum(power <= 0.05) >= 11
+
+# -- failures and diagnostics of the refits ----------------------------------------
+def test_plot_ppc_refit_failure_keeps_the_completed_refits(monkeypatch):
+    import pybaycor.correlation as module
+    from pybaycor import PitRefitError
+
+    bc = censored_unfitted(limit=8.0)
+    spy = RefitSpy(monkeypatch)
+    working = module.fit_model
+
+    def failing(model, **kwargs):
+        if len(spy.fits) == 2:
+            raise RuntimeError("the sampler broke")
+        return working(model, **kwargs)
+
+    ppc = bc.sample_posterior_predictive(draws=120, random_seed=1)
+    options = {"ppc": ppc, "random_seed": 2, "calibration": "refit", "n_calibration": 5}
+    monkeypatch.setattr(module, "fit_model", failing)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with pytest.raises(PitRefitError) as err:
+            bc.plot_ppc("pit", **options)
+    message = str(err.value)
+    assert "Refit 3 of 5" in message and "RuntimeError: the sampler broke" in message
+    assert "2 had been completed" in message and "refit_reference=" in message
+    assert isinstance(err.value.__cause__, RuntimeError) and err.value.completed == 2
+    assert set(err.value.reference) == {"a", "b"}
+    assert all(np.shape(values) == (2,) for values in err.value.reference.values())
+    # The retry fits the three that were left, with the seeds they would have had...
+    monkeypatch.setattr(module, "fit_model", working)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        retried = pit_panels_of(bc, refit_reference=err.value.reference, **options)
+        assert len(spy.fits) == 2 + 3
+        whole = pit_panels_of(bc, **options)
+    seeds = [kwargs["random_seed"] for _, kwargs in spy.fits]
+    assert seeds[2:5] == seeds[7:10] and seeds[:2] == seeds[5:7]
+    # ...and gives the panels of a run that was not interrupted.
+    for name in ("a", "b"):
+        assert same_panel(retried[name], whole[name])
+        assert retried[name][1][0].endswith("(calibrated by refitting, 5 refits)")
+    # Statistics for all the refits asked for: nothing is fitted.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        fig = bc.plot_ppc(
+            "pit", **{**options, "n_calibration": 2}, refit_reference=err.value.reference
+        )
+    assert len(spy.fits) == 10
+    (text,) = [t.get_text() for t in artists(panels(fig)[0], GID_PVALUE)]
+    assert text.endswith("(calibrated by refitting, 2 refits)")
+    plt.close(fig)
+    # A variable has the same p-value whichever variables are shown.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        alone = pit_panels_of(bc, var_names="b", **options)
+    assert list(alone) == ["b"] and same_panel(alone["b"], whole["b"])
+
+
+def test_plot_ppc_refit_calibration_reports_fits_that_did_not_converge(monkeypatch):
+    import pybaycor.correlation as module
+
+    bc = censored_unfitted(limit=8.0)
+    count = iter(range(100))
+
+    def fit_model(model, **kwargs):
+        # Two chains of 60 draws, as many as the fit of the input has; every other
+        # fit has a divergent transition and the third has chains that disagree.
+        k = next(count)
+        tree = posterior_tree([0.0, 0.0], np.eye(2), n_chain=2, n_draw=60)
+        mu = tree["posterior"]["mu"].values
+        mu += np.random.default_rng(k).normal(scale=0.01, size=mu.shape)
+        if k == 2:
+            mu[1] += 5.0
+        diverging = np.zeros((2, 60), dtype=bool)
+        diverging[0, 3] = k % 2 == 0
+        tree["sample_stats"] = xr.Dataset(
+            {"diverging": (("chain", "draw"), diverging)},
+            coords={"chain": [0, 1], "draw": np.arange(60)},
+        )
+        return tree, None
+
+    monkeypatch.setattr(module, "fit_model", fit_model)
+    ppc = bc.sample_posterior_predictive(draws=50, random_seed=1)
+    with pytest.warns(UserWarning) as record:
+        fig = bc.plot_ppc("pit", ppc=ppc, random_seed=2, calibration="refit", n_calibration=5)
+    plt.close(fig)
+    (warning,) = [w for w in record if "refits of calibration='refit'" in str(w.message)]
+    assert "Of the 5 refits" in str(warning.message)
+    assert "3 had divergent transitions and 1 had an R-hat above 1.05" in str(warning.message)
+    assert warning.filename == THIS_FILE
+    assert not [w for w in record if "posterior draws each" in str(w.message)]
+
+
+def test_plot_ppc_refit_calibration_warns_about_fewer_draws_than_the_input(monkeypatch):
+    # The stand-in fits have 40 draws; the fit of the input has 60, and 120
+    # replicated data sets are simulated from each fit.
+    bc = censored_unfitted(limit=8.0)
+    RefitSpy(monkeypatch)
+    with pytest.warns(UserWarning, match="have 40 posterior draws each") as record:
+        fig = bc.plot_ppc("pit", draws=120, random_seed=2, calibration="refit", n_calibration=2)
+    plt.close(fig)
+    (warning,) = [w for w in record if "posterior draws each" in str(w.message)]
+    assert "fewer than the 120 replicated data sets" in str(warning.message)
+    assert "fewer than the 60 draws of the fit of the input" in str(warning.message)
+    assert warning.filename == THIS_FILE
+    # No more replicated data sets than the refits have draws: nothing to report.
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        fig = bc.plot_ppc("pit", draws=40, random_seed=2, calibration="refit", n_calibration=2)
+    plt.close(fig)
+    assert not [w for w in record if "posterior draws each" in str(w.message)]
 
 
 def test_plot_ppc_validates_before_simulating(monkeypatch):
@@ -1544,24 +1696,61 @@ def test_plot_ppc_on_a_nuts_fit(fitted_3d, tmp_path):
 
 
 @pytest.mark.slow
-def test_plot_ppc_refit_calibration_on_a_nuts_fit(fitted_3d):
-    # Three fits of replicated data sets, with the sampler of the original fit. The
+def test_plot_ppc_refit_calibration_on_a_nuts_fit(fitted_3d, monkeypatch):
+    # Four fits of replicated data sets, with the sampler of the original fit. The
     # three upper limits lie within the data, so a replicated data set may keep the
-    # censoring of the input (one shared model) or not (a model of its own).
+    # censoring of the input (one shared model, whose values are replaced) or not (a
+    # model of its own).
+    import pybaycor.correlation as module
+
+    fitted, built = [], []
+    fit, build, update = module.fit_model, module.build_model, module.set_model_values
+
+    def fit_model(model, **kwargs):
+        idata, approx = fit(model, **kwargs)
+        fitted.append((built[-1], idata))
+        return idata, approx
+
+    def build_model(data, **kwargs):
+        built.append(data)
+        return build(data, **kwargs)
+
+    def set_model_values(model, info, data):
+        built.append(data)
+        return update(model, info, data)
+
+    monkeypatch.setattr(module, "fit_model", fit_model)
+    monkeypatch.setattr(module, "build_model", build_model)
+    monkeypatch.setattr(module, "set_model_values", set_model_values)
     fig = fitted_3d.plot_ppc(
         "pit",
-        draws=100,
+        draws=60,
         random_seed=6,
         calibration="refit",
-        n_calibration=3,
+        n_calibration=4,
         refit_kwargs={"compute_convergence_checks": False},
     )
     assert panel_titles(fig) == ["a", "b", "c"]
     for ax in panels(fig):
         (text,) = [t.get_text() for t in artists(ax, GID_PVALUE)]
-        match = re.fullmatch(r"p=([0-9.]+) \(calibrated by refitting\)", text)
-        assert match and float(match.group(1)) in (0.25, 0.5, 0.75, 1.0)
+        match = re.fullmatch(r"p=([0-9.]+) \(calibrated by refitting, 4 refits\)", text)
+        assert match and float(match.group(1)) in (0.2, 0.4, 0.6, 0.8, 1.0)
     plt.close(fig)
+    # Each fit is a fit of the replicated data set it was made for, not of the input
+    # or of another replicate (as it would be if the values of the shared model were
+    # not replaced). The first variable has uncertainties of 0.1 to 0.4 on a scatter
+    # of 1, so the inferred true values of its 30 points follow the values that were
+    # fitted, point by point, and are unrelated to those of any other data set (two
+    # independent data sets of 30 points have a correlation of 0 +- 0.18).
+    assert len(fitted) == 4
+    data_sets = [fitted_3d.data, *(rep_data for rep_data, _ in fitted)]
+    for k, (_, idata) in enumerate(fitted, start=1):
+        vals = idata["posterior"]["vals"]
+        inferred = vals.mean([d for d in ("chain", "draw") if d in vals.dims])
+        inferred = inferred.transpose("point", "feature").to_numpy()[:, 0]
+        match = [float(np.corrcoef(inferred, d.values[:, 0])[0, 1]) for d in data_sets]
+        assert match[k] > 0.9, match
+        assert all(r < 0.7 for i, r in enumerate(match) if i != k), match
 
 
 def test_plot_ppc_requires_fit():

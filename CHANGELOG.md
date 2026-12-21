@@ -42,14 +42,23 @@ All notable changes to pybaycor are documented here. The format follows
   when a few per cent of a variable's entries are censored. The PIT values are
   exactly uniform only for replicated data sets that are exchangeable with the data;
   those of a fitted posterior are not, so `calibration=` says how the p-value in
-  each panel is obtained. `"simulation"` (the default) ranks the test statistic of
-  the input among those of replicated data sets treated as data: no further fit,
-  exact for replicates from the true parameters, and conservative, with reduced
-  power, for a fitted posterior. `"refit"` ranks it among the statistics of data
-  sets replicated from the posterior and fitted anew (49 fits by default), which
-  also accounts for the fit. `"none"` shows ArviZ's p-value uncalibrated, as the
-  median over tie-breaking draws. The usage guide gives the measured level and power
-  of each; the fast options have little power against mildly heavy tails.
+  each panel is obtained, and the panel says which was used. `"none"` (the default)
+  shows ArviZ's p-value uncalibrated, as the median over tie-breaking draws; with a
+  fitted posterior it is too large and has no stated level. `"single_draw"`
+  simulates all replicated data sets from one draw of the posterior, with which the
+  data are exchangeable if the model is correct, ranks the test statistic of the
+  input among those of the replicated data sets, and combines 9 posterior draws by
+  twice the median of their p-values: a valid p-value without a further fit, with
+  somewhat less power than `"none"` in the simulations of the usage guide, which is
+  why it is not the default. `"refit"` ranks the statistic among those of data sets
+  replicated from the posterior and fitted anew (49 fits by default), which accounts
+  for the fit and is the only option with much power against mildly heavy tails. A
+  failed refit raises `pybaycor.PitRefitError`, which says how many refits were
+  completed and carries their statistics for `refit_reference=`; refits with
+  divergent transitions or an R-hat above 1.05 are reported in a warning. The usage
+  guide gives the measured level and power of each option, and the slow test suite
+  repeats the measurement. Each panel has a p-value of its own, without a correction
+  for the number of variables.
 
 ### Changed
 

@@ -30,7 +30,7 @@ jobs:
   slow:
     name: Full test suite (Linux; slow tests, JAX and nutpie back-ends)
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # a normal run takes about four minutes
+    timeout-minutes: 30  # a normal run takes about ten minutes
     steps:
       - uses: actions/checkout@v4
         with:
