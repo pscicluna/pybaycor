@@ -58,6 +58,50 @@ class TestLKJMarginal:
             lkj_marginal_density(r, eta, n_dim), 0.5 * sps.beta(a, a).pdf((r + 1) / 2)
         )
 
+    @pytest.mark.parametrize(
+        ("n_dim", "eta", "size"),
+        [
+            (2, 1.0, 100_000),
+            (2, 2.0, 100_000),
+            (3, 1.0, 100_000),
+            (3, 2.0, 100_000),
+            (4, 1.0, 200_000),
+            (4, 2.0, 200_000),
+            (5, 1.0, 600_000),
+        ],
+    )
+    def test_is_the_marginal_of_the_lkj_density(self, n_dim, eta, size):
+        # From the definition and nothing else: the LKJ(eta) density of a correlation
+        # matrix is proportional to det(R)^(eta - 1). Draw every coefficient uniformly,
+        # keep the positive definite matrices, weight them by that power, and compare
+        # the second moment of each coefficient with that of Beta(a, a),
+        # E[r^2] = 1 / (2a + 1). The tolerance is four standard errors, and at most
+        # half the gap to a +- 1/2: a wrong exponent in a would fail.
+        rng = np.random.default_rng(0)
+        upper = np.triu_indices(n_dim, 1)
+        corr = np.zeros((size, n_dim, n_dim))
+        corr[:, upper[0], upper[1]] = rng.uniform(-1.0, 1.0, size=(size, upper[0].size))
+        corr += corr.transpose(0, 2, 1) + np.eye(n_dim)
+        corr = corr[np.linalg.eigvalsh(corr)[:, 0] > 0.0]
+        weight = np.linalg.det(corr) ** (eta - 1.0)
+        weight /= weight.sum()
+        a = eta - 1.0 + n_dim / 2.0
+        second = 1.0 / (2.0 * a + 1.0)
+        gap = min(1.0 / (2.0 * a) - second, second - 1.0 / (2.0 * a + 2.0))
+        r_squared = corr[:, upper[0], upper[1]] ** 2
+        moment = weight @ r_squared
+        se = np.sqrt(weight**2 @ (r_squared - moment) ** 2)
+        assert 4.0 * se.max() < 0.5 * gap
+        assert np.all(np.abs(moment - second) < 4.0 * se)
+        # The density at zero, which is what the Bayes factor divides by: the weighted
+        # share of |r| < 0.05, over the width of that interval.
+        near = (np.abs(corr[:, upper[0], upper[1]]) < 0.05).astype(float)
+        share = weight @ near
+        se_share = np.sqrt(weight**2 @ (near - share) ** 2)
+        expected = quad(lambda r: float(lkj_marginal_density(r, eta, n_dim)), -0.05, 0.05)[0]
+        assert np.all(np.abs(share - expected) < 4.0 * se_share)
+        assert se_share.max() < 0.1 * expected
+
     def test_scalar_and_array_inputs(self):
         assert np.ndim(lkj_marginal_density(0.1, 2.0, 2)) == 0
         assert lkj_marginal_density(np.zeros((2, 3)), 2.0, 2).shape == (2, 3)

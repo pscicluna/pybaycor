@@ -639,31 +639,146 @@ def test_bayes_factor_estimators_agree_on_a_weak_correlation():
         assert res.log10_bf10_extrapolated == pytest.approx(np.log10(res.bf10))
 
 
-@slow
-@pytest.mark.parametrize(("n_dim", "eta"), [(3, 2.0), (4, 1.0)])
-def test_lkj_prior_marginal_is_the_one_the_bayes_factor_uses(n_dim, eta):
-    # The Bayes factor divides by the prior density of one coefficient, taken to be
-    # (r + 1) / 2 ~ Beta(a, a) with a = eta - 1 + n_dim / 2. Sample the prior as
-    # build_model declares it (half-Cauchy scales; through its log-density, as a fit
-    # does) and compare every pair. The second moment E[r^2] = 1 / (2a + 1) is what
-    # tells a from its neighbours: the tolerance is 0.4 of the gap to a +- 1/2, and
-    # four or more standard errors of the estimate.
+# The Bayes factor divides by the prior density of one coefficient, taken to be
+# (r + 1) / 2 ~ Beta(a, a) with a = eta - 1 + n_dim / 2. Three tests tie that to the
+# prior that build_model declares, pm.LKJCholeskyCov(eta) with half-Cauchy scales:
+#   1. PyMC's log-density is the LKJ(eta) density, to rounding error (below, not slow);
+#   2. weighted by PyMC's log-density, without any sampler, each coefficient has the
+#      second moment of Beta(a, a);
+#   3. so do the draws of NUTS.
+# That LKJ(eta) itself has Beta(a, a) marginals is checked in test_stats.py, from the
+# definition of the density. E[r^2] = 1 / (2a + 1) is what tells a from its neighbours:
+# every tolerance is four standard errors of the estimate, and at most half the gap
+# to a +- 1/2.
+def _lkj_moments(n_dim, eta):
+    a = eta - 1.0 + n_dim / 2.0
+    second = 1.0 / (2.0 * a + 1.0)
+    gap = min(1.0 / (2.0 * a) - second, second - 1.0 / (2.0 * a + 2.0))
+    return second, gap
+
+
+def _lkj_cholesky_logp(n_dim, eta):
+    """Log-density of the packed Cholesky factor of the covariance, as build_model has it."""
     import pymc as pm
+    import pytensor
+    import pytensor.tensor as pt
+
+    from pybaycor.model import DEFAULT_PRIORS
+
+    sd_dist = pm.HalfCauchy.dist(beta=DEFAULT_PRIORS["sigma"], shape=(n_dim,))
+    packed = pm.LKJCholeskyCov.dist(eta=eta, n=n_dim, sd_dist=sd_dist, compute_corr=False)
+    value = pt.vector("value")
+    return pytensor.function([value], pm.logp(packed, value))
+
+
+def _random_cholesky_factors(rng, n_dim, size):
+    """Cholesky factors of correlation matrices, each row uniform on its half-sphere."""
+    chol = np.zeros((size, n_dim, n_dim))
+    for i in range(n_dim):
+        row = rng.normal(size=(size, i + 1))
+        row /= np.linalg.norm(row, axis=1, keepdims=True)
+        row[:, -1] = np.abs(row[:, -1])
+        chol[:, i, : i + 1] = row
+    return chol
+
+
+@pytest.mark.parametrize(
+    ("n_dim", "eta"), [(2, 1.0), (3, 2.0), (4, 1.0), (4, 2.0), (5, 1.0), (8, 2.0)]
+)
+def test_pymc_lkj_density_is_the_lkj_density(n_dim, eta):
+    # For a covariance with Cholesky factor diag(sd) L, where L L^T = R:
+    #   det(R)^(eta - 1) = prod_i l_ii^(2 eta - 2)                 the LKJ density of R,
+    #   prod_i l_ii^(n - 1 - i)                                     from R to the entries of L
+    #                                                               below its diagonal,
+    #   prod_i l_ii / sd_i^i                                        from those and sd to the
+    #                                                               entries of diag(sd) L,
+    # with i = 0 .. n - 1, times the half-Cauchy density of each scale. PyMC's value
+    # differs from the sum of these by a constant, to rounding error, at random points.
     from scipy import stats as sps
 
     from pybaycor.model import DEFAULT_PRIORS
-    from pybaycor.stats import lkj_marginal_density
+
+    logp = _lkj_cholesky_logp(n_dim, eta)
+    rng = np.random.default_rng(5)
+    size = 300
+    chol = _random_cholesky_factors(rng, n_dim, size)
+    sd = np.exp(rng.normal(0.0, 0.5, size=(size, n_dim)))
+    log_diag = np.log(np.einsum("sii->si", chol))
+    idx = np.arange(n_dim)
+    expected = (
+        ((2.0 * eta - 2.0 + n_dim - 1.0 - idx) * log_diag).sum(axis=1)
+        + (log_diag - idx * np.log(sd)).sum(axis=1)
+        + sps.halfcauchy(scale=DEFAULT_PRIORS["sigma"]).logpdf(sd).sum(axis=1)
+    )
+    tril = np.tril_indices(n_dim)
+    got = np.array([float(logp((sd[k][:, None] * chol[k])[tril])) for k in range(size)])
+    assert np.all(np.isfinite(got))
+    assert np.ptp(got - expected) < 1e-8
+
+
+@slow
+@pytest.mark.parametrize(("n_dim", "eta"), [(2, 1.0), (3, 2.0), (4, 1.0)])
+def test_pymc_lkj_density_has_the_marginal_the_bayes_factor_uses(n_dim, eta):
+    # Importance sampling, so that no sampler and none of the algebra above is
+    # involved. Proposal: rows of L uniform on their half-spheres, whose density in the
+    # entries of L below the diagonal is proportional to prod_i 1 / l_ii, and scales
+    # from the central 96% of their half-Cauchy prior (PyMC recovers the scales from
+    # differences of sums of squares, which lose precision when they differ by many
+    # orders of magnitude). The weight is PyMC's density of diag(sd) L, times the
+    # Jacobian prod_i sd_i^i / l_ii, over the proposal density.
+    from scipy import stats as sps
+
+    from pybaycor.model import DEFAULT_PRIORS
+
+    logp = _lkj_cholesky_logp(n_dim, eta)
+    rng = np.random.default_rng(7)
+    size = 40000
+    chol = _random_cholesky_factors(rng, n_dim, size)
+    scales = sps.halfcauchy(scale=DEFAULT_PRIORS["sigma"])
+    sd = scales.ppf(rng.uniform(0.02, 0.98, size=(size, n_dim)))
+    tril = np.tril_indices(n_dim)
+    log_w = np.array([float(logp((sd[k][:, None] * chol[k])[tril])) for k in range(size)])
+    log_w += (np.arange(n_dim) * np.log(sd)).sum(axis=1) - scales.logpdf(sd).sum(axis=1)
+    assert np.all(np.isfinite(log_w))
+    weight = np.exp(log_w - log_w.max())
+    weight /= weight.sum()
+    corr = chol @ chol.transpose(0, 2, 1)
+    second, gap = _lkj_moments(n_dim, eta)
+    for i in range(n_dim):
+        for j in range(i + 1, n_dim):
+            r = corr[:, i, j]
+            moment = float(weight @ r**2)
+            se = float(np.sqrt(weight**2 @ (r**2 - moment) ** 2))
+            assert 4.0 * se < 0.5 * gap, (i, j, se)  # enough effective points
+            assert abs(moment - second) < 4.0 * se, (i, j, moment, second, se)
+            assert abs(float(weight @ r)) < 4.0 * float(np.sqrt(weight**2 @ r**2)), (i, j)
+
+
+@slow
+@pytest.mark.parametrize(("n_dim", "eta"), [(2, 1.0), (3, 2.0), (4, 1.0)])
+def test_lkj_prior_marginal_is_the_one_the_bayes_factor_uses(n_dim, eta):
+    # The same through the sampler, as a fit uses the prior. The scales are
+    # half-Normal here, not the half-Cauchy of build_model. The two tests above cover
+    # the half-Cauchy, and the prior of the correlations does not depend on that of
+    # the scales. NUTS does: with half-Cauchy scales and no data, a chain now and then
+    # sticks where the scales differ by orders of magnitude (in one of four seeds
+    # tried, one pair had an effective sample size of 39 of 12000 and R-hat 1.06),
+    # and E[r^2] is then off by 0.01 to 0.02, which is what failed an earlier version
+    # of this test. With half-Normal scales the effective sample size of r^2 was
+    # above 2000 for 12000 draws in every pair of four runs; this test takes 32000.
+    import arviz as az
+    import pymc as pm
 
     with pm.Model():
         pm.LKJCholeskyCov(
             "chol",
             n=n_dim,
             eta=eta,
-            sd_dist=pm.HalfCauchy.dist(beta=DEFAULT_PRIORS["sigma"], shape=(n_dim,)),
+            sd_dist=pm.HalfNormal.dist(sigma=1.0, shape=(n_dim,)),
             compute_corr=True,
         )
         idata = pm.sample(
-            draws=3000,
+            draws=8000,
             tune=1000,
             chains=4,
             cores=1,
@@ -671,20 +786,17 @@ def test_lkj_prior_marginal_is_the_one_the_bayes_factor_uses(n_dim, eta):
             nuts_sampler="pymc",
             progressbar=False,
             compute_convergence_checks=False,
-            target_accept=0.95,  # the moments below need well-mixed chains
+            target_accept=0.95,
         )
-    corr = idata["posterior"]["chol_corr"].to_numpy().reshape(-1, n_dim, n_dim)
-    a = eta - 1.0 + n_dim / 2.0
-    dist = sps.beta(a, a)
-    central = dist.cdf(0.6) - dist.cdf(0.4)  # P(|r| < 0.2)
-    second = 1.0 / (2.0 * a + 1.0)
-    gap = min(1.0 / (2.0 * a) - second, second - 1.0 / (2.0 * a + 2.0))
+    corr = idata["posterior"]["chol_corr"].to_numpy()  # chain, draw, n_dim, n_dim
+    second, gap = _lkj_moments(n_dim, eta)
     for i in range(n_dim):
         for j in range(i + 1, n_dim):
-            r = corr[:, i, j]
-            assert abs(r.mean()) < 0.03
-            assert np.mean(r**2) == pytest.approx(second, abs=0.4 * gap)
-            assert np.mean(np.abs(r) < 0.2) == pytest.approx(central, abs=0.04)
-            # The density at zero, as a Bayes factor estimates it from draws.
-            dens0 = sps.gaussian_kde(r).evaluate([0.0])[0]
-            assert dens0 == pytest.approx(float(lkj_marginal_density(0.0, eta, n_dim)), rel=0.12)
+            r = corr[:, :, i, j]
+            # Standard errors from the effective sample sizes, not from the draw count.
+            se_first = float(r.std() / np.sqrt(float(az.ess(r))))
+            se_second = float((r**2).std() / np.sqrt(float(az.ess(r**2))))
+            assert float(az.rhat(r)) < 1.01, (i, j)
+            assert 4.0 * se_second < 0.5 * gap, (i, j, se_second)  # the test has power
+            assert abs(np.mean(r**2) - second) < 4.0 * se_second, (i, j, np.mean(r**2), se_second)
+            assert abs(r.mean()) < 4.0 * se_first, (i, j, r.mean(), se_first)
