@@ -881,8 +881,12 @@ class TestImputationAfterFit:
         with model:
             pm.set_data({"integrated_out": np.zeros(values.shape, dtype="int32")})
         self._patch_run(monkeypatch, values)
+        # The message counts the entries that are empty in the trace, not those of the
+        # replaced mask (none).
         with pytest.warns(
-            UserWarning, match="could not be drawn afterwards.*is not that of the model"
+            UserWarning,
+            match=f"the {int(miss.sum())} missing values that were integrated out could not "
+            "be drawn afterwards.*is not that of the model",
         ):
             idata, _ = pbc.fit_model(model, random_seed=1)
         vals = idata["posterior"]["vals"]
@@ -890,6 +894,47 @@ class TestImputationAfterFit:
         assert np.isnan(vals.to_numpy()[..., miss]).all()
         pbc.impute_missing(idata, data, info, random_seed=1)
         assert np.isfinite(idata["posterior"]["vals"].to_numpy()).all()
+        # With impute=False nothing is drawn, and the trace is still marked as holding
+        # NaN although the mask of the model says that nothing was integrated out.
+        idata, _ = pbc.fit_model(model, random_seed=1, impute=False)
+        vals = idata["posterior"]["vals"]
+        assert vals.attrs["integrated_out_values"] == "not_imputed"
+        assert np.isnan(vals.to_numpy()[..., miss]).all()
+
+    def test_mask_that_marks_observed_entries_does_not_overwrite_them(self, monkeypatch):
+        # A replaced mask can also mark too much. Straight after a fit every
+        # integrated-out entry is NaN, so a marked entry with a value is an observed
+        # one, and drawing it would silently replace exact data.
+        import pymc as pm
+
+        values = _missing_xy()
+        miss = np.isnan(values)
+        data = CorrelationData(values, names=self.NAMES)
+        model, info = pbc.build_model(data)
+        wrong = miss.astype("int32")
+        assert not miss[3, 0]
+        wrong[3, 0] = 1
+        with model:
+            pm.set_data({"integrated_out": wrong})
+        self._patch_run(monkeypatch, values)
+        with pytest.warns(
+            UserWarning,
+            match=f"the {int(miss.sum())} missing values.*could not be drawn afterwards.*"
+            "marks 1 entries of 'vals' that hold a value",
+        ):
+            idata, _ = pbc.fit_model(model, random_seed=1)
+        vals = idata["posterior"]["vals"]
+        assert vals.attrs["integrated_out_values"] == "failed"
+        got = vals.transpose("chain", "draw", "point", "feature").to_numpy()
+        np.testing.assert_array_equal(
+            got[..., ~miss], np.broadcast_to(values[~miss], got[..., ~miss].shape)
+        )
+        assert np.isnan(got[..., miss]).all()
+        # The data and the description of the model identify the entries.
+        pbc.impute_missing(idata, data, info, random_seed=1, force=True)
+        got = idata["posterior"]["vals"].transpose("chain", "draw", "point", "feature").to_numpy()
+        assert np.isfinite(got).all()
+        np.testing.assert_array_equal(got[..., 3, 0], values[3, 0])
 
     @pytest.mark.parametrize("error", [KeyError, IndexError, TypeError, AttributeError])
     def test_programming_errors_in_the_imputation_are_not_swallowed(self, monkeypatch, error):
@@ -1097,6 +1142,57 @@ class TestFitArguments:
         monkeypatch.setattr(pbc.inference, "_importable", lambda name: False)
         with pytest.raises(ImportError, match="pymc-extras"):
             BayesianCorrelation(xy).fit(method="pathfinder")
+
+    def test_pathfinder_post_processing_follows_the_model(self, xy, monkeypatch):
+        # pymc-extras cannot put a deterministic that depends on no free variable into
+        # a trace with its vectorised post-processing, so fit_model asks for the
+        # draw-by-draw one for a model that has such a variable, and only then.
+        from pybaycor.inference import _has_constant_deterministic
+
+        missing = xy.copy()
+        missing[3, 1] = np.nan
+        sigma = np.full(xy.shape, 0.2)
+        models = {
+            # The missing value is integrated out: "vals" is a constant with a NaN.
+            "marginal": (pbc.build_model(CorrelationData(missing))[0], True),
+            # Sampled, it makes "vals" depend on a free variable.
+            "sampled": (
+                pbc.build_model(CorrelationData(missing), marginalise_missing=False)[0],
+                False,
+            ),
+            "latent": (pbc.build_model(CorrelationData(xy, sigma=sigma))[0], False),
+            # The correlation matrix of the null model is an identity matrix.
+            "independent": (
+                pbc.build_model(CorrelationData(xy, sigma=sigma), independent=True)[0],
+                True,
+            ),
+        }
+        for name, (model, expected) in models.items():
+            assert _has_constant_deterministic(model) is expected, name
+
+        calls = []
+
+        class FakeExtras:
+            @staticmethod
+            def fit(**kwargs):
+                calls.append(kwargs)
+                return "trace"
+
+        monkeypatch.setattr(pbc.inference, "_importable", lambda name: True)
+        monkeypatch.setitem(sys.modules, "pymc_extras", FakeExtras)
+        monkeypatch.setattr(pbc.inference, "_impute_after_fit", lambda *args, **kwargs: None)
+        for name, (model, expected) in models.items():
+            calls.clear()
+            pbc.fit_model(model, method="pathfinder", progressbar=False)
+            assert calls[0].get("vectorize_postprocessing", "unset") == (
+                False if expected else "unset"
+            ), name
+            # What the caller passes is kept.
+            calls.clear()
+            pbc.fit_model(
+                model, method="pathfinder", progressbar=False, vectorize_postprocessing=True
+            )
+            assert calls[0]["vectorize_postprocessing"] is True, name
 
     def test_fit_model_rejects_bad_method(self, xy):
         bc = BayesianCorrelation(xy)

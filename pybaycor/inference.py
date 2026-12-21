@@ -36,12 +36,15 @@ draws of every true value whichever method ran (see
 data ``integrated_out``, so a copy of the model, or one transformed with
 ``pymc.observe`` or ``pymc.do``, is treated in the same way.
 
-``"pathfinder"`` needs one accommodation there. When no value is latent, ``vals`` does
-not depend on any parameter, and the vectorised post-processing of ``pymc-extras``
-(0.15) returns such a variable without its sample dimensions and then fails to build
-the trace. For a model with a variable of that kind the draws are transformed one at a
-time instead (``vectorize_postprocessing=False``, unless the caller sets it), which
-gives the same numbers.
+``"pathfinder"`` needs one accommodation. The vectorised post-processing of
+``pymc-extras`` (0.15) returns a deterministic that depends on no free variable
+without its sample dimensions and then fails to build the trace. ``vals`` is such a
+variable when no value is latent, and so is the correlation matrix of a model built
+with ``independent=True`` (the null model of ``null_pvalue``), or any deterministic
+whose inputs were fixed with ``pymc.observe`` or ``pymc.do``. For a model with a
+variable of that kind the draws are transformed one at a time instead
+(``vectorize_postprocessing=False``, unless the caller sets it), which gives the same
+numbers.
 """
 
 from __future__ import annotations
@@ -63,6 +66,8 @@ from .model import (
     _NOT_IMPUTED,
     _PACKAGE_DIR,
     INTEGRATED_OUT_MASK,
+    _check_fresh_mask,
+    _empty_entries,
     _impute,
     _mark_vals,
     _model_mask,
@@ -182,8 +187,10 @@ def _imputation_rng(random_seed: Any) -> np.random.Generator:
 def _has_constant_deterministic(model: pm.Model) -> bool:
     """Whether a deterministic of ``model`` depends on none of its free variables.
 
-    Such is ``vals`` when no value is latent (every missing entry is integrated out).
-    The vectorised post-processing of Pathfinder in ``pymc-extras`` 0.15 gives a
+    Such is ``vals`` when no value is latent (every missing entry is integrated out),
+    and so are the correlation matrix of a model built with ``independent=True`` (an
+    identity matrix) and any deterministic whose inputs ``pymc.observe`` or
+    ``pymc.do`` fixed. The vectorised post-processing of Pathfinder in ``pymc-extras`` 0.15 gives a
     variable of this kind no sample dimensions and then cannot build the trace
     (``ValueError: ... more dims (4) given than existing ones (2)``).
     """
@@ -220,17 +227,22 @@ def _impute_after_fit(
         except (*_IMPUTATION_ERRORS, KeyError, TypeError) as err:
             warnings.warn(
                 "The mask of the integrated-out missing values could not be stored in the "
-                f"trace ({type(err).__name__}: {err}). pybaycor.impute_missing will need "
-                "data and info to fill them in.",
+                f"trace ({type(err).__name__}: {err}). Pass data and info to "
+                "pybaycor.impute_missing to fill them in (without them it takes the "
+                "entries of 'vals' that are NaN in every sample, with a warning).",
                 UserWarning,
                 skip_file_prefixes=(_PACKAGE_DIR,),
             )
-        if (_model_mask(model) != 0).any():
+        # The mask of the model may have been replaced (pymc.set_data), so the trace
+        # is looked at as well: entries the model left empty are NaN in every sample.
+        empty = _empty_entries(idata)
+        if (_model_mask(model) != 0).any() or (empty is not None and empty.any()):
             with contextlib.suppress(*_IMPUTATION_ERRORS, KeyError, TypeError):
                 _mark_vals(idata, _NOT_IMPUTED)
         return
     try:
         _store_mask(idata, model)
+        _check_fresh_mask(idata)
         _impute(
             idata,
             rng=_imputation_rng(random_seed),
@@ -238,7 +250,9 @@ def _impute_after_fit(
             robust="nu" in model.named_vars,
         )
     except _IMPUTATION_ERRORS as err:
-        n_out = int((_model_mask(model) != 0).sum())
+        # Counted in the trace, not in the mask of the model, which may be the cause.
+        empty = _empty_entries(idata)
+        n_out = int((_model_mask(model) != 0).sum()) if empty is None else int(empty.sum())
         warnings.warn(
             f"The fit succeeded, but the {n_out} missing values that were integrated out "
             f"could not be drawn afterwards ({type(err).__name__}: {err}). They are NaN in "

@@ -1468,6 +1468,42 @@ def test_pathfinder_exact():
 
 
 @slow
+def test_pathfinder_independent_model():
+    # The null model of null_pvalue() has a constant correlation matrix (the identity),
+    # which the vectorised post-processing of pymc-extras 0.15 cannot put into a trace
+    # any more than a constant "vals"; fit_model asks for the draw-by-draw one.
+    from pybaycor.inference import _has_constant_deterministic
+
+    require_pymc_extras()
+    data = make_gaussian_data(100, 0.0, seed=23)
+    sigma = np.full(data.shape, 0.2)
+    model, _ = build_model(CorrelationData(data, sigma=sigma, names=["a", "b"]), independent=True)
+    assert _has_constant_deterministic(model)
+    idata, _ = fit_model(
+        model,
+        method="pathfinder",
+        draws=300,
+        random_seed=23,
+        progressbar=False,
+        **PATHFINDER_KWARGS,
+    )
+    post = idata["posterior"]
+    n_samples = post["mu"].sizes["chain"] * post["mu"].sizes["draw"]
+    assert n_samples == 300
+    corr = post["chol_corr"].transpose(..., "feature", "feature2").to_numpy()
+    np.testing.assert_array_equal(corr, np.broadcast_to(np.eye(2), corr.shape))
+    stds = post["chol_stds"].to_numpy()
+    assert np.isfinite(stds).all() and (stds > 0).all()
+    # The population scatter is that of the data less the measurement noise.
+    expected = np.sqrt(np.clip(data.var(axis=0) - 0.2**2, 0.0, None))
+    centre = post["chol_stds"].mean(("chain", "draw")).to_numpy()
+    np.testing.assert_allclose(centre, expected, rtol=0.25)
+    np.testing.assert_allclose(
+        post["mu"].mean(("chain", "draw")).to_numpy(), data.mean(axis=0), atol=0.3
+    )
+
+
+@slow
 @pytest.mark.parametrize("marginalise", [True, False], ids=["integrated-out", "sampled"])
 def test_pathfinder_missing_entry(marginalise):
     require_pymc_extras()

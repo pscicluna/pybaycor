@@ -535,7 +535,13 @@ class BayesianCorrelation:
         that they are ``NaN``), their values are drawn from the conditional distribution
         for this call, with a warning. These draws use a seed that is fixed for the
         trace, so repeated calls return the same numbers; the trace is not modified
-        (:func:`pybaycor.impute_missing` stores draws in it).
+        (:func:`pybaycor.impute_missing` stores draws in it). A trace with a single
+        sample (a point estimate) gets their conditional means instead of one draw.
+
+        A trace whose integrated-out values were filled with
+        ``impute_missing(idata, draw=False)`` holds conditional means, not draws. It is
+        read as it is, without a message, and the standard deviation returned for
+        those values is zero: it does not measure their uncertainty.
 
         Returns
         -------

@@ -8,6 +8,7 @@ exercised on NUTS fits in ``test_inference.py``.
 from __future__ import annotations
 
 import copy
+import warnings
 
 import numpy as np
 import pytensor
@@ -125,6 +126,33 @@ def test_fits_cover_the_integrated_out_formulation(fits):
             vals = bc.trace["posterior"]["vals"]
             assert vals.attrs["integrated_out_values"] == "conditional_mean"
             assert np.isfinite(vals.to_numpy()).all()
+
+
+def test_unfilled_trace_is_simulated_from(xy):
+    # The simulation draws new points from the population and never reads "vals", so a
+    # trace whose integrated-out values were not drawn (impute=False) gives the same
+    # replicated data as the filled one.
+    data = xy.copy()
+    data[[10, 11], 0] = np.nan
+    data[12, 1] = np.nan
+    filled = BayesianCorrelation(data, names=["a", "b"])
+    filled.fit(method="map", progressbar=False)
+    unfilled = BayesianCorrelation(data, names=["a", "b"])
+    unfilled.fit(method="map", progressbar=False, impute=False)
+    vals = unfilled.trace["posterior"]["vals"]
+    assert vals.attrs["integrated_out_values"] == "not_imputed"
+    assert np.isnan(vals.to_numpy()[..., np.isnan(data)]).all()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ppc = unfilled.sample_posterior_predictive(draws=20, random_seed=8)
+    rep = ppc["posterior_predictive"]["obs"].values[0]
+    missing = np.broadcast_to(np.isnan(data), rep.shape)
+    assert np.isnan(rep[missing]).all()
+    assert np.isfinite(rep[~missing]).all()
+    reference = filled.sample_posterior_predictive(draws=20, random_seed=8)
+    np.testing.assert_allclose(
+        rep, reference["posterior_predictive"]["obs"].values[0], rtol=1e-10, atol=1e-12
+    )
 
 
 def with_repeated_draws(bc, n_chain=2, n_draw=3):

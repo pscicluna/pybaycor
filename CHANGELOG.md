@@ -47,9 +47,20 @@ All notable changes to pybaycor are documented here. The format follows
   some points were kept, is filled in at the right entries and with the right
   covariances. A posterior that holds only some of the variables is refused with an
   error that says why (the conditional distribution needs every observed variable of
-  the row), as are labels that cannot be matched, a mask with values other than 0, 1
-  and 2, and a mask that does not cover the entries of `vals` that are `NaN` in every
-  sample (one replaced with `pymc.set_data`).
+  the row) whenever that can be recognised: with the mask, with the data and the
+  `ModelInfo`, or when only one axis of `cov` was subset. Without the mask, a
+  posterior in which both axes of `cov` were subset together cannot be told from a
+  complete fit of fewer variables and is filled in as one; pass the data and the
+  `ModelInfo` for a trace that has lost its `constant_data`. Labels along only one of
+  `feature` and `feature2` give a warning that the two axes of `cov` are paired by
+  position. Also refused are labels that cannot be matched, a mask with values other
+  than 0, 1 and 2, a mask that records a Normal model next to a posterior that has
+  `nu`, and a mask that does not cover the entries of `vals` that are `NaN` in every
+  sample (one replaced with `pymc.set_data`). A replaced mask that marks observed
+  entries does not make the fit overwrite them: the draws after the fit fail with a
+  warning, and `impute_missing` follows the data and the `ModelInfo` when given.
+  A filled and an unfilled trace put together are filled also without
+  `constant_data`.
   A trace that has a value for every integrated-out entry in every sample is left
   unchanged, with a message, so that a second call does not silently replace the
   draws (nor replace them by means with `draw=False`) and sampled values are not
@@ -148,9 +159,12 @@ All notable changes to pybaycor are documented here. The format follows
   `plot_data`, `inferred_values()` and `data_summary()` draw the values for the call
   and warn; the three show the same draws for one trace, whatever `random_seed` the
   plot is given, and unrelated noise for different traces (the seed of these draws
-  contains a checksum of the posterior draws of `mu`). A trace filled with
-  conditional means on purpose (`impute_missing(idata, draw=False)`) is read as it
-  is, without a warning. `posterior["vals"].attrs["integrated_out_values"]` records what those
+  contains a checksum of the posterior draws of `mu`, and does not depend on the
+  order of `chain` and `draw`). A trace with a single sample (`method="map"` with
+  `impute=False`) gets the conditional means, not one random draw. A trace filled
+  with conditional means on purpose (`impute_missing(idata, draw=False)`) is read as
+  it is, without a warning, and its missing values have zero spread in
+  `inferred_values()`. `posterior["vals"].attrs["integrated_out_values"]` records what those
   entries hold: `"conditional_draw"` or `"conditional_mean"` when they are filled, and
   `"not_imputed"` (after `fit_model(..., impute=False)`) or `"failed"` (the draws were
   attempted after the fit and failed) while they are `NaN`. A trace sampled with PyMC
@@ -167,14 +181,13 @@ All notable changes to pybaycor are documented here. The format follows
   the trace (`ValueError: In variable vals, there are more dims (4) given than
   existing ones (2)`), so `fit_model` asks Pathfinder to transform its draws one at a
   time for such a model (`vectorize_postprocessing=False`; pass the argument to
-  override it). A missing value that is integrated out gets an exact draw from its
+  override it). The same is done for any model with a quantity that depends on no
+  parameter, such as the identity correlation matrix of `independent=True` (the null
+  model of `null_pvalue()`). A missing value that is integrated out gets an exact draw from its
   conditional distribution for each of Pathfinder's draws of the parameters, so its
   spread is not narrowed by the approximation, as it is when the value is sampled
   (a posterior standard deviation of 0.38 where the exact value is 0.60, in the
   test with one missing entry).
-- `fit_model(..., impute=False)` no longer reports draws that "could not be drawn"
-  when it is the mask that cannot be stored in the trace: a separate warning says
-  so, and the trace is marked `"not_imputed"`.
 - `describe()` reports how many missing values are integrated out and no longer counts
   them as latent values; `CorrelationData.n_latent` is documented as the number of
   entries without a fixed true value, of which the integrated-out ones are not sampled.

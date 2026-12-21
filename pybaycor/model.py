@@ -583,10 +583,22 @@ def _square(array: xr.DataArray, name: str) -> xr.DataArray:
 
     Selecting or reordering ``feature`` in a posterior leaves ``feature2`` as it was,
     and pairing the two axes of a covariance by position would then use the wrong
-    elements. ``ValueError`` if the two axes do not hold the same variables.
+    elements. ``ValueError`` if the two axes do not hold the same variables. If only
+    one of the two axes has labels they are paired by position, with a warning.
     """
     _check_dims(array, name, ("feature", "feature2"))
     labelled = "feature" in array.coords and "feature2" in array.coords
+    if not labelled and ("feature" in array.coords or "feature2" in array.coords):
+        # One of the two axes lost its labels, so whether they are in the same order
+        # cannot be checked.
+        warnings.warn(
+            f"{name} in the posterior has labels along only one of 'feature' and "
+            "'feature2'; its two axes are paired by position. If the variables of the "
+            "posterior were reordered, the values filled in are wrong: fill the trace "
+            "before reordering it.",
+            UserWarning,
+            skip_file_prefixes=(_PACKAGE_DIR,),
+        )
     first = array["feature"].to_numpy() if labelled else None
     second = array["feature2"].to_numpy() if labelled else None
     if array.sizes["feature"] != array.sizes["feature2"] or (
@@ -680,9 +692,10 @@ def _conditional_values(
             f"trace has {n} points and {d} variables"
         )
     # Everything is brought to the order (sample dimensions, point, feature), with the
-    # sample dimensions in the order of ``mu``, so that the parameters and the values
-    # of one posterior draw are paired whatever the order of the dimensions in the trace.
-    sample_dims = [dd for dd in mu_da.dims if dd != "feature"]
+    # sample dimensions sorted by name, so that the parameters and the values of one
+    # posterior draw are paired, and one seed gives the same values, whatever the
+    # order of the dimensions in the trace.
+    sample_dims = sorted(str(dd) for dd in mu_da.dims if dd != "feature")
     shape = tuple(mu_da.sizes[dd] for dd in sample_dims)
     if cov_da.sizes["feature"] != d or mu_da.sizes["feature"] != d:
         raise ValueError(
@@ -792,7 +805,8 @@ def _impute(
     array = view.to_numpy()
     array = array.reshape(-1, *array.shape[len(sample_dims) :])
     # The entries the model left empty: NaN in every sample.
-    empty = np.isnan(array).all(axis=0) & bool(array.shape[0])
+    is_nan = np.isnan(array)
+    empty = is_nan.all(axis=0) & bool(array.shape[0])
     given = None
     if data is not None and info is not None:
         if data.shape != (info.n_points, info.n_dim):
@@ -822,6 +836,11 @@ def _impute(
                     "to identify the integrated-out entries"
                 )
             mask, stored_robust = None, None
+        elif given is not None and mask.shape == given.shape and (mask & ~given).any():
+            # It marks entries that the data and the description of the model do not:
+            # they say which entries were integrated out, and the others (observed
+            # values, or values that were sampled) are not to be replaced.
+            mask, stored_robust = None, None
     if mask is None and given is not None:
         mask = given
     if info is not None and (mask is None or mask.any()):
@@ -839,12 +858,26 @@ def _impute(
                 f"from another one: {source} a {family[said]} model. Pass the data and "
                 "info of the model that was fitted"
             )
+    if stored_robust is False and has_nu and mask is not None and mask.any():
+        # The same contradiction within the trace. (A boolean mask, which records no
+        # family, takes it from the presence of nu.)
+        raise ValueError(
+            f"constant_data['{INTEGRATED_OUT_MASK}'] records a Normal model (its entries "
+            f"are {_NORMAL_CODE}), but the posterior has 'nu', which implies a robust "
+            "(Student-t) one: the mask or the posterior is not that of the model that was "
+            "fitted. Remove the group constant_data and pass data and info to say which "
+            "it is"
+        )
     if mask is None:
         # A trace that was stripped of its constant data: the entries the model left
-        # empty are still recognisable, as the ones that are NaN in every sample.
-        mask = empty
+        # empty are still recognisable, as the ones that are NaN in every sample. In a
+        # trace put together from a filled and an unfilled one they are NaN in some
+        # samples only, so those are taken as well; the check below tells them from
+        # values that a sampler failed on.
+        mask = is_nan.any(axis=0)
         if not mask.any():
             return idata
+        partial = int((mask & ~empty).sum())
         # The other entries of such rows are exact, hence the same in every sample (up
         # to rounding, if the trace went through a format or a transformation that
         # does not keep every bit). If they vary, the row was sampled and its NaN is
@@ -861,10 +894,12 @@ def _impute(
             )
         warnings.warn(
             "The trace has no constant_data['integrated_out']: the "
-            f"{int(mask.sum())} entries of 'vals' that are NaN in every sample are taken "
-            "to be the integrated-out missing values, with the conditional distribution "
-            f"of the {'Student-t' if has_nu else 'Normal'} model (the posterior has "
-            f"{'' if has_nu else 'no '}'nu'). Pass data and info to say otherwise.",
+            f"{int(mask.sum())} entries of 'vals' that are NaN in every sample "
+            + (f"({partial} of them in some samples only) " if partial else "")
+            + "are taken to be the integrated-out missing values, with the conditional "
+            f"distribution of the {'Student-t' if has_nu else 'Normal'} model (the "
+            f"posterior has {'' if has_nu else 'no '}'nu'), and the posterior is taken to "
+            "hold every variable of the model. Pass data and info to say otherwise.",
             UserWarning,
             skip_file_prefixes=(_PACKAGE_DIR,),
         )
@@ -896,7 +931,11 @@ def _impute(
         # In order: the model description, the family recorded with the mask, and
         # failing both whether the posterior has the degrees of freedom.
         robust = info.robust if info is not None else bool(stored_robust or has_nu)
-    idata["posterior"]["vals"] = _conditional_values(post, mask, robust=robust, rng=rng, draw=draw)
+    filled = _conditional_values(post, mask, robust=robust, rng=rng, draw=draw)
+    # The bare variable is stored: the result has the dimensions of the array it
+    # replaces, and assigning its coordinates as well is deprecated by xarray for a
+    # posterior that was stacked (a "sample" MultiIndex).
+    idata["posterior"]["vals"] = filled.variable
     return idata
 
 
@@ -947,11 +986,14 @@ def impute_missing(
     part. A row with nothing observed is drawn from the population distribution.
 
     The mask also says which model the trace comes from (its value is 2 for the
-    entries of a robust model), and the Student-t form is used when it says so or when
-    the posterior contains ``nu`` (or ``nu_minus_one``). A trace of a robust model
-    from which ``var_names`` removed both therefore raises ``ValueError`` and is not
-    filled in as if the model were Normal. Only a trace that has lost both the mask
-    and every trace of ``nu`` cannot be told from a Normal one; pass ``data`` and
+    entries of a robust model), and the Student-t form is used when it says so, or,
+    for a trace without the mask or with a boolean one, when the posterior contains
+    ``nu`` (or ``nu_minus_one``). A trace of a robust model from which ``var_names``
+    removed both therefore raises ``ValueError`` and is not filled in as if the model
+    were Normal, and so does a mask that records a Normal model (the value 1) next to
+    a posterior that has ``nu``: the two contradict each other. Only a trace that has
+    lost both the mask and every trace of ``nu`` cannot be told from a Normal one; pass
+    ``data`` and
     ``info`` for it. ``info`` must agree with the trace: if ``info.robust`` contradicts
     the family recorded in the mask, or (without a recorded family) the presence of
     ``nu`` in the posterior, ``ValueError`` is raised and nothing is filled in.
@@ -961,16 +1003,24 @@ def impute_missing(
     ``cov`` (``feature2``) is put in the order of the first. A posterior group whose
     points or variables were reordered on its own, or of which only some points were
     kept, is therefore filled in at the right entries and with the right covariances.
-    A posterior that holds only some of the variables cannot be filled in
-    (``ValueError``): the conditional distribution of a missing entry depends on every
-    observed variable of its row. Fill the trace first and select afterwards.
+    A posterior that holds only some of the variables cannot be filled in: the
+    conditional distribution of a missing entry depends on every observed variable of
+    its row. Fill the trace first and select afterwards. Such a posterior is refused
+    (``ValueError``) whenever it can be recognised: with the mask or with ``data`` and
+    ``info``, which say how many variables there are, and without them if only one of
+    the two axes of ``cov`` was subset. A posterior without the mask in which both axes
+    of ``cov`` were subset together looks like a complete fit of fewer variables and
+    is filled in as one, which gives other (wrong) values; pass ``data`` and ``info``
+    for a trace without ``constant_data``. If only one of ``feature`` and ``feature2``
+    has labels, the two axes of ``cov`` are paired by position, with a warning.
     ``ValueError`` also if the labels cannot be matched, if the mask holds values other
     than 0, 1 and 2, or if it does not cover the entries of ``vals`` that are ``NaN``
     in every sample (a mask replaced with ``pymc.set_data``) and ``data`` and ``info``
     are not given. For a trace without the mask and without ``data`` and ``info``, the
-    entries of ``vals`` that are ``NaN`` in every sample are taken to be the
-    integrated-out ones, with a warning, provided the other entries of their rows do
-    not vary between samples (to a relative precision of 1e-12).
+    entries of ``vals`` that are ``NaN`` in every sample (or in some samples, as in a
+    filled and an unfilled trace put together) are taken to be the integrated-out
+    ones, with a warning, provided the other entries of their rows do not vary between
+    samples (to a relative precision of 1e-12).
 
     The result is marked: ``idata["posterior"]["vals"].attrs["integrated_out_values"]``
     is ``"conditional_draw"`` (or ``"conditional_mean"`` with ``draw=False``); see
@@ -1002,7 +1052,9 @@ def impute_missing(
     data : CorrelationData, optional
         The data the model was built from, in their original units. Only used, together
         with ``info``, for a trace that lacks the mask in its ``constant_data`` group
-        or whose mask does not cover the empty entries of ``vals``.
+        or whose mask is not that of the model: one that does not cover the empty
+        entries of ``vals``, or that marks entries which the data say were not
+        integrated out.
     info : ModelInfo, optional
         The second return value of :func:`build_model`; see ``data``.
     random_seed : int, sequence of int or numpy.random.Generator, optional
@@ -1031,7 +1083,8 @@ def impute_missing(
         lack the dimensions they need; if the labels of the mask and of ``vals``
         cannot be matched, or the posterior holds a subset of the variables; if the
         mask has invalid values or does not cover the empty entries; if ``info``
-        contradicts the trace; or if the result is not finite.
+        contradicts the trace, or the mask records a Normal model and the posterior
+        has ``nu``; or if the result is not finite.
 
     Examples
     --------
@@ -1069,7 +1122,7 @@ def _mark_vals(idata: Any, mark: str) -> None:
         return
     marked = idata["posterior"]["vals"].copy(deep=False)
     marked.attrs = {**marked.attrs, IMPUTATION_ATTR: mark}
-    idata["posterior"]["vals"] = marked
+    idata["posterior"]["vals"] = marked.variable
 
 
 def _model_mask(model: pm.Model) -> np.ndarray:
@@ -1077,6 +1130,48 @@ def _model_mask(model: pm.Model) -> np.ndarray:
     var = model[INTEGRATED_OUT_MASK]
     value = var.get_value() if hasattr(var, "get_value") else var.eval()
     return np.asarray(value)
+
+
+def _empty_entries(idata: Any) -> np.ndarray | None:
+    """Return the entries of ``vals`` that are ``NaN`` in every sample, as ``(point, feature)``.
+
+    ``None`` if the posterior has no ``vals`` with those dimensions.
+    """
+    try:
+        vals = idata["posterior"]["vals"]
+    except (KeyError, TypeError):
+        return None
+    if "point" not in vals.dims or "feature" not in vals.dims:
+        return None
+    view, sample_dims = _sample_view(vals)
+    array = view.to_numpy()
+    array = array.reshape(-1, *array.shape[len(sample_dims) :])
+    return np.isnan(array).all(axis=0) & bool(array.shape[0])
+
+
+def _check_fresh_mask(idata: Any) -> None:
+    """``ValueError`` if the stored mask marks entries of a fresh trace that hold values.
+
+    Straight after a fit, every integrated-out entry of ``vals`` is ``NaN`` in every
+    sample. A mask that marks an entry with a value is therefore not the one the model
+    was built with (``pymc.set_data`` can replace it), and filling that entry in would
+    overwrite an observed value.
+    """
+    empty = _empty_entries(idata)
+    if empty is None:
+        return
+    codes = _trace_mask(idata, idata["posterior"]["vals"])
+    if codes is None or codes.shape != empty.shape:
+        return
+    extra = (codes != 0) & ~empty
+    if extra.any():
+        raise ValueError(
+            f"constant_data['{INTEGRATED_OUT_MASK}'] marks {int(extra.sum())} entries of "
+            "'vals' that hold a value: the mask is not that of the model the trace comes "
+            "from (was it replaced with pymc.set_data?), and filling them in would "
+            "overwrite observed values. Pass data and info to pybaycor.impute_missing to "
+            "identify the integrated-out entries"
+        )
 
 
 def _store_mask(idata: Any, model: pm.Model) -> None:
@@ -1133,12 +1228,14 @@ def _report_seed(post: Any) -> list[int]:
     It is fixed for a trace, so that repeated calls agree and the table
     (``inferred_values``, ``data_summary``) and the plot (``plot_data``) show the same
     values, and it differs between traces (it contains a checksum of the posterior
-    draws of ``mu``), so that two unrelated traces do not get the same noise.
+    draws of ``mu``), so that two unrelated traces do not get the same noise. The
+    sample dimensions are taken in the order of their names, so the order in which the
+    trace has them does not matter.
     """
     words = [*_REPORT_STREAM]
     if "mu" in post and "feature" in post["mu"].dims:
         mu = post["mu"]
-        sample_dims = [dd for dd in mu.dims if dd != "feature"]
+        sample_dims = sorted(str(dd) for dd in mu.dims if dd != "feature")
         flat = np.ascontiguousarray(mu.transpose(*sample_dims, "feature").to_numpy(), dtype=float)
         words += [zlib.crc32(flat.tobytes()), flat.size]
     return words
@@ -1149,14 +1246,22 @@ def _reported_vals(post: Any, data: CorrelationData, info: ModelInfo) -> xr.Data
 
     If some are still ``NaN`` (see :func:`_needs_imputation`), they are drawn here,
     without modifying the trace, and a warning says so. The draws use a random stream
-    that is fixed for the trace (:func:`_report_seed`).
+    that is fixed for the trace (:func:`_report_seed`). A trace with a single sample
+    is a point estimate (``method="map"``), for which a single random draw would be
+    reported as if it were the estimate: it gets the conditional means, which is what
+    :func:`pybaycor.fit_model` stores for such a fit.
     """
     vals = post["vals"]
     if not _needs_imputation(post, data, info):
         return vals
+    n_samples = int(np.prod([vals.sizes[dd] for dd in vals.dims if dd not in ("point", "feature")]))
+    single = n_samples == 1
     mark = vals.attrs.get(IMPUTATION_ATTR)
     hint = (
-        "call pybaycor.impute_missing(idata) to store draws from their conditional "
+        "call pybaycor.impute_missing(idata, draw=False) to store the means of their "
+        "conditional distribution in the trace"
+        if single
+        else "call pybaycor.impute_missing(idata) to store draws from their conditional "
         "distribution in the trace"
     )
     reason = {
@@ -1172,7 +1277,7 @@ def _reported_vals(post: Any, data: CorrelationData, info: ModelInfo) -> xr.Data
             _integrated_out(data, info),
             robust=info.robust,
             rng=np.random.default_rng(_report_seed(post)),
-            draw=True,
+            draw=not single,
         )
     except _IMPUTATION_ERRORS as err:
         warnings.warn(
@@ -1183,9 +1288,14 @@ def _reported_vals(post: Any, data: CorrelationData, info: ModelInfo) -> xr.Data
             skip_file_prefixes=(_PACKAGE_DIR,),
         )
         return vals
+    done = (
+        "The trace has a single sample, so their conditional means are used for this call"
+        if single
+        else "They were drawn for this call only"
+    )
     warnings.warn(
         f"The trace has no posterior draws of the {info.n_marginalised} missing values that "
-        f"were integrated out ({reason}). They were drawn for this call only; " + hint,
+        f"were integrated out ({reason}). {done}; " + hint,
         UserWarning,
         skip_file_prefixes=(_PACKAGE_DIR,),
     )
