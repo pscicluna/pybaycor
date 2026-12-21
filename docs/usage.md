@@ -317,8 +317,10 @@ numbers in one variable do not widen the allowance of another, and neither does 
 large number in the variable, such as a placeholder for "no limit". A value that differs from its threshold by more is not rounding: below
 its detection limit or above its saturation limit it is an error, and on the other
 side it is simply a measurement, recorded as it is. The same rule decides whether a
-threshold given for a censored entry differs from its limit. `null_pvalue()` does
-not use the thresholds ([#37](https://github.com/pscicluna/pybaycor/issues/37)).
+threshold given for a censored entry differs from its limit.
+
+`null_pvalue()` does not use the thresholds: its synthetic data sets keep the
+censoring pattern of the input (see the [model page](model.md)).
 
 ### Plotting the check
 

@@ -550,6 +550,23 @@ def test_simulate_data_ignores_the_thresholds():
     assert np.isnan(sim.saturation_limit[d.is_observed]).all()
 
 
+def test_simulate_data_scales_the_noise_and_keeps_the_quoted_uncertainties():
+    n = 20_000
+    d = CorrelationData(np.zeros((n, 2)), sigma=[0.5, 0.2])
+    kwargs = {"stds": [1e-9, 1e-9]}
+    plain = simulate_data(d, np.zeros(2), np.random.default_rng(11), **kwargs)
+    scaled = simulate_data(
+        d, np.zeros(2), np.random.default_rng(11), error_scale=[3.0, 1.0], **kwargs
+    )
+    np.testing.assert_allclose(scaled.values[:, 0], 3.0 * plain.values[:, 0], atol=1e-7)
+    np.testing.assert_array_equal(scaled.values[:, 1], plain.values[:, 1])
+    for sim in (plain, scaled):
+        np.testing.assert_array_equal(sim.sigma_lower, d.sigma_lower)
+        np.testing.assert_array_equal(sim.sigma_upper, d.sigma_upper)
+    with pytest.raises(ValueError, match="error_scale must be finite and positive"):
+        simulate_data(d, np.zeros(2), np.random.default_rng(11), error_scale=[0.0, 1.0], **kwargs)
+
+
 def test_apply_pattern_without_recensoring():
     d = mixed_data()
     sim = simulate_values(d, np.zeros(3), np.random.default_rng(13), stds=np.ones(3))

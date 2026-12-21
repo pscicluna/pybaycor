@@ -247,6 +247,16 @@ full model. With $k$ of the $n_\mathrm{sim}$ simulated data sets giving a poster
 mean (or median) of $|\rho|$ at least as large as the observed one, the p-value is
 $(k + 1)/(n_\mathrm{sim} + 1)$. It costs `n_sim` complete fits.
 
+Each synthetic data set is drawn from one draw of the null posterior, with the
+measurement noise of that draw: the quoted uncertainties, multiplied by the
+error-scale factors where the model infers them. The test is conditional on the
+censoring pattern. Every synthetic data set keeps the censored entries of the input
+with their limits, and its measured entries stay measurements whatever their simulated
+values; `detection_limit=` and `saturation_limit=` are not used. This keeps the model
+structure fixed, so that one compiled model serves all the fits. The p-value thus
+says how unusual the observed correlation is among data sets that are censored in the
+same entries. The effect of this on heavily censored data has not been measured.
+
 Two points to keep in mind when comparing it with the Bayes factor:
 
 * **A different null for more than two variables.** The Bayes factor tests one
