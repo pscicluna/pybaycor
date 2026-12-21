@@ -238,7 +238,9 @@ class CorrelationData:
     data : array_like of shape (n_points, n_dim)
         Observed values. ``NaN`` without a censoring bound means a fully missing
         entry. For a censored entry this is the limit (for one-sided censoring)
-        or may be ``NaN`` (when ``lower``/``upper`` give the bounds).
+        or may be ``NaN`` (when ``lower``/``upper`` give the bounds). For an
+        interval-censored entry store ``NaN`` or a value inside its bounds: the model
+        uses only the bounds, and a value outside them gives a warning.
     sigma : array_like, optional
         Symmetric measurement uncertainties. May be a scalar, an ``(n_dim,)`` vector
         (one value per variable), or an ``(n_points, n_dim)`` array. ``0`` or ``NaN``
@@ -393,18 +395,26 @@ class CorrelationData:
 
         # The model uses only the bounds of an interval-censored entry. A value given
         # with it that lies outside them is accepted, since nothing depends on it, but
-        # it is most likely a mistake in the bounds or in the value.
-        outside = (cens == INTERVAL) & np.isfinite(values) & ((values < lo) | (values > hi))
+        # it is most likely a mistake in the bounds or in the value. A value on a
+        # bound up to rounding (lower + width, say) is inside.
+        with np.errstate(invalid="ignore"):
+            slack = 1e-9 * np.maximum(np.abs(lo), np.abs(hi))
+            outside = (
+                (cens == INTERVAL)
+                & np.isfinite(values)
+                & ((values < lo - slack) | (values > hi + slack))
+            )
         if np.any(outside):
             i0, j0 = (int(v) for v in np.argwhere(outside)[0])
             more = int(outside.sum()) - 1
             warnings.warn(
                 f"Interval-censored entry ({i0}, {j0})"
                 + (f" and {more} more" if more else "")
-                + f" has a value ({values[i0, j0]:g}) outside its bounds "
-                f"({lo[i0, j0]:g}, {hi[i0, j0]:g}). The model uses only the bounds; "
-                "plots and posterior predictive checks show such an entry at the "
-                "midpoint of its bounds",
+                + f" has a value ({float(values[i0, j0])!r}) outside its bounds "
+                f"({float(lo[i0, j0])!r}, {float(hi[i0, j0])!r}). The model uses only "
+                "the bounds; plots and posterior predictive checks show such an entry "
+                "at the midpoint of its bounds. Store NaN, or a value inside the "
+                "bounds, for an interval-censored entry",
                 UserWarning,
                 skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
             )

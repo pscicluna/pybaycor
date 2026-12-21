@@ -328,13 +328,17 @@ class TestCensoring:
         lo[2, 1], hi[2, 1] = 1.0, 3.0
         values = x.copy()
         values[0, 0], values[2, 1] = 5.0, 0.0
-        with pytest.warns(UserWarning, match=r"entry \(0, 0\) and 1 more has a value \(5\)") as rec:
+        with pytest.warns(
+            UserWarning, match=r"entry \(0, 0\) and 1 more has a value \(5\.0\)"
+        ) as rec:
             cd = CorrelationData(values, lower=lo, upper=hi)
-        assert "outside its bounds (1, 3)" in str(rec[0].message)
+        assert "outside its bounds (1.0, 3.0)" in str(rec[0].message)
+        assert "Store NaN, or a value inside the bounds" in str(rec[0].message)
         assert rec[0].filename == __file__  # attributed to the caller
         assert cd.values[0, 0] == 5.0 and cd.is_interval[0, 0]
         # Inside or on the bounds, or without a value, there is nothing to report.
-        for inside in (1.0, 2.0, 3.0, np.nan):
+        # A value on a bound up to rounding counts as inside: 0.1 + 0.2 > 0.3.
+        for inside in (1.0, 2.0, 3.0, np.nan, 3.0 + 1e-12, 1.0 - 1e-12):
             values[0, 0] = values[2, 1] = inside
             with warnings.catch_warnings():
                 warnings.simplefilter("error")

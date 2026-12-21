@@ -553,7 +553,11 @@ class BayesianCorrelation:
               kind of censoring of each entry, ``predictive_kind`` and
               ``observed_kind`` with the same dims, as ``int8`` in the codes of
               :attr:`CorrelationData.censoring <pybaycor.data.CorrelationData>`
-              (0 not censored, -1 upper limit, 1 lower limit, 2 interval).
+              (0 not censored, -1 upper limit, 1 lower limit, 2 interval). Code 0
+              covers measured and missing entries alike; a missing entry is the one
+              whose ``obs`` is ``NaN``. With ``recensor=False`` no replicated entry is
+              censored, so ``predictive`` is all ``False`` and ``predictive_kind``
+              all 0, while the ``observed`` pair still describes the input.
 
             The groups have the names ArviZ uses, but the tree is not meant to be
             passed to the ``arviz.plot_ppc_*`` functions as it is: they would pool
@@ -583,11 +587,18 @@ class BayesianCorrelation:
         which would otherwise conflict with those of the posterior::
 
             pp = ppc["posterior_predictive"]
-            mu_used = bc.trace["posterior"]["mu"].isel(
-                chain=pp["posterior_chain"].variable, draw=pp["posterior_draw"].variable
-            )  # dims (chain, draw, feature), aligned with pp["obs"]
+            mu_used = (
+                bc.trace["posterior"]["mu"]
+                .isel(chain=pp["posterior_chain"].variable, draw=pp["posterior_draw"].variable)
+                .drop_vars(["chain", "draw"], errors="ignore")
+            )
+            # dims (chain, draw, feature), in the order of pp["obs"]
 
-        With ``draws=None`` they number the draws of the posterior in order.
+        The selection keeps the ``chain`` and ``draw`` labels of the trace as
+        two-dimensional coordinates, which cannot be used with ``sel``;
+        ``drop_vars`` removes them. With ``draws=None`` the two variables number the
+        draws of the posterior in order. They are positions in the trace as it is
+        when this method is called.
 
         The result holds one float, one boolean and one ``int8`` per entry of every
         replicated data set, that is ``10 * n_rep * n_points * n_dim`` bytes: about
@@ -631,7 +642,11 @@ class BayesianCorrelation:
         sample_dims = [dd for dd in ("chain", "draw") if dd in post["mu"].dims]
 
         def stacked(name: str, *dims: str) -> np.ndarray:
-            return post[name].stack(sample=sample_dims).transpose("sample", *dims).to_numpy()
+            # A posterior with neither dimension (a hand-made trace of one point
+            # estimate) is a single sample.
+            var = post[name]
+            var = var.stack(sample=sample_dims) if sample_dims else var.expand_dims("sample")
+            return var.transpose("sample", *dims).to_numpy()
 
         mu_s = stacked("mu", "feature")
         cov_s = stacked("cov", "feature", "feature2")
@@ -641,16 +656,14 @@ class BayesianCorrelation:
 
         # The stacked sample index runs over the draws within each chain, so its
         # position along the two dimensions of the posterior is (index // n_draw,
-        # index % n_draw). A posterior without those dimensions (a MAP fit may have
-        # neither) has a single position, 0.
-        n_draw_post = int(post.sizes.get("draw", 1)) if "draw" in sample_dims else 1
+        # index % n_draw). A dimension that the posterior does not have (after
+        # ``isel(chain=0)``, say, which leaves ``chain`` as a scalar coordinate) has
+        # the single position 0.
+        n_draw_post = int(post.sizes["draw"]) if "draw" in sample_dims else 1
         if draws is None:
             index = np.arange(n_samp)
-            n_chain = int(post.sizes.get("chain", 1))
-            chain = post["chain"].to_numpy() if "chain" in post.coords else np.arange(n_chain)
-            draw = (
-                post["draw"].to_numpy() if "draw" in post.coords else np.arange(n_samp // n_chain)
-            )
+            chain = post["chain"].to_numpy() if "chain" in sample_dims else np.arange(1)
+            draw = post["draw"].to_numpy() if "draw" in sample_dims else np.arange(1)
         else:
             index = rng.choice(n_samp, size=draws, replace=draws > n_samp)
             chain = np.arange(1)

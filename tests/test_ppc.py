@@ -117,12 +117,12 @@ class TestEveryModelCase:
         np.testing.assert_array_equal(rep["point"].values, np.arange(N))
         obs = ppc["observed_data"]["obs"]
         assert obs.dims == ("point", "feature")
-        # In these fits every one-sided limit is the stored value of its entry, and
-        # the one interval is centred on its stored value.
+        # In these fits every one-sided limit is the stored value of its entry. (The
+        # one interval is centred on its stored value, so it cannot tell the midpoint
+        # from the stored value: test_an_interval_is_recorded_by_its_midpoint and
+        # test_explicit_limits_that_differ_from_the_values do that.)
         iv = bc.data.is_interval
         np.testing.assert_array_equal(obs.values[~iv], bc.data.values[~iv])
-        np.testing.assert_allclose(obs.values[iv], bc.data.values[iv], rtol=1e-12)
-        np.testing.assert_array_equal(obs.values[iv], 0.5 * (bc.data.lower[iv] + bc.data.upper[iv]))
         flags = ppc["censoring"]
         assert flags["predictive"].dims == PREDICTIVE_DIMS
         assert flags["predictive"].dtype == bool
@@ -137,12 +137,14 @@ class TestEveryModelCase:
         np.testing.assert_array_equal(kind != 0, flags["predictive"].values)
         expected = np.broadcast_to(bc.data.censoring, kind.shape)
         np.testing.assert_array_equal(kind[kind != 0], expected[kind != 0])
-        # Which posterior draw each replicated data set came from (a MAP fit has one).
+        # Which posterior draw each replicated data set came from. A MAP fit has one
+        # draw, so only the form is checked here; the values are checked in
+        # test_draws_record_the_posterior_draw_they_used and
+        # test_default_maps_chains_and_draws.
         pp = ppc["posterior_predictive"]
         for name in ("posterior_chain", "posterior_draw"):
             assert pp[name].dims == ("chain", "draw")
             assert pp[name].dtype.kind == "i"
-            np.testing.assert_array_equal(pp[name].values, 0)
 
     def test_fit_is_left_unchanged(self, fits, case):
         bc = fits[case]
@@ -333,10 +335,16 @@ def test_draws_record_the_posterior_draw_they_used(fit_observed, draws):
     np.testing.assert_array_equal(pp["draw"].values, np.arange(draws))
     # ...and the recorded positions select the parameters behind each replicate, as
     # the docstring shows, aligned with the replicates.
-    mu_used = many.trace["posterior"]["mu"].isel(
-        chain=pp["posterior_chain"].variable, draw=pp["posterior_draw"].variable
+    mu_used = (
+        many.trace["posterior"]["mu"]
+        .isel(chain=pp["posterior_chain"].variable, draw=pp["posterior_draw"].variable)
+        .drop_vars(["chain", "draw"], errors="ignore")
     )
     assert mu_used.dims == ("chain", "draw", "feature")
+    # Without the labels of the trace, which the selection carries along as
+    # two-dimensional coordinates, the result can be indexed and combined as usual.
+    assert "chain" not in mu_used.coords and "draw" not in mu_used.coords
+    assert mu_used.isel(draw=0).shape == (1, 2)
     residual = pp["obs"] - mu_used
     assert residual.shape == pp["obs"].shape
     assert float(np.abs(residual).max()) < 100.0  # the tags of 1000 per draw are gone
@@ -431,6 +439,37 @@ def test_default_maps_chains_and_draws():
     pp = bc.sample_posterior_predictive(random_seed=36)["posterior_predictive"]
     np.testing.assert_array_equal(pp["posterior_chain"].values, tags // n_draw)
     np.testing.assert_array_equal(pp["posterior_draw"].values, tags % n_draw)
+
+
+@pytest.mark.parametrize("draws", [None, 6])
+@pytest.mark.parametrize("reduce", ["chain", "draw", "both", "neither_dim"])
+def test_posterior_without_a_sample_dimension(reduce, draws):
+    """A trace reduced with ``isel`` keeps scalar coordinates; one may have no dims at all."""
+    n_chain, n_draw = 2, 3
+    data = np.random.default_rng(38).normal(size=(20, 2))
+    trace = posterior_tree([0.0, 0.0], np.eye(2), n_chain=n_chain, n_draw=n_draw)
+    post = trace["posterior"].to_dataset()
+    tags = np.arange(n_chain * n_draw).reshape(n_chain, n_draw)
+    post = post.assign(mu=post["mu"] + xr.DataArray(1000.0 * tags, dims=("chain", "draw")))
+    if reduce == "chain":
+        post, kept = post.isel(chain=1), tags[1][None, :]  # scalar coordinate "chain"
+    elif reduce == "draw":
+        post, kept = post.isel(draw=2), tags[:, 2][:, None]
+    elif reduce == "both":
+        post, kept = post.isel(chain=1, draw=2), tags[1, 2].reshape(1, 1)
+    else:
+        post = post.isel(chain=1, draw=2).drop_vars(["chain", "draw"])
+        kept = tags[1, 2].reshape(1, 1)
+    bc = unfitted(data, xr.DataTree.from_dict({"posterior": post}))
+    pp = bc.sample_posterior_predictive(draws=draws, random_seed=39)["posterior_predictive"]
+    chain, draw = pp["posterior_chain"].values, pp["posterior_draw"].values
+    if draws is None:
+        assert pp["obs"].shape[:2] == kept.shape
+    else:
+        assert pp["obs"].shape[:2] == (1, draws)
+    # The positions index the reduced posterior, and name the draw that was used.
+    used = np.round(pp["obs"].values.mean(axis=(2, 3)) / 1000.0).astype(int)
+    np.testing.assert_array_equal(kept[chain, draw], used)
 
 
 @pytest.mark.parametrize("standardize", [True, False])

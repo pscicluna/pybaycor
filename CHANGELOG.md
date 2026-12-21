@@ -20,9 +20,10 @@ All notable changes to pybaycor are documented here. The format follows
   `(point, feature)` array with `NaN` for missing entries (`observed_data` holds the
   input as it is recorded for the comparison: a one-sided limit by its limit, an
   interval by the midpoint of its bounds), and a `censoring` group with the masks of
-  censored entries and the kind of censoring of each. With `draws=`, the variables
-  `posterior_chain` and `posterior_draw` record which posterior draw each replicated
-  data set was simulated from. It is not meant to be passed to the
+  censored entries and the kind of censoring of each. The variables
+  `posterior_chain` and `posterior_draw` are always present and record which
+  posterior draw each replicated data set was simulated from, which with `draws=`
+  cannot be read from its labels. It is not meant to be passed to the
   `arviz.plot_ppc_*` functions as it is, because they would pool the variables into
   one distribution.
 

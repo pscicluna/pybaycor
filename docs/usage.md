@@ -121,10 +121,18 @@ the draw that each replicated data set was simulated from:
 
 ```python
 pp = ppc["posterior_predictive"]
-mu_used = bc.trace["posterior"]["mu"].isel(
-    chain=pp["posterior_chain"].variable, draw=pp["posterior_draw"].variable
-)  # dims: chain, draw, feature; aligned with pp["obs"]
+mu_used = (
+    bc.trace["posterior"]["mu"]
+    .isel(chain=pp["posterior_chain"].variable, draw=pp["posterior_draw"].variable)
+    .drop_vars(["chain", "draw"], errors="ignore")
+)
+# dims: chain, draw, feature, in the order of pp["obs"]
 ```
+
+The two variables are always present (with `draws=None` they number the draws in
+order). They are positions for `isel`, in the trace as it is when the replicated data
+are drawn. `drop_vars` removes the labels of the trace that the selection carries along
+as two-dimensional coordinates, which `sel` cannot use.
 
 Each replicated data set uses one posterior draw of `mu`, `cov` and, where present,
 `nu` and `error_scale`. New true values are drawn for every data point from the
