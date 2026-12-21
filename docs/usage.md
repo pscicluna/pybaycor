@@ -12,6 +12,8 @@ which parts of the model are switched on:
 | `sigma=` | measurement uncertainties; `0`/`NaN` entries stay exact |
 | `sigma_lower=`, `sigma_upper=` | asymmetric (two-piece Normal) uncertainties, as in a quoted `x (+sigma_upper, -sigma_lower)`: the true value is taken to lie about `sigma_lower` below to `sigma_upper` above the measurement; exclusive with `sigma` |
 | `censoring=` or `lower=`/`upper=` | per-entry censoring (upper limit, lower limit, interval) |
+| `detection_limit=`, `saturation_limit=` | optional: the thresholds beyond which a measurement would have been reported as a limit; used by the posterior predictive checks only, the fit does not change |
+| `limits_apply_to_true_value=True` | optional: states that limits given without an uncertainty are limits on the true values, not on noisy measurements (see [detection limits](#detection-limits)); the fit does not change |
 | `robust=True` | multivariate Student-t instead of Normal |
 | `error_scale=True` | per-variable rescaling of the quoted uncertainties |
 | `priors=` | override hyper-parameters (`pybaycor.DEFAULT_PRIORS`) |
@@ -146,6 +148,7 @@ model of the corresponding entry of the input:
 | uncertain | the new true value plus two-piece Normal noise with the quoted uncertainties (times the error-scale factor, if inferred) |
 | upper or lower limit | simulated as above, then compared with the limit of that entry: beyond the limit (below an upper limit, above a lower limit) it is censored again and recorded as the limit; otherwise it is a measurement with the simulated value |
 | interval | simulated as above, then compared with the two bounds: between them it is censored again and recorded as the midpoint of the two bounds, where `plot_data()` also places it; otherwise it is a measurement with the simulated value |
+| measured, with a known `detection_limit` or `saturation_limit` | simulated as above, then compared with the thresholds: below the detection limit it is an upper limit, above the saturation limit a lower limit, recorded at the threshold |
 | missing | missing (`NaN`) |
 
 The result is a new `xarray.DataTree`; the trace is not changed. The simulation is
@@ -166,21 +169,153 @@ Three points to keep in mind:
   as a value of 5 given with `upper=3`), an interval by the midpoint of its bounds,
   whatever value the input stores for it. The group
   `censoring` holds the masks: `ppc["censoring"]["predictive"]` for the replicated
-  data sets and
-  `ppc["censoring"]["observed"]` for the input, and the kind of censoring of each
-  entry in `predictive_kind` and `observed_kind` (`0` not censored, `-1` upper limit,
-  `1` lower limit, `2` interval). With `recensor=False` the censored
-  entries keep their simulated values instead, which shows what the model predicts
+  data sets and `ppc["censoring"]["observed"]` for the input, and the kind of
+  censoring of each entry in `predictive_kind` and `observed_kind` (`0` not censored,
+  `-1` upper limit, `1` lower limit, `2` interval). With `recensor=False`
+  every entry keeps its simulated value instead, which shows what the model predicts
   behind the limits.
-* Only entries that are censored in the input have a known limit, so only those can
-  be censored in a replicated data set; an entry that was measured stays a
-  measurement, whatever its simulated value. The input therefore has the largest
-  number of censored entries that a replicated data set can have, and **the number
-  of censored entries is not a valid check**: it will always look extreme. For the
-  same reason, where many entries are censored the replicated data contain somewhat
-  more values above upper limits (and below lower limits) than the input does. A
-  check that is free of this effect would need the limit that applied to every entry,
-  including the measured ones, which the input does not contain.
+* Unless told otherwise (next section), only the entries that are censored in the
+  input have a known limit, so only those can be censored in a replicated data set;
+  an entry that was measured stays a measurement, whatever its simulated value. The
+  input then has the largest number of censored entries that a replicated data set
+  can have, and **the number of censored entries is not a valid check**: it will
+  always look extreme. For the same reason the replicated data contain more values
+  above upper limits (and below lower limits) than the input does.
+
+### Detection limits
+
+A check that is free of this effect needs the limit that applied to every entry,
+including the measured ones: the value below which a measurement of that entry would
+have been reported as an upper limit. Give it with `detection_limit=`, and the
+counterpart for lower limits (the value above which a measurement would have been
+reported as a lower limit) with `saturation_limit=`:
+
+```python
+# One detection limit for the whole second variable; the first has none.
+bc = pbc.BayesianCorrelation(data, sigma=sigma, censoring=censoring, detection_limit=[np.nan, 0.5])
+```
+
+Both accept a scalar, one value per variable, or an `(n_points, n_dim)` array, as
+`sigma` does; `NaN` means unknown. The rules are:
+
+* An upper limit is its own detection limit, and a lower limit its own saturation
+  limit. If a different finite value is given for such an entry, a warning says so
+  and the entry's own limit is used; give `NaN` for the censored entries to say
+  nothing about them.
+* A measured value below its detection limit (or above its saturation limit)
+  contradicts the threshold and is an error, as is a detection limit that is not
+  below the saturation limit of the same entry. A value that equals its threshold
+  up to rounding is accepted, so `detection_limit=3 * 0.1` does not reject a value
+  of `0.3`.
+* The thresholds of interval-censored entries are not used.
+
+Two limitations:
+
+* **The threshold at which an entry is censored and the limit quoted for it are taken
+  to be the same number.** A survey that detects above 5 sigma and quotes 3 sigma
+  upper limits for the rest cannot be expressed: its upper limits are their own
+  detection limits (3 sigma), whatever is given for them, while its measured entries
+  use the threshold you give (5 sigma). A replicated value of such a censored entry
+  between the two is then recorded as a measurement, which the survey could not have
+  produced ([#44](https://github.com/pscicluna/pybaycor/issues/44)).
+* **A limit without an uncertainty is a limit on the true value.** Limits are often
+  tabulated as bare numbers. If other entries of the variable have uncertainties
+  (measured values, or other limits) and a limit has none, the limit is applied to
+  the true value of its entry, in the model and in the replicated data: the true
+  value is taken to lie beyond the limit. Whether that is right depends on how the
+  limit came about, which the data do not say.
+
+  * If the entry was censored on a noisy measurement, its true value may lie on
+    either side of the limit, and the entry needs the uncertainty that applied to
+    that measurement (`sigma` at the censored entries). Without it the true values
+    of these entries are confined beyond their limits, and the replicated data hold
+    fewer censored entries than the input (34.0% against 36.2%, in the trial
+    reported in [#42](https://github.com/pscicluna/pybaycor/issues/42) with as much
+    noise as intrinsic scatter).
+  * If the limit is one on the true value (a physical bound, or a limit whose own
+    error is negligible), the model is right as it is. Say so with
+    `limits_apply_to_true_value=` (one flag per variable, e.g. `[False, True]`, so
+    that it is said only of the variables it holds for; or `True` for all of them).
+    Data made with `CorrelationData.from_xy()`, which does not take the argument,
+    take it as the attribute of that name, set before they are passed on.
+
+  Until one of the two is done, `CorrelationData` warns about such variables,
+  `bc.data.limits_without_uncertainty` is `True` for them (a boolean array with one
+  entry per variable, also stored as
+  `ppc["censoring"]["limits_without_uncertainty"]`), `thresholds_known` is `False`
+  for them, and `plot_ppc()` warns that its checks of them may not be valid. With
+  `limits_apply_to_true_value=True` there is no warning, the two flags are as for
+  any other variable, and the checks are treated as valid. The fit is the same in
+  all three cases. Interval-censored entries without an uncertainty are treated in
+  the same way.
+
+The thresholds are taken as fixed numbers per entry, independent of the entry's true
+value. Each replicated data set draws a new true value for an entry and keeps the
+entry's thresholds and uncertainties, as it keeps its place in the data set. A
+threshold that depends on the value itself is not described by this.
+
+**The thresholds do not change the model or the fit.** With a known limit for every
+censored entry, the likelihood of censored data is the one the model already uses:
+the density of each measurement, and for each censored entry the probability of lying
+beyond its limit. The thresholds of the measured entries do not appear in it. What
+they change is the simulation of replicated data sets: any entry whose simulated
+measurement falls beyond its threshold becomes censored and is recorded at the
+threshold. The censoring pattern of a replicated data set is then drawn from the
+model like the values, so that for a variable whose censoring can be reproduced
+(every measured entry has the threshold on the side of the variable's limits, no
+entry is interval-censored, and no limit lacks its measurement uncertainty unless
+it was declared a limit on the true value)
+
+* **the number of censored entries is a valid check**, e.g.
+  `ppc["censoring"]["predictive"].sum("point")` against
+  `ppc["censoring"]["observed"].sum("point")`;
+* the distribution panels of `plot_ppc()` are valid: for a correct model the
+  replicated data sets have the same peak at the limit as the input.
+
+The mask `ppc["censoring"]["predictive"]` says that an entry is censored, not which
+kind of limit it hit. With both thresholds, an entry that is an upper limit in the
+input can come back as a lower limit (recorded at its saturation limit), and the
+count above pools upper and lower limits. To count one kind, use
+`ppc["censoring"]["predictive_kind"]` (`-1` upper limit, `1` lower limit), e.g.
+`(ppc["censoring"]["predictive_kind"] == -1).sum("point")` against
+`(ppc["censoring"]["observed_kind"] == -1).sum("point")`. The thresholds themselves
+are stored as `ppc["censoring"]["detection_limit"]` and
+`ppc["censoring"]["saturation_limit"]`.
+
+`bc.data.thresholds_known` says for which variables this holds (also stored as
+`ppc["censoring"]["thresholds_known"]`). It is `False` for a variable with upper
+limits and a measured entry without `detection_limit` (lower limits:
+`saturation_limit`), for a variable with interval-censored entries, since nothing
+says when a measurement becomes an interval, and for a variable with limits that
+lack a measurement uncertainty that other entries of the variable have, unless they
+were declared to be limits on the true values. `bc.describe()` counts the measured
+entries with a known threshold and the limits without uncertainty (including
+interval-censored entries), and says for each censored variable whether its
+censoring can be reproduced.
+
+A measured value that equals its threshold up to rounding is accepted. `bc.data.values`
+keeps the number that was given, so the fit is the same with and without the
+thresholds; the check records the entry at its threshold
+(`ppc["observed_data"]["obs"]`), so that it is tied with the replicates that are
+censored there rather than lying beyond all of them. "Up to rounding" means a
+relative difference of at most 1e-9, or that neither number is further from 0 than a
+few units of rounding at the typical magnitude of the variable (2e-15 times the
+median of its absolute measured values, in double precision). The second allowance
+is the one that applies at and next to 0, where a relative one is void: a logarithm
+computed as `9.6e-17` equals a limit of 0 in a variable whose values are of order
+one. For a variable whose data, limits or thresholds are `float32` arrays or
+columns, both allowances are those of single precision (a relative 1e-6).
+Single-precision data that were converted on the way (`np.column_stack` with a
+double-precision array, `x=` and `y=`) are recognised by their values, which are
+all exactly `float32` numbers: such a value also equals a threshold if the two are
+the same number in single precision, so `0.7` read from a `float32` file equals a
+threshold typed as `0.7`. The precision is that of the variable, so single-precision
+numbers in one variable do not widen the allowance of another, and neither does a
+large number in the variable, such as a placeholder for "no limit". A value that differs from its threshold by more is not rounding: below
+its detection limit or above its saturation limit it is an error, and on the other
+side it is simply a measurement, recorded as it is. The same rule decides whether a
+threshold given for a censored entry differs from its limit. `null_pvalue()` does
+not use the thresholds ([#37](https://github.com/pscicluna/pybaycor/issues/37)).
 
 ### Plotting the check
 
@@ -200,12 +335,14 @@ bc.plot_ppc("pit", random_seed=1)  # probability integral transform
   entries and a kernel density estimate otherwise. For a variable **without censored
   entries**, the input looks like one more replicated data set if the model describes
   the data.
-* For a variable **with censored entries** the distribution panel is not a valid
-  check, and `plot_ppc()` warns. An entry that was measured in the input is
-  replicated freely, also beyond the limits, whereas the censored entries of the
-  input sit at their limits. Even for a correct model the input therefore has a peak
-  at the limits that the replicated data sets lack, and they have a tail beyond the
-  limits that the input cannot have. Use the PIT check for such variables.
+* For a variable **with censored entries** the distribution panel is a valid check
+  only if the [detection limits](#detection-limits) of its measured entries are
+  known; otherwise `plot_ppc()` warns. Without them, an entry that was measured in
+  the input is replicated freely, also beyond the limits, whereas the censored
+  entries of the input sit at their limits. Even for a correct model the input then
+  has a peak at the limits that the replicated data sets lack, and they have a tail
+  beyond the limits that the input cannot have. Give the detection limits, or use the
+  PIT check for such variables.
 * `"pit"` computes, for every entry, the position of the observed value among its
   replicated values (the probability integral transform). If the input and the
   replicated data sets come from the same distribution, the PIT values are uniform
@@ -440,7 +577,11 @@ would absorb are among the things the PIT check can show, but without
   entry censored. Both finite gives interval censoring.
 * A censored entry may also have `sigma > 0`, in which case the limit is treated as
   the outcome of a noisy measurement; with `sigma == 0` the true value is constrained
-  to the allowed range exactly.
+  to the allowed range exactly. If other entries of the variable have an uncertainty,
+  a limit with `sigma == 0` raises a warning, because a limit that was set on a noisy
+  measurement needs its uncertainty: give it, or pass
+  `limits_apply_to_true_value=True` to state that the limits are limits on the true
+  values (see [detection limits](#detection-limits)).
 
 ## Standardisation and priors
 

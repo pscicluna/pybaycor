@@ -15,7 +15,7 @@ import xarray as xr
 
 import pybaycor as pbc
 import pybaycor.correlation as correlation_module
-from conftest import make_gaussian_data
+from conftest import make_gaussian_data, posterior_tree
 from pybaycor import (
     BayesianCorrelation,
     CorrelationData,
@@ -654,3 +654,100 @@ def test_null_pvalue_simulates_asymmetric_noise_on_the_quoted_sides(monkeypatch)
     # of 4000 values is 0.0099. The mirrored model gives +0.718.
     expected_mean = np.sqrt(2.0 / np.pi) * (s_minus - s_plus)
     assert np.mean(noise) == pytest.approx(expected_mean, abs=0.05)
+
+
+# ------------------------------------------------------------- detection limits
+def test_thresholds_reach_the_data_and_leave_the_model_alone():
+    data = make_gaussian_data(N, RHO, seed=2)
+    limit = float(np.quantile(data[:, 1], 0.3))
+    below = data[:, 1] < limit
+    data[below, 1] = limit
+    censoring = np.zeros(data.shape, dtype=int)
+    censoring[below, 1] = -1
+    kwargs = {"sigma": [0.1, 0.2], "censoring": censoring, "names": ["a", "b"]}
+    plain = BayesianCorrelation(data, **kwargs)
+    bc = BayesianCorrelation(data, detection_limit=[np.nan, limit], saturation_limit=1e3, **kwargs)
+    np.testing.assert_array_equal(bc.data.detection_limit[:, 1], limit)
+    assert np.isnan(bc.data.detection_limit[:, 0]).all()
+    assert (bc.data.saturation_limit == 1e3).all()
+    assert bc.data.thresholds_known.all() and not plain.data.thresholds_known.all()
+    measured = int((~below).sum())
+    text = bc.describe()
+    assert f"b: {N} uncertain, {int(below.sum())} upper limits, detection limit known for " in text
+    assert f"saturation limit known for {measured} of {measured} measured" in text
+    assert "limit known" not in plain.describe()
+    # The thresholds are not part of the model: same variables, same log-probability.
+    assert bc.info.case == plain.info.case
+    assert [rv.name for rv in bc.model.free_RVs] == [rv.name for rv in plain.model.free_RVs]
+    point = plain.model.initial_point()
+    with pytensor.config.change_flags(mode="FAST_COMPILE"):
+        assert bc.model.compile_logp()(point) == plain.model.compile_logp()(point)
+
+
+def test_a_value_at_its_threshold_leaves_the_fit_as_it_is():
+    # A measured value that equals its threshold up to rounding (0.3 against 3 * 0.1)
+    # is accepted. It is not replaced by the threshold: the data the model is built
+    # from, its standardisation and its log-probability are those without thresholds.
+    data = make_gaussian_data(N, RHO, seed=2)
+    data[:, 1] = 0.3 + np.abs(data[:, 1])
+    data[0, 1] = 0.3
+    threshold = 3 * 0.1
+    assert threshold > 0.3
+    kwargs = {"sigma": [0.1, 0.2], "names": ["a", "b"]}
+    plain = BayesianCorrelation(data, **kwargs)
+    bc = BayesianCorrelation(data, detection_limit=[np.nan, threshold], **kwargs)
+    assert bc.data._at_threshold[0, 1] == -1
+    for name in ("values", "sigma_lower", "sigma_upper", "lower", "upper", "censoring"):
+        np.testing.assert_array_equal(getattr(bc.data, name), getattr(plain.data, name))
+    np.testing.assert_array_equal(bc.transform.loc, plain.transform.loc)
+    np.testing.assert_array_equal(bc.transform.scale, plain.transform.scale)
+    point = plain.model.initial_point()
+    with pytensor.config.change_flags(mode="FAST_COMPILE"):
+        assert bc.model.compile_logp()(point) == plain.model.compile_logp()(point)
+    # The check, not the fit, uses the threshold: the entry is recorded there.
+    bc.trace = posterior_tree([0.0, 1.0], np.eye(2))
+    ppc = bc.sample_posterior_predictive(draws=5, random_seed=1)
+    assert ppc["observed_data"]["obs"].values[0, 1] == threshold
+
+
+def test_limits_on_the_true_value_reach_the_data():
+    data = make_gaussian_data(N, RHO, seed=2)
+    censoring = np.zeros(data.shape, dtype=int)
+    censoring[:5, 1] = -1
+    sigma = np.full(data.shape, 0.2)
+    sigma[:5, 1] = 0.0
+    kwargs = {"sigma": sigma, "censoring": censoring, "names": ["a", "b"]}
+    with pytest.warns(UserWarning, match="Limits without a measurement uncertainty"):
+        plain = BayesianCorrelation(data, **kwargs)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        bc = BayesianCorrelation(data, limits_apply_to_true_value=True, **kwargs)
+    np.testing.assert_array_equal(bc.data.limits_apply_to_true_value, [True, True])
+    assert not bc.data.limits_without_uncertainty.any()
+    assert "5 limits on the true value" in bc.describe()
+    # A statement about the data, not a change of the model.
+    assert [rv.name for rv in bc.model.free_RVs] == [rv.name for rv in plain.model.free_RVs]
+    point = plain.model.initial_point()
+    with pytensor.config.change_flags(mode="FAST_COMPILE"):
+        assert bc.model.compile_logp()(point) == plain.model.compile_logp()(point)
+    # Data that are passed on already say it. Saying the same again is accepted,
+    # the default written out included; saying something else would be ignored.
+    for same in (True, [True, True]):
+        again = BayesianCorrelation(bc.data, limits_apply_to_true_value=same)
+        np.testing.assert_array_equal(again.data.limits_apply_to_true_value, [True, True])
+    assert not BayesianCorrelation(
+        plain.data, limits_apply_to_true_value=False
+    ).data.limits_apply_to_true_value.any()
+    for other, cd in ((False, bc.data), ([True, False], bc.data), (True, plain.data)):
+        with pytest.raises(ValueError, match=r"would be ignored.*limits_apply_to_true_value"):
+            BayesianCorrelation(cd, limits_apply_to_true_value=other)
+    with pytest.raises(ValueError, match=r"would be ignored.*limits_apply_to_true_value"):
+        BayesianCorrelation(bc.data, limits_apply_to_true_value=[True, True, True])
+
+
+def test_thresholds_cannot_be_added_to_existing_data():
+    cd = CorrelationData(make_gaussian_data(N, RHO, seed=2))
+    with pytest.raises(ValueError, match=r"would be ignored.*detection_limit"):
+        BayesianCorrelation(cd, detection_limit=-10.0)
+    with pytest.raises(ValueError, match=r"would be ignored.*saturation_limit"):
+        BayesianCorrelation(cd, saturation_limit=10.0)

@@ -16,6 +16,7 @@ from pybaycor import BayesianCorrelation, CorrelationData
 from pybaycor._simulate import (
     apply_pattern,
     recorded_values,
+    replicated_data,
     simulate_data,
     simulate_values,
 )
@@ -498,6 +499,57 @@ def test_an_interval_is_recorded_by_its_midpoint(value, flag, lower, upper, stor
     assert again.values[0, 1] == stored and again.is_interval[0, 1]
 
 
+def thresholded_data():
+    """Exact data in two variables; the second has both thresholds and one limit of each kind."""
+    values = np.zeros((8, 2))
+    values[:, 1] = [0.0, 0.5, -0.5, 1.0, -1.0, 0.2, np.nan, 0.3]
+    censoring = np.zeros((8, 2), dtype=int)
+    censoring[3, 1] = 1  # lower limit at 1.0 = the saturation limit
+    censoring[4, 1] = -1  # upper limit at -1.0 = the detection limit
+    return CorrelationData(
+        values,
+        censoring=censoring,
+        detection_limit=[np.nan, -1.0],
+        saturation_limit=[np.nan, 1.0],
+    )
+
+
+def test_apply_pattern_censors_any_entry_beyond_its_threshold():
+    d = thresholded_data()
+    sim = np.zeros((8, 2))
+    sim[:, 0] = np.linspace(-50.0, 50.0, 8)  # no thresholds: never censored
+    sim[:, 1] = [-1.5, 1.5, 0.9, 0.0, 0.0, -1.0, -3.0, 1.0]
+    rep, censored = apply_pattern(d, sim)
+    assert not censored[:, 0].any()
+    np.testing.assert_array_equal(rep[:, 0], sim[:, 0])
+    # Measured entries become limits, limits become measurements, and a simulated value
+    # on the threshold itself is a measurement. The missing entry stays missing.
+    np.testing.assert_array_equal(
+        censored[:, 1], [True, True, False, False, False, False, False, False]
+    )
+    np.testing.assert_array_equal(rep[:, 1], [-1.0, 1.0, 0.9, 0.0, 0.0, -1.0, np.nan, 1.0])
+    # A limit of one kind can come back as a limit of the other kind.
+    sim[3, 1], sim[4, 1] = -2.0, 2.0
+    rep, censored = apply_pattern(d, sim)
+    assert censored[3, 1] and censored[4, 1]
+    assert rep[3, 1] == -1.0 and rep[4, 1] == 1.0
+    # Without recensoring the thresholds are not applied.
+    rep, censored = apply_pattern(d, sim, recensor=False)
+    assert not censored.any()
+    np.testing.assert_array_equal(rep[~d.is_missing], sim[~d.is_missing])
+
+
+def test_simulate_data_ignores_the_thresholds():
+    """``null_pvalue`` keeps the pattern of the data; its values may lie beyond the thresholds."""
+    d = thresholded_data()
+    sim = simulate_data(d, [0.0, 0.0], np.random.default_rng(3), stds=[1.0, 50.0])
+    measured = d.is_observed[:, 1]
+    assert (np.abs(sim.values[measured, 1]) > 1.0).any()
+    np.testing.assert_array_equal(sim.censoring, d.censoring)
+    assert np.isnan(sim.detection_limit[d.is_observed]).all()
+    assert np.isnan(sim.saturation_limit[d.is_observed]).all()
+
+
 def test_apply_pattern_without_recensoring():
     d = mixed_data()
     sim = simulate_values(d, np.zeros(3), np.random.default_rng(13), stds=np.ones(3))
@@ -511,3 +563,81 @@ def test_apply_pattern_checks_the_shape():
     d = mixed_data()
     with pytest.raises(ValueError, match="sim must have shape"):
         apply_pattern(d, np.zeros((3, 3)))
+
+
+def test_replicated_data_is_a_data_set_with_the_limits_it_was_censored_at():
+    values = np.array([[0.0, 0.8], [1.0, 2.0], [2.0, 1.0], [3.0, 1.0], [4.0, 1.5], [5.0, np.nan]])
+    censoring = np.zeros((6, 2), dtype=int)
+    censoring[2:4, 1] = -1  # two upper limits at 1.0
+    lower = np.full((6, 2), np.nan)
+    upper = np.full((6, 2), np.nan)
+    lower[4, 0], upper[4, 0] = 3.5, 4.5  # an interval
+    detection = np.full((6, 2), np.nan)
+    detection[:2, 1] = 0.5
+    cd = CorrelationData(
+        values,
+        sigma=[0.0, 0.2],
+        censoring=censoring,
+        lower=lower,
+        upper=upper,
+        detection_limit=detection,
+        saturation_limit=[np.nan, 3.0],
+    )
+    sim = np.array([[0.1, 0.2], [1.1, 3.5], [2.1, 0.4], [3.1, 1.7], [4.2, 3.2], [5.1, 9.0]])
+    rep, censored, kind = apply_pattern(cd, sim, return_kind=True)
+    np.testing.assert_array_equal(kind[:, 1], [-1, 1, -1, 0, 1, 0])
+    np.testing.assert_array_equal(censored, kind != 0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        new = replicated_data(cd, rep, kind)
+    np.testing.assert_array_equal(new.censoring[:, 1], [-1, 1, -1, 0, 1, 0])
+    np.testing.assert_array_equal(new.censoring[:, 0], [0, 0, 0, 0, 2, 0])
+    # Each limit is the number the entry was censored at: a threshold of the input
+    # for its measured entries, its own limit for an upper limit, both bounds for an
+    # interval.
+    np.testing.assert_array_equal(new.upper[[0, 2], 1], [0.5, 1.0])
+    np.testing.assert_array_equal(new.lower[[1, 4], 1], [3.0, 3.0])
+    assert (new.lower[4, 0], new.upper[4, 0]) == (3.5, 4.5)
+    # An upper limit of the input that was detected this time is a measurement.
+    assert new.is_observed[3, 1] and new.values[3, 1] == 1.7
+    assert new.is_missing[5, 1] and new.values[0, 0] == 0.1
+    np.testing.assert_array_equal(new.sigma_lower, cd.sigma_lower)
+    assert new.names == cd.names
+    # The thresholds are those of the input, so its replicates follow the same rule.
+    np.testing.assert_array_equal(new.detection_limit[:2, 1], [0.5, 0.5])
+    assert new.detection_limit[3, 1] == 1.0  # the limit the entry had as an upper limit
+    np.testing.assert_array_equal(new.saturation_limit[:4, 1], [3.0, 3.0, 3.0, 3.0])
+    again, _, kind_again = apply_pattern(new, sim, return_kind=True)
+    np.testing.assert_array_equal(kind_again, kind)
+    np.testing.assert_array_equal(again, rep)
+    with pytest.raises(ValueError, match="must have shape"):
+        replicated_data(cd, rep[:3], kind[:3])
+
+
+def test_simulated_data_sets_keep_the_statement_about_bare_limits():
+    # Limits without an uncertainty in a variable whose other entries have one,
+    # declared to be limits on the true values: the data sets that are simulated
+    # from the input say the same, so that their own replicates are not flagged.
+    values = np.array([[0.0, 1.0], [1.0, 1.0], [2.0, 2.5], [3.0, 1.9], [4.0, 3.2], [5.0, 2.2]])
+    censoring = np.zeros((6, 2), dtype=int)
+    censoring[:2, 1] = -1
+    sigma = np.full((6, 2), 0.2)
+    sigma[:2, 1] = 0.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        cd = CorrelationData(
+            values,
+            sigma=sigma,
+            censoring=censoring,
+            detection_limit=[np.nan, 1.0],
+            limits_apply_to_true_value=[False, True],
+        )
+        rng = np.random.default_rng(3)
+        sim = simulate_values(cd, [2.0, 2.0], rng, stds=[1.0, 1.0])
+        rep, _, kind = apply_pattern(cd, sim, return_kind=True)
+        new = replicated_data(cd, rep, kind)
+        null = simulate_data(cd, [2.0, 2.0], rng, stds=[1.0, 1.0])
+    for made in (new, null):
+        np.testing.assert_array_equal(made.limits_apply_to_true_value, [False, True])
+        assert not made.limits_without_uncertainty.any()
+    assert cd.thresholds_known.all() and new.thresholds_known.all()

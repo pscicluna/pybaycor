@@ -806,6 +806,272 @@ def test_plot_ppc_rejects_a_censoring_group_of_other_variables():
         plot_ppc(xr.DataTree.from_dict({**groups, "censoring": no_feature}))
 
 
+def bare_limits_model(bare=True, detection=True, n=40, **options):
+    """Standard Normal data with six upper limits in ``b``, as an unfitted model.
+
+    The measured entries of both variables have an uncertainty; with ``bare`` the
+    limits of ``b`` have none. With ``detection`` the limit is also given as the
+    detection limit of the measured entries of ``b``. ``options`` are further
+    arguments of ``BayesianCorrelation``.
+    """
+    data = np.random.default_rng(8).normal(size=(n, 2))
+    data[:, 1] = np.abs(data[:, 1]) - 0.3
+    censoring = np.zeros((n, 2), dtype=int)
+    censoring[:6, 1] = -1
+    data[:6, 1] = -0.3
+    sigma = np.full((n, 2), 0.3)
+    if bare:
+        sigma[:6, 1] = 0.0
+    kwargs = {"detection_limit": [np.nan, -0.3], **options} if detection else options
+    trace = posterior_tree([0.0, 0.0], np.eye(2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        return unfitted(data, trace, sigma=sigma, censoring=censoring, names=["a", "b"], **kwargs)
+
+
+@pytest.mark.parametrize("kind", [None, "pit"])
+@pytest.mark.parametrize("detection", [True, False])
+def test_plot_ppc_warns_about_limits_without_uncertainty(kind, detection):
+    # The tree comes from sample_posterior_predictive(), so its flags are those a
+    # user gets: a variable with bare limits never counts as one whose thresholds
+    # are known.
+    bc = bare_limits_model(detection=detection)
+    ppc = bc.sample_posterior_predictive(draws=120, random_seed=1)
+    flags = ppc["censoring"]
+    assert list(flags["limits_without_uncertainty"].values) == [False, True]
+    assert list(flags["thresholds_known"].values) == [True, False]
+    with pytest.warns(UserWarning, match=r"\['b'\] have limits without a measurement") as record:
+        fig = plot_ppc(ppc, kind, random_seed=1)
+    plt.close(fig)
+    # One warning for the variable, for both kinds of check: the one about unknown
+    # thresholds would point to the wrong remedy.
+    (warning,) = ppc_warnings(record)
+    message = str(warning.message)
+    assert "nor the PIT check" in message and "issues/42" in message
+    # Conditional on how the entries were censored, with both remedies.
+    assert "If the entries were in fact censored on noisy measurements" in message
+    assert "limits_apply_to_true_value (one flag per variable, or True for all)" in message
+    # More or fewer censored entries, depending on where the limits lie.
+    assert "a different number of censored entries" in message and "too few" not in message
+    assert not [w for w in record if "detection limits" in str(w.message)]
+    assert warning.filename == THIS_FILE
+    # Only for plotted variables.
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        plt.close(plot_ppc(ppc, kind, var_names="a", random_seed=1))
+    assert not ppc_warnings(record)
+    # The flags are read by name, whatever their order.
+    groups = {name: ppc[name].to_dataset() for name in ("posterior_predictive", "observed_data")}
+    reordered = flags.to_dataset().isel(feature=[1, 0])
+    with pytest.warns(UserWarning, match=r"\['b'\] have limits without a measurement") as record:
+        fig = plot_ppc(
+            xr.DataTree.from_dict({**groups, "censoring": reordered}), kind, random_seed=1
+        )
+    plt.close(fig)
+    assert len(ppc_warnings(record)) == 1
+
+
+@pytest.mark.parametrize("kind", [None, "pit"])
+@pytest.mark.parametrize("detection", [True, False])
+def test_plot_ppc_accepts_limits_declared_to_apply_to_the_true_value(kind, detection):
+    # The data of the test above with the statement that the bare limits are limits
+    # on the true values: nothing is said about them, and the variable is treated
+    # like one whose limits have their uncertainty.
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        bc = unfitted(
+            bare_limits_model(detection=detection).data.values,
+            posterior_tree([0.0, 0.0], np.eye(2)),
+            sigma=bare_limits_model(detection=detection).data.sigma,
+            censoring=bare_limits_model(detection=detection).data.censoring,
+            names=["a", "b"],
+            limits_apply_to_true_value=[False, True],
+            **({"detection_limit": [np.nan, -0.3]} if detection else {}),
+        )
+    assert not [w for w in record if "Limits without" in str(w.message)]
+    ppc = bc.sample_posterior_predictive(draws=120, random_seed=1)
+    flags = ppc["censoring"]
+    assert list(flags["limits_without_uncertainty"].values) == [False, False]
+    assert list(flags["thresholds_known"].values) == [True, detection]
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        plt.close(plot_ppc(ppc, kind, random_seed=1))
+    messages = [str(w.message) for w in ppc_warnings(record)]
+    assert not [m for m in messages if "limits without a measurement" in m]
+    # Without the detection limit the distribution panels are flagged, as they are
+    # for any variable whose censoring cannot be reproduced.
+    assert len(messages) == (0 if detection or kind == "pit" else 1)
+
+
+@pytest.mark.parametrize("kind", [None, "pit"])
+def test_plot_ppc_says_nothing_about_limits_that_have_their_uncertainty(kind):
+    # The same data with the uncertainty of the limits: with the detection limit
+    # nothing is warned, and without it only the distribution panels are flagged.
+    ppc = bare_limits_model(bare=False).sample_posterior_predictive(draws=120, random_seed=1)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        plt.close(plot_ppc(ppc, kind, random_seed=1))
+    assert not ppc_warnings(record)
+    bc = bare_limits_model(bare=False, detection=False)
+    ppc = bc.sample_posterior_predictive(draws=120, random_seed=1)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        plt.close(plot_ppc(ppc, kind, random_seed=1))
+    messages = [str(w.message) for w in ppc_warnings(record)]
+    assert len(messages) == (0 if kind == "pit" else 1)
+    assert all(
+        "detection limits" in m and "limits without a measurement" not in m for m in messages
+    )
+    # A tree without the variables (made before they existed) says nothing of them.
+    base = synthetic_ppc(n_rep=120, names=("a", "b"), censored={1: [0, 1]})
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        plt.close(plot_ppc(base, "pit"))
+    assert not ppc_warnings(record)
+
+
+def test_value_at_its_threshold_is_tied_with_the_replicates_censored_there():
+    # 0.3 is typed for the value and 3 * 0.1 computed for the threshold, which is
+    # larger by a rounding error. The entry is accepted as a measurement and
+    # recorded at the threshold, where its censored replicates are recorded, so the
+    # PIT counts them as ties instead of placing the input below all its replicates.
+    # The value itself, which the model is fitted to, stays as it was given.
+    n = 30
+    data = np.random.default_rng(9).normal(size=(n, 2))
+    data[:, 0] = 0.3 + np.abs(data[:, 0])
+    data[0, 0] = 0.3
+    threshold = 3 * 0.1
+    assert threshold > 0.3
+    trace = posterior_tree([0.5, 0.0], np.eye(2))
+    bc = unfitted(
+        data, trace, sigma=[0.1, 0.0], detection_limit=[threshold, np.nan], names=["a", "b"]
+    )
+    assert bc.data.values[0, 0] == 0.3
+    ppc = bc.sample_posterior_predictive(draws=200, random_seed=3)
+    observed = float(ppc["observed_data"]["obs"].values[0, 0])
+    rep = ppc["posterior_predictive"]["obs"].values[0, :, 0, 0]
+    censored = ppc["censoring"]["predictive"].values[0, :, 0, 0]
+    assert observed == threshold and 20 < censored.sum() < 180
+    assert (rep[censored] == threshold).all() and (rep[~censored] > threshold).all()
+    tree, labels, columns = _ppc_per_variable(ppc, "a")
+    (key,) = labels
+    obs, y, replicates = (
+        tree["observed_data"][key],
+        tree["observed_data"][key].values,
+        tree["posterior_predictive"][key].values.reshape(200, -1),
+    )
+    below, ties = _pit_ranks(np.concatenate([y[None], replicates]))
+    assert below[0, 0] == 0 and ties[0, 0] == censored.sum()
+    pit, _ = _ppc_pit_test(tree, _ppc_generators(4, labels, columns, 2))
+    assert 0 < float(pit[key].values[0]) < (censored.sum() + 1) / 201
+    assert obs.dims == pit[key].dims
+
+
+def test_plot_ppc_refit_calibration_keeps_the_thresholds(monkeypatch):
+    # With a detection limit any entry of b can be censored in a replicated data set,
+    # so the data sets to refit have censoring patterns of their own, limits at the
+    # threshold, and the thresholds of the input for their own replicates.
+    bc = bare_limits_model(bare=False)
+    spy = RefitSpy(monkeypatch)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        plt.close(
+            bc.plot_ppc("pit", draws=120, random_seed=2, calibration="refit", n_calibration=3)
+        )
+    assert len(spy.fits) == 3 and len(spy.builds) == 3
+    for rep_data, _ in spy.builds:
+        limits = rep_data.is_upper_limit[:, 1]
+        assert limits.any() and not np.array_equal(limits, bc.data.is_upper_limit[:, 1])
+        assert (rep_data.upper[limits, 1] == -0.3).all()
+        assert (rep_data.values[~limits, 1] >= -0.3).all()
+        np.testing.assert_array_equal(rep_data.detection_limit[:, 1], np.full(40, -0.3))
+        assert rep_data.thresholds_known.all()
+
+
+def test_plot_ppc_does_not_warn_where_the_thresholds_are_known():
+    def with_known(ppc, known):
+        flags = ppc["censoring"].to_dataset().assign(thresholds_known=(("feature",), known))
+        groups = {
+            name: ppc[name].to_dataset() for name in ("posterior_predictive", "observed_data")
+        }
+        return xr.DataTree.from_dict({**groups, "censoring": flags})
+
+    base = synthetic_ppc(n_rep=120, names=("a", "b", "c"), censored={1: [0, 1], 2: [0, 1, 2, 3]})
+    # Censored variables b and c; the thresholds are known for c only.
+    ppc = with_known(base, [True, False, True])
+    with pytest.warns(UserWarning, match=r"\['b'\] have censored entries.*detection_limit="):
+        fig = plot_ppc(ppc)
+    plt.close(fig)
+    for kwargs in ({"var_names": ["a", "c"]}, {"var_names": "c"}, {"kind": "pit"}):
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            fig = plot_ppc(ppc, **kwargs)
+        assert not ppc_warnings(record), kwargs
+        plt.close(fig)
+    # Known for every variable: nothing to warn about.
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        fig = plot_ppc(with_known(base, [True, True, True]))
+    assert not ppc_warnings(record)
+    plt.close(fig)
+    # The flags are read by variable name: a censoring group that lists the variables
+    # in another order says the same.
+    reordered = ppc["censoring"].to_dataset().isel(feature=[2, 0, 1])
+    assert list(reordered["thresholds_known"].values) == [True, True, False]
+    groups = {name: ppc[name].to_dataset() for name in ("posterior_predictive", "observed_data")}
+    tree = xr.DataTree.from_dict({**groups, "censoring": reordered})
+    with pytest.warns(UserWarning, match=r"\['b'\] have censored entries") as record:
+        fig = plot_ppc(tree)
+    plt.close(fig)
+    assert len(ppc_warnings(record)) == 1
+    # recensor=False is still not comparable, whatever is known.
+    free = synthetic_ppc(n_rep=120, names=("a", "b", "c"), censored={2: [0, 1]}, recensor=False)
+    with pytest.warns(UserWarning, match="recensor=False"):
+        fig = plot_ppc(with_known(free, [True, True, True]))
+    plt.close(fig)
+
+
+def censored_model(detection_limit=None):
+    """An unfitted model of data with a common detection limit of -0.5 on ``b``."""
+    n = 60
+    data = np.random.default_rng(6).normal(size=(n, 2))
+    below = data[:, 1] < -0.5
+    data[below, 1] = -0.5
+    censoring = np.zeros((n, 2), dtype=int)
+    censoring[below, 1] = -1
+    trace = posterior_tree([0.0, 0.0], np.eye(2))
+    return unfitted(
+        data, trace, censoring=censoring, detection_limit=detection_limit, names=["a", "b"]
+    )
+
+
+def test_plot_ppc_method_with_detection_limits():
+    bc = censored_model(detection_limit=[np.nan, -0.5])
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        fig = bc.plot_ppc("ecdf", random_seed=1)
+    assert not ppc_warnings(record)
+    # Replicates and input share the limit as their smallest value in the censored panel.
+    ax = panels(fig)[1]
+    assert ax.get_title() == "b"
+    (observed,) = artists(ax, GID_OBSERVED)
+    assert x_values(observed).min() == -0.5
+    assert all(x_values(a).min() == -0.5 for a in artists(ax, GID_REPLICATE))
+    plt.close(fig)
+    # Without the threshold the same call warns, and replicates reach below the limit.
+    bc = censored_model()
+    with pytest.warns(UserWarning, match=r"\['b'\] have censored entries"):
+        fig = bc.plot_ppc("ecdf", random_seed=1)
+    assert any(x_values(a).min() < -0.5 for a in artists(panels(fig)[1], GID_REPLICATE))
+    plt.close(fig)
+    # A threshold that is unknown for some measured entries is not enough.
+    limit = np.full((60, 2), np.nan)
+    limit[:30, 1] = -0.5
+    with pytest.warns(UserWarning, match=r"\['b'\] have censored entries"):
+        fig = censored_model(detection_limit=limit).plot_ppc(random_seed=1)
+    plt.close(fig)
+
+
 def test_plot_ppc_rejects_other_trees():
     ppc = synthetic_ppc()
     with pytest.raises(ValueError, match="posterior_predictive/obs"):
