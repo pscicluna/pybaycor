@@ -198,6 +198,37 @@ def test_negative_stds_are_rejected():
     assert np.isfinite(sim).all()
 
 
+@pytest.mark.parametrize(
+    ("cov", "match"),
+    [
+        ([[1.0, 0.5, 0.0], [0.2, 1.0, 0.0], [0.0, 0.0, 1.0]], "symmetric"),
+        ([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]], "negative variance"),
+        ([[1.0, 2.0, 0.0], [2.0, 1.0, 0.0], [0.0, 0.0, 1.0]], "positive semi-definite"),
+    ],
+)
+def test_matrices_that_are_not_covariances_are_rejected(cov, match):
+    # The eigendecomposition that replaces a failed Cholesky factorisation clips
+    # negative eigenvalues, and the factorisation reads one triangle only, so each of
+    # these would otherwise simulate from a different population without any error.
+    d = mixed_data()
+    rng = np.random.default_rng(0)
+    with pytest.raises(ValueError, match=match):
+        simulate_values(d, np.zeros(3), rng, cov=cov)
+    assert rng.integers(2**31) == np.random.default_rng(0).integers(2**31)
+
+
+def test_rounding_error_in_a_covariance_is_accepted():
+    # A posterior draw of a nearly singular covariance, rebuilt from its factor, is
+    # symmetric and positive semi-definite only up to rounding.
+    d = CorrelationData(np.zeros((50, 3)))
+    a = np.array([[1.0, 0.0, 0.0], [0.7, 1e-9, 0.0], [0.3, 0.2, 0.5]])
+    cov = a @ a.T
+    cov[0, 1] *= 1 + 1e-13
+    cov[1, 1] -= 1e-15
+    sim = simulate_values(d, np.zeros(3), np.random.default_rng(1), cov=cov)
+    assert np.isfinite(sim).all()
+
+
 @pytest.mark.parametrize("bad", [np.nan, np.inf, 0.0, -2.0, np.array([3.0, 4.0])])
 @pytest.mark.parametrize("scale", ["stds", "cov"])
 def test_invalid_nu_is_rejected(scale, bad):

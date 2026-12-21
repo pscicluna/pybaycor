@@ -28,11 +28,28 @@ def _cholesky(cov: NDArray[np.float64]) -> NDArray[np.float64]:
     The Cholesky factor is used where it exists. A matrix that is not numerically
     positive definite (a correlation very close to ±1) falls back to an
     eigendecomposition with the eigenvalues clipped at zero.
+
+    Raises
+    ------
+    ValueError
+        If ``cov`` is not symmetric, has a negative variance, or has an eigenvalue
+        that is negative beyond rounding error (``1e-8`` of the largest one), so
+        that it is not a covariance matrix.
     """
+    scale = float(np.abs(cov).max()) if cov.size else 0.0
+    if not np.allclose(cov, cov.T, rtol=1e-8, atol=1e-12 * scale):
+        raise ValueError("cov must be symmetric")
+    if (np.diagonal(cov) < 0).any():
+        raise ValueError("cov must not have a negative variance")
     try:
         return np.linalg.cholesky(cov)
     except np.linalg.LinAlgError:
         evals, evecs = np.linalg.eigh(0.5 * (cov + cov.T))
+        if evals.min() < -1e-8 * max(float(np.abs(evals).max()), 1e-300):
+            raise ValueError(
+                "cov must be positive semi-definite; its smallest eigenvalue is "
+                f"{float(evals.min())!r}"
+            ) from None
         return evecs * np.sqrt(np.clip(evals, 0.0, None))
 
 
@@ -83,7 +100,8 @@ def simulate_values(
     ValueError
         If not exactly one of ``stds`` and ``cov`` is given; if ``mu``, ``stds`` or
         ``cov`` has the wrong shape or a non-finite entry; if ``stds`` has a negative
-        entry; or if ``nu`` is not a finite positive number. The parameters are
+        entry; if ``cov`` is not symmetric and positive semi-definite (up to
+        rounding error); or if ``nu`` is not a finite positive number. The parameters are
         checked before any random number is drawn.
 
     Notes
@@ -134,7 +152,9 @@ def simulate_values(
             raise ValueError(f"cov must have shape ({k}, {k}); got {cov.shape}")
         if not np.isfinite(cov).all():
             raise ValueError("cov must be finite")
-        true = rng.normal(size=(n, k)) @ _cholesky(cov).T + mu
+        # Factorised before any draw, so that an invalid matrix leaves rng untouched.
+        chol = _cholesky(cov)
+        true = rng.normal(size=(n, k)) @ chol.T + mu
     if nu is not None:
         # A multivariate Student-t is a Normal whose deviation from the mean is scaled,
         # per point, by sqrt(nu / chi2_nu).
