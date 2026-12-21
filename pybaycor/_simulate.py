@@ -6,8 +6,12 @@ censoring pattern and missing pattern as an existing
 (typically one posterior draw). They use NumPy only, so they do not depend on how the
 likelihood is expressed in the PyMC model.
 
-The module is internal: :meth:`pybaycor.BayesianCorrelation.null_pvalue` is its
-user-facing consumer.
+The module is internal. Its user-facing consumers are
+:meth:`pybaycor.BayesianCorrelation.sample_posterior_predictive`, which simulates from
+the posterior of the full model and compares the simulated values of censored entries
+with their limits (:func:`apply_pattern`), and
+:meth:`pybaycor.BayesianCorrelation.null_pvalue`, which simulates under independence
+and keeps the censored entries of the real data as they are (:func:`simulate_data`).
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from .data import CorrelationData
 
-__all__ = ["simulate_data", "simulate_values"]
+__all__ = ["apply_pattern", "recorded_values", "simulate_data", "simulate_values"]
 
 
 def _cholesky(cov: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -61,6 +65,7 @@ def simulate_values(
     stds: ArrayLike | None = None,
     cov: ArrayLike | None = None,
     nu: float | None = None,
+    error_scale: ArrayLike | None = None,
 ) -> NDArray[np.float64]:
     """Draw a measured value for every entry of a data set, ignoring its censoring.
 
@@ -70,7 +75,9 @@ def simulate_values(
     ``x (+sigma_upper, -sigma_lower)`` puts the measurement below the true value with
     probability ``sigma_upper / (sigma_lower + sigma_upper)`` and scale
     ``data.sigma_upper``, and above it with scale ``data.sigma_lower``. This is a Normal
-    for symmetric uncertainties and no noise at all for exact entries.
+    for symmetric uncertainties and no noise at all for exact entries. With
+    ``error_scale`` the scales of variable ``j`` are multiplied by ``error_scale[j]``
+    first.
 
     Parameters
     ----------
@@ -88,12 +95,16 @@ def simulate_values(
         given), in data units.
     nu : float, optional
         Degrees of freedom of the multivariate Student-t. ``None`` means Normal.
+    error_scale : array_like of shape (n_dim,), optional
+        Per-variable multiplicative factors on the quoted uncertainties (the
+        ``error_scale`` parameter of the model). ``None`` uses the uncertainties as
+        quoted.
 
     Returns
     -------
     ndarray of shape (n_points, n_dim)
         Simulated measurements. Every entry has a finite value, including those that
-        are censored or missing in ``data``.
+        are censored or missing in ``data``; see :func:`apply_pattern`.
 
     Raises
     ------
@@ -101,8 +112,9 @@ def simulate_values(
         If not exactly one of ``stds`` and ``cov`` is given; if ``mu``, ``stds`` or
         ``cov`` has the wrong shape or a non-finite entry; if ``stds`` has a negative
         entry; if ``cov`` is not symmetric and positive semi-definite (up to
-        rounding error); or if ``nu`` is not a finite positive number. The parameters are
-        checked before any random number is drawn.
+        rounding error); if ``nu`` is not a finite positive number; or if
+        ``error_scale`` has the wrong shape or an entry that is not finite and
+        positive. The parameters are checked before any random number is drawn.
 
     Notes
     -----
@@ -132,11 +144,20 @@ def simulate_values(
     # set of NaN or inf without any error. mu and stds enter by plain arithmetic. For
     # a covariance matrix with NaN the Cholesky factorisation fails and the
     # eigendecomposition that _cholesky() falls back to returns NaN; an infinite
-    # variance passes the factorisation. rng.chisquare(nan) returns NaN.
+    # variance passes the factorisation. rng.chisquare(nan) returns NaN. A negative
+    # error-scale factor would flip the sides of the measurement noise.
     if not np.isfinite(mu).all():
         raise ValueError("mu must be finite")
     if nu is not None and not (np.ndim(nu) == 0 and np.isfinite(nu) and nu > 0):
         raise ValueError(f"nu must be a finite positive number; got {nu!r}")
+    s_lo, s_hi = data.sigma_lower, data.sigma_upper
+    if error_scale is not None:
+        factor = np.asarray(error_scale, dtype=float)
+        if factor.shape != (k,):
+            raise ValueError(f"error_scale must have shape ({k},); got {factor.shape}")
+        if not (np.isfinite(factor) & (factor > 0)).all():
+            raise ValueError("error_scale must be finite and positive")
+        s_lo, s_hi = s_lo * factor, s_hi * factor
     if stds is not None:
         stds = np.asarray(stds, dtype=float)
         if stds.shape != (k,):
@@ -163,11 +184,121 @@ def simulate_values(
     # Two-piece Normal measurement noise (reduces to Normal for symmetric errors).
     # As in the model, the measurement scatters below the true value with the
     # scale sigma_upper and above it with sigma_lower.
-    below = rng.uniform(size=(n, k)) < data.sigma_upper / np.maximum(
-        data.sigma_lower + data.sigma_upper, 1e-300
-    )
+    below = rng.uniform(size=(n, k)) < s_hi / np.maximum(s_lo + s_hi, 1e-300)
     noise = np.abs(rng.normal(size=(n, k)))
-    return true + np.where(below, -noise * data.sigma_upper, noise * data.sigma_lower)
+    return true + np.where(below, -noise * s_hi, noise * s_lo)
+
+
+def recorded_values(data: CorrelationData) -> NDArray[np.float64]:
+    """Return the values of ``data`` as a posterior predictive check records them.
+
+    A measured entry has its value and a missing entry is ``NaN``. A censored entry is
+    recorded by one number, the same in the input and in a replicated data set:
+
+    * an upper limit by its limit ``data.upper`` and a lower limit by its limit
+      ``data.lower``. This is not always the stored value ``data.values``: an entry
+      given as the value 5 with an explicit ``upper=3`` stores 5 and is recorded as 3;
+    * an interval-censored entry by the midpoint of its two bounds, whatever value the
+      input stores for it (its upper bound when no value was given, its lower bound for
+      a lower limit given with an explicit ``upper=``, or any value given with it).
+      :func:`~pybaycor.plotting.plot_data` places such entries at the same point.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from pybaycor import CorrelationData
+    >>> from pybaycor._simulate import recorded_values
+    >>> values = np.array([[0.0, 5.0], [1.0, 0.1], [2.0, np.nan], [3.0, 1.0]])
+    >>> lower = [[np.nan, np.nan], [np.nan, -0.5], [np.nan, -0.7], [np.nan, np.nan]]
+    >>> upper = [[np.nan, 3.0], [np.nan, 0.5], [np.nan, 0.5], [np.nan, np.nan]]
+    >>> cd = CorrelationData(values, lower=lower, upper=upper)
+    >>> recorded_values(cd)[:, 1]
+    array([ 3. ,  0. , -0.1,  1. ])
+    """
+    out = data.values.copy()
+    up, lo, iv = data.is_upper_limit, data.is_lower_limit, data.is_interval
+    out[up] = data.upper[up]
+    out[lo] = data.lower[lo]
+    out[iv] = 0.5 * (data.lower[iv] + data.upper[iv])
+    return out
+
+
+def apply_pattern(
+    data: CorrelationData, sim: ArrayLike, *, recensor: bool = True, return_kind: bool = False
+) -> (
+    tuple[NDArray[np.float64], NDArray[np.bool_]]
+    | tuple[NDArray[np.float64], NDArray[np.bool_], NDArray[np.int8]]
+):
+    """Give simulated measurements the censoring and missing pattern of ``data``.
+
+    An entry that is censored in ``data`` has known limits, so its simulated
+    measurement is compared with them. If it falls inside the censoring interval
+    (below an upper limit, above a lower limit, between the two bounds of an interval)
+    it would again have been reported as censored, and it is recorded as
+    :func:`recorded_values` records the censored entries of ``data``: an upper or a
+    lower limit by its limit, an interval by the midpoint of its bounds. Otherwise it
+    would have been reported as a measurement and keeps its simulated value. Entries
+    that are observed in ``data`` have no known limit and always keep their simulated
+    value. Missing entries become ``NaN``.
+
+    Parameters
+    ----------
+    data : CorrelationData
+        The data set whose pattern is applied.
+    sim : array_like of shape (n_points, n_dim)
+        Simulated measurements, e.g. from :func:`simulate_values`.
+    recensor : bool, default True
+        Compare the entries that are censored in ``data`` with their limits. With
+        ``False`` they keep their simulated values and only the missing pattern is
+        applied.
+    return_kind : bool, default False
+        Also return the kind of censoring of every entry.
+
+    Returns
+    -------
+    values : ndarray of shape (n_points, n_dim)
+        The simulated data set.
+    censored : ndarray of bool, shape (n_points, n_dim)
+        Which entries of ``values`` are censored (all ``False`` without ``recensor``).
+    kind : ndarray of int8, shape (n_points, n_dim)
+        Only with ``return_kind``: the kind of censoring of each entry, in the codes of
+        :attr:`CorrelationData.censoring <pybaycor.data.CorrelationData>` (0 not
+        censored, -1 upper limit, 1 lower limit, 2 interval). A censored entry of the
+        simulated data set has the kind it has in ``data``.
+
+    Examples
+    --------
+    The second variable has an upper limit of 1.0 in its last two entries. A simulated
+    0.4 is below the limit and is recorded as the limit; a simulated 1.7 is a detection:
+
+    >>> import numpy as np
+    >>> from pybaycor import CorrelationData
+    >>> from pybaycor._simulate import apply_pattern
+    >>> values = np.array([[0.0, 0.5], [1.0, np.nan], [2.0, 1.0], [3.0, 1.0]])
+    >>> censoring = [[0, 0], [0, 0], [0, -1], [0, -1]]
+    >>> cd = CorrelationData(values, censoring=censoring)
+    >>> sim = np.array([[0.1, 0.6], [1.1, 0.9], [2.1, 0.4], [3.1, 1.7]])
+    >>> rep, censored = apply_pattern(cd, sim)
+    >>> rep
+    array([[0.1, 0.6],
+           [1.1, nan],
+           [2.1, 1. ],
+           [3.1, 1.7]])
+    >>> censored[:, 1]
+    array([False, False,  True, False])
+    """
+    sim = np.asarray(sim, dtype=float)
+    if sim.shape != data.shape:
+        raise ValueError(f"sim must have shape {data.shape}; got {sim.shape}")
+    if recensor:
+        censored = data.is_censored & (sim > data.lower) & (sim < data.upper)
+        sim = np.where(censored, recorded_values(data), sim)
+    else:
+        censored = np.zeros(data.shape, dtype=bool)
+    values = np.where(data.is_missing, np.nan, sim)
+    if return_kind:
+        return values, censored, np.where(censored, data.censoring, 0).astype(np.int8)
+    return values, censored
 
 
 def simulate_data(
@@ -231,7 +362,11 @@ def simulate_data(
     with warnings.catch_warnings():
         # The real data already raised the warnings about its missing pattern; do not
         # repeat them for every simulated data set.
-        for pattern in (".*weakly identified", ".*every variable missing"):
+        for pattern in (
+            ".*weakly identified",
+            ".*every variable missing",
+            ".*outside its bounds",
+        ):
             warnings.filterwarnings("ignore", message=pattern, category=UserWarning)
         return CorrelationData(
             sim,

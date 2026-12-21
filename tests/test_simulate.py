@@ -13,7 +13,12 @@ import xarray as xr
 
 import pybaycor.correlation as correlation_module
 from pybaycor import BayesianCorrelation, CorrelationData
-from pybaycor._simulate import simulate_data, simulate_values
+from pybaycor._simulate import (
+    apply_pattern,
+    recorded_values,
+    simulate_data,
+    simulate_values,
+)
 
 
 def mixed_data(n: int = 40, seed: int = 0) -> CorrelationData:
@@ -31,6 +36,7 @@ def mixed_data(n: int = 40, seed: int = 0) -> CorrelationData:
     lower = np.full((n, 3), np.nan)
     upper = np.full((n, 3), np.nan)
     lower[20, 1], upper[20, 1] = -0.5, 0.5  # interval
+    values[20, 1] = 0.1  # a value inside it (set after the draws above)
     return CorrelationData(
         values, sigma_lower=s_lo, sigma_upper=s_hi, censoring=censoring, lower=lower, upper=upper
     )
@@ -157,6 +163,7 @@ def test_singular_covariance_is_handled():
         ({"stds": np.ones(3), "cov": np.eye(3)}, "exactly one"),
         ({"stds": np.ones(2)}, "stds must have shape"),
         ({"cov": np.eye(2)}, "cov must have shape"),
+        ({"stds": np.ones(3), "error_scale": np.ones(2)}, "error_scale must have shape"),
     ],
 )
 def test_invalid_scale_arguments(kwargs, match):
@@ -363,3 +370,144 @@ def test_null_pvalue_simulates_from_the_null_posterior(monkeypatch, robust):
     assert all(t is refitted for t in statistics_of[1:])
     np.testing.assert_array_equal(stats, 0.5)
     assert pvalue == 1.0
+
+
+def test_error_scale_multiplies_the_noise():
+    n = 40_000
+    d = CorrelationData(np.zeros((n, 2)), sigma=[0.5, 0.5])
+    kwargs = {"stds": [1e-9, 1e-9]}
+    plain = simulate_values(d, np.zeros(2), np.random.default_rng(11), **kwargs)
+    scaled = simulate_values(
+        d, np.zeros(2), np.random.default_rng(11), error_scale=[3.0, 1.0], **kwargs
+    )
+    np.testing.assert_allclose(scaled[:, 0], 3.0 * plain[:, 0], atol=1e-7)
+    np.testing.assert_allclose(scaled[:, 1], plain[:, 1], atol=1e-7)
+    assert np.std(scaled[:, 0]) == pytest.approx(1.5, rel=0.03)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, 0.0, -1.0])
+def test_invalid_error_scale_is_rejected(bad):
+    # A negative factor would flip the sides of the noise, and NaN would spread to
+    # every uncertain entry. The check comes before any random number is drawn.
+    d = mixed_data()
+    factor = np.ones(3)
+    factor[1] = bad
+    rng = np.random.default_rng(0)
+    with pytest.raises(ValueError, match="error_scale must be finite and positive"):
+        simulate_values(d, np.zeros(3), rng, stds=np.ones(3), error_scale=factor)
+    with pytest.raises(ValueError, match="error_scale must have shape"):
+        simulate_values(d, np.zeros(3), rng, stds=np.ones(3), error_scale=np.ones(2))
+    assert rng.integers(2**31) == np.random.default_rng(0).integers(2**31)
+
+
+def test_apply_pattern_recensors_against_the_limits():
+    d = mixed_data()
+    sim = simulate_values(d, np.zeros(3), np.random.default_rng(13), stds=np.ones(3))
+    # Put known values on the censored entries: column 0 has upper limits in rows 0-3,
+    # column 2 lower limits in rows 4-6, and entry (20, 1) the interval (-0.5, 0.5).
+    sim[:4, 0] = d.upper[:4, 0] + np.array([-1.0, 1.0, -0.1, 0.1])
+    sim[4:7, 2] = d.lower[4:7, 2] + np.array([1.0, -1.0, 0.1])
+    sim[20, 1] = 0.2
+    values, censored = apply_pattern(d, sim)
+    np.testing.assert_array_equal(censored[:4, 0], [True, False, True, False])
+    np.testing.assert_array_equal(censored[4:7, 2], [True, False, True])
+    assert censored[20, 1]
+    assert censored.sum() == 5
+    np.testing.assert_array_equal(values[censored], recorded_values(d)[censored])
+    np.testing.assert_array_equal(np.isnan(values), d.is_missing)
+    untouched = ~censored & ~d.is_missing
+    np.testing.assert_array_equal(values[untouched], sim[untouched])
+
+    sim[20, 1] = 0.7  # outside the interval: a measurement
+    values, censored = apply_pattern(d, sim)
+    assert not censored[20, 1] and values[20, 1] == 0.7
+
+
+def test_recensored_entries_record_the_limit_not_the_stored_value():
+    values = np.zeros((6, 2))
+    lower = np.full((6, 2), np.nan)
+    upper = np.full((6, 2), np.nan)
+    values[0, 1], upper[0, 1] = 5.0, 3.0  # upper limit 3 stored with the value 5
+    values[1, 1], lower[1, 1] = 1.0, 2.0  # lower limit 2 stored with the value 1
+    values[2, 1], lower[2, 1], upper[2, 1] = 0.1, -0.5, 0.5  # interval with a value
+    values[3, 1], lower[3, 1], upper[3, 1] = np.nan, -0.5, 0.5  # interval without
+    censoring = np.zeros((6, 2), dtype=int)
+    values[4, 1], censoring[4, 1] = 1.5, -1  # flagged upper limit: the value is the limit
+    d = CorrelationData(values, lower=lower, upper=upper, censoring=censoring)
+    np.testing.assert_array_equal(d.values[:2, 1], [5.0, 1.0])
+    recorded = recorded_values(d)
+    # The two intervals (-0.5, 0.5) are recorded by their midpoint, whether a value
+    # was given with them (0.1) or not (stored as the upper bound 0.5).
+    np.testing.assert_array_equal(d.values[2:4, 1], [0.1, 0.5])
+    np.testing.assert_array_equal(recorded[:, 1], [3.0, 2.0, 0.0, 0.0, 1.5, 0.0])
+    np.testing.assert_array_equal(recorded[:, 0], d.values[:, 0])
+    assert recorded is not d.values and d.values[0, 1] == 5.0  # the data are not modified
+    # Simulated measurements inside every censoring interval...
+    sim = np.zeros((6, 2))
+    sim[:5, 1] = [2.0, 4.0, 0.3, -0.2, 0.0]
+    rep, censored = apply_pattern(d, sim)
+    np.testing.assert_array_equal(censored[:, 1], [True, True, True, True, True, False])
+    np.testing.assert_array_equal(rep[:, 1], recorded[:, 1])
+    rep_k, censored_k, kind = apply_pattern(d, sim, return_kind=True)
+    np.testing.assert_array_equal(rep_k, rep)
+    np.testing.assert_array_equal(censored_k, censored)
+    assert kind.dtype == np.int8
+    np.testing.assert_array_equal(kind[:, 1], [-1, 1, 2, 2, -1, 0])
+    np.testing.assert_array_equal(kind[:, 0], 0)
+    # ...and outside: between the limit 3 and the stored 5 is a detection.
+    sim[:5, 1] = [4.0, 1.5, 0.7, -0.9, 1.6]
+    rep, censored, kind = apply_pattern(d, sim, return_kind=True)
+    assert not censored.any() and not kind.any()
+    np.testing.assert_array_equal(rep, sim)
+    _, _, kind = apply_pattern(d, np.zeros((6, 2)), recensor=False, return_kind=True)
+    assert not kind.any()
+
+
+@pytest.mark.parametrize(
+    ("value", "flag", "lower", "upper", "stored"),
+    [
+        (np.nan, 0, 1.0, 3.0, 3.0),  # no value: the upper bound is stored
+        (1.0, 1, np.nan, 3.0, 1.0),  # a lower limit with upper=: the lower bound
+        (2.5, 0, 1.0, 3.0, 2.5),  # a value inside the bounds
+        (5.0, 0, 1.0, 3.0, 5.0),  # a value outside them (accepted with a warning)
+    ],
+)
+def test_an_interval_is_recorded_by_its_midpoint(value, flag, lower, upper, stored):
+    """However the interval (1, 3) is entered, it is recorded where plot_data puts it."""
+    values = np.zeros((4, 2))
+    values[0, 1] = value
+    censoring = np.zeros((4, 2), dtype=int)
+    censoring[0, 1] = flag
+    lo = np.full((4, 2), np.nan)
+    hi = np.full((4, 2), np.nan)
+    lo[0, 1], hi[0, 1] = lower, upper
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*outside its bounds")
+        d = CorrelationData(values, censoring=censoring, lower=lo, upper=hi)
+    assert d.is_interval[0, 1] and (d.lower[0, 1], d.upper[0, 1]) == (1.0, 3.0)
+    assert d.values[0, 1] == stored
+    assert recorded_values(d)[0, 1] == 2.0
+    sim = np.full((4, 2), 1.2)
+    rep, censored = apply_pattern(d, sim)
+    assert censored[0, 1] and rep[0, 1] == 2.0
+    # A data set simulated for null_pvalue() keeps the stored value and does not
+    # repeat the warning about it.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        again = simulate_data(d, np.zeros(2), np.random.default_rng(0), stds=np.ones(2))
+    assert again.values[0, 1] == stored and again.is_interval[0, 1]
+
+
+def test_apply_pattern_without_recensoring():
+    d = mixed_data()
+    sim = simulate_values(d, np.zeros(3), np.random.default_rng(13), stds=np.ones(3))
+    values, censored = apply_pattern(d, sim, recensor=False)
+    assert not censored.any()
+    np.testing.assert_array_equal(np.isnan(values), d.is_missing)
+    np.testing.assert_array_equal(values[~d.is_missing], sim[~d.is_missing])
+
+
+def test_apply_pattern_checks_the_shape():
+    d = mixed_data()
+    with pytest.raises(ValueError, match="sim must have shape"):
+        apply_pattern(d, np.zeros((3, 3)))
