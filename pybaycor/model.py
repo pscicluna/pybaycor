@@ -126,7 +126,8 @@ _NORMAL_CODE, _ROBUST_CODE = 1, 2
 #: mark; it is read like ``"not_imputed"``.
 IMPUTATION_ATTR = "integrated_out_values"
 _DRAW, _MEAN = "conditional_draw", "conditional_mean"
-_NOT_IMPUTED, _FAILED = "not_imputed", "failed"
+_NOT_IMPUTED = "not_imputed"
+_FAILED = "failed"
 
 # The errors that count as a numerical failure of the conditional draws: they are
 # reported as a warning and leave the fit intact. Anything else is a programming error
