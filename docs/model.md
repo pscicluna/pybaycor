@@ -268,10 +268,14 @@ In practice:
   ArviZ's bulk and tail values), so autocorrelated chains give a weaker bound. More
   draws raise it roughly in proportion.
 
-  **The extrapolated value.** `bayes_factor(details=True).extrapolated` continues the
-  distribution of $z$ beyond its draws with a Normal tail, fitted to two quantiles on
-  the side facing zero and blended with the kernel estimate where a few draws exist.
-  It is an order of magnitude at best, and is not shown in the table for that reason:
+  **The extrapolated value.** The column `bf10_extrapolated` of
+  `correlation_summary()`, and `bayes_factor(details=True).extrapolated`, give a
+  point value for every pair. Where `bf10` is an estimate it is the same number.
+  Where `bf10` is a lower bound it continues the distribution of $z$ beyond its
+  draws with a Normal tail, fitted to two quantiles on the side facing zero and
+  blended with the kernel estimate where a few draws exist. The bound is the number
+  to quote; the extrapolated value is for putting strong correlations in order. It
+  is an order of magnitude at best:
   * for $z$ that really is Normal it is unbiased, with a scatter of 0.2 dex at four
     standard deviations and 0.5 dex at six;
   * **for posteriors of a correlation it overstates the evidence**, because their

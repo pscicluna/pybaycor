@@ -454,7 +454,10 @@ class BayesianCorrelation:
         the density estimator of pybaycor 0.3 for the Bayes factor. Where the column
         ``bf10_is_lower_bound`` is true, ``bf10`` is a lower bound: the draws do not
         reach the null value, so they show that the Bayes factor is at least that
-        large, not how large it is.
+        large, not how large it is. ``bf10_extrapolated`` is a point value for ranking
+        pairs: equal to ``bf10`` in rows that are not flagged, and an
+        order-of-magnitude extrapolation that overstates the evidence in rows that
+        are. Quote ``bf10``.
         """
         idata = self._require_fit()
         kwargs.setdefault("eta", float(self.info.priors["eta"]))

@@ -66,7 +66,7 @@ error pointing to `numpyro` and `nutpie`.
 
 ```python
 bc.summarise()  # ArviZ summary of the population parameters
-bc.correlation_summary()  # per pair: mean, median, sd, interval, P(rho>0), BF10 and its flag
+bc.correlation_summary()  # per pair: mean, median, sd, interval, P(rho>0), BF10 (three columns)
 bc.correlation(0, 1)  # posterior samples of one coefficient
 bc.correlation_summary(rope=0.1)  # adds P(|rho| > 0.1), the threshold being your choice
 bc.prob_outside_rope(0, 1, rope=0.1)  # the same probability for one pair
@@ -88,9 +88,18 @@ posterior draws lie near zero to estimate the density there, which is the case f
 any strongly detected correlation, `bf10` is a **lower bound** and the column
 `bf10_is_lower_bound` is `True`: read "at least this". The bound is limited by the
 number of draws (a few tens to a few hundred for 4000), so it does not rank strong
-correlations. `bc.bayes_factor(0, 1, details=True).extrapolated` gives an
-order-of-magnitude extrapolation, which overstates the evidence for real posteriors;
-see [the model page](model.md). `bc.bayes_factor(0, 1, method="kde")` and
+correlations.
+
+The column `bf10_extrapolated` is there for ranking. In a row that is not flagged it
+equals `bf10`. In a flagged row it continues the posterior beyond its draws with a
+Normal tail on the Fisher scale: an order-of-magnitude figure that overstates the
+evidence for realistic posteriors, by about a factor of 2 with zero four standard
+deviations from the posterior, 5 to 10 at six, two orders of magnitude at seven and
+more beyond. It is `nan` in a flagged row where nothing can be extrapolated (fewer
+than 400 draws or a second mode beyond zero, and no draw near zero). **Quote `bf10`
+as "at least"; use `bf10_extrapolated` to order strong correlations.**
+`bc.bayes_factor(0, 1, details=True)` returns the same three values for one pair; see
+[the model page](model.md). `bc.bayes_factor(0, 1, method="kde")` and
 `bc.correlation_summary(bf_method="kde")` give the estimator of earlier versions.
 
 `correlation_summary()` has one row per pair, indexed by `"name_i~name_j"`. Its

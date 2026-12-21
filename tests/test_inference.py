@@ -482,9 +482,11 @@ def test_significance_measures_on_a_strong_correlation(exact_fit):
     assert df.loc["a~b", "prob_outside_rope"] == exact_fit.prob_outside_rope(rope=0.3)
     assert df.loc["a~b", "bf10"] == pytest.approx(fisher)
     assert df.loc["a~b", "bf10_is_lower_bound"]
+    assert df.loc["a~b", "bf10_extrapolated"] == pytest.approx(res.extrapolated)
     old_df = exact_fit.correlation_summary(bf_method="kde")
     assert old_df.loc["a~b", "bf10"] == pytest.approx(old)
     assert not old_df.loc["a~b", "bf10_is_lower_bound"]
+    assert old_df.loc["a~b", "bf10_extrapolated"] == pytest.approx(old)
 
 
 @slow

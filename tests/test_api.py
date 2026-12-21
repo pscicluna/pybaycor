@@ -366,6 +366,7 @@ class TestMapFit:
         assert df.loc["a~b", "mean"] == pytest.approx(map_observed.correlation()[0])
         assert np.isnan(df.loc["a~b", "bf10"])  # degenerate single draw
         assert not df.loc["a~b", "bf10_is_lower_bound"]
+        assert np.isnan(df.loc["a~b", "bf10_extrapolated"])
         df2 = map_observed.correlation_summary(names=["u", "v"], ci_kind="eti", ci_prob=0.94)
         assert list(df2.index) == ["u~v"]
         assert "eti_3%" in df2.columns

@@ -692,6 +692,7 @@ class TestCorrelationSummary:
             "prob_positive",
             "bf10",
             "bf10_is_lower_bound",
+            "bf10_extrapolated",
         }
         assert expected_cols == set(df.columns)
         assert df.loc["a~c", ["i", "j"]].tolist() == [0, 2]
@@ -780,7 +781,7 @@ class TestSummaryMeasures:
         df = correlation_summary(idata, rope=0.3)
         cols = list(df.columns)
         assert cols.index("prob_outside_rope") == cols.index("prob_positive") + 1
-        assert cols[-2:] == ["bf10", "bf10_is_lower_bound"]
+        assert cols[-3:] == ["bf10", "bf10_is_lower_bound", "bf10_extrapolated"]
         for pair, (i, j) in {"a~b": (0, 1), "a~c": (0, 2), "b~c": (1, 2)}.items():
             s = correlation_samples(idata, i, j)
             assert df.loc[pair, "prob_outside_rope"] == np.mean(np.abs(s) > 0.3)
@@ -807,7 +808,7 @@ class TestSummaryMeasures:
             bayes_factor(s, eta=2.0, n_dim=3, method="kde")
         )
         assert default.loc["a~b", "bf10"] != old.loc["a~b", "bf10"]
-        shared = ["bf10", "bf10_is_lower_bound"]
+        shared = ["bf10", "bf10_is_lower_bound", "bf10_extrapolated"]
         pd.testing.assert_frame_equal(default.drop(columns=shared), old.drop(columns=shared))
         with pytest.raises(ValueError, match="method must be"):
             correlation_summary(idata, bf_method="bogus")
@@ -824,6 +825,64 @@ class TestSummaryMeasures:
         old = correlation_summary(idata, bf_method="kde")
         assert not old["bf10_is_lower_bound"].any()
         assert old.loc["a~b", "bf10"] > 1e6
+
+    def test_extrapolated_column(self, idata):
+        # Three variables: a~b and a~c are far from zero (flagged), b~c straddles it.
+        df = correlation_summary(idata)
+        assert list(df.columns)[-3:] == ["bf10", "bf10_is_lower_bound", "bf10_extrapolated"]
+        assert df["bf10_extrapolated"].dtype == float
+        flagged = df["bf10_is_lower_bound"]
+        assert flagged["a~b"] and not flagged["b~c"]
+        # Not flagged: the same value as bf10, nothing is extrapolated.
+        assert (df.loc[~flagged, "bf10_extrapolated"] == df.loc[~flagged, "bf10"]).all()
+        # Flagged: never below the bound, and each row matches bayes_factor(details=True).
+        given = flagged & df["bf10_extrapolated"].notna()
+        assert (df.loc[given, "bf10_extrapolated"] >= df.loc[given, "bf10"]).all()
+        da = idata["posterior"]["chol_corr"]
+        for pair, row in df.iterrows():
+            i, j = int(row["i"]), int(row["j"])
+            ess = min(
+                float(az.ess(da.isel(feature=i, feature2=j), method=m)) for m in ("bulk", "tail")
+            )
+            res = bayes_factor(
+                correlation_samples(idata, i, j), eta=2.0, n_dim=3, ess=ess, details=True
+            )
+            assert row["bf10"] == pytest.approx(res.bf10), pair
+            assert row["bf10_extrapolated"] == pytest.approx(res.extrapolated, nan_ok=True), pair
+        # The kernel estimate on rho extrapolates nothing: the column repeats bf10.
+        old = correlation_summary(idata, bf_method="kde")
+        assert (old["bf10_extrapolated"] == old["bf10"]).all()
+
+    def test_extrapolated_column_ranks_strong_correlations(self, rng):
+        # Three pairs at 5, 7 and 9 standard deviations from zero, 4000 draws. The
+        # bounds are all of the same order; the extrapolated values are in order and
+        # orders of magnitude apart.
+        corr = np.zeros((4, 1000, 3, 3))
+        for (i, j), centre in {(0, 1): 0.5, (0, 2): 0.7, (1, 2): 0.9}.items():
+            corr[:, :, i, j] = corr[:, :, j, i] = np.tanh(rng.normal(centre, 0.1, (4, 1000)))
+        post = xr.Dataset(
+            {"chol_corr": (("chain", "draw", "feature", "feature2"), corr)},
+            coords={"feature": list("abc"), "feature2": list("abc")},
+        )
+        df = correlation_summary(post)
+        assert df["bf10_is_lower_bound"].all()
+        assert df["bf10"].max() < 10 * df["bf10"].min()
+        extra = df["bf10_extrapolated"]
+        assert 1e3 < extra["a~b"] < 1e2 * extra["a~b"] < extra["a~c"]
+        assert 1e2 * extra["a~c"] < extra["b~c"] and np.isfinite(extra["b~c"])
+
+    def test_extrapolated_column_is_nan_where_nothing_can_be_extrapolated(self, rng):
+        # A minor mode beyond zero and no draw near it: flagged, with no point value.
+        z = np.where(rng.random((4, 1000)) < 0.05, -0.8, 0.8) + rng.normal(0, 0.1, (4, 1000))
+        corr = np.zeros((4, 1000, 2, 2))
+        corr[:, :, 0, 1] = corr[:, :, 1, 0] = np.tanh(z)
+        post = xr.Dataset(
+            {"chol_corr": (("chain", "draw", "feature", "feature2"), corr)},
+            coords={"feature": list("ab"), "feature2": list("ab")},
+        )
+        df = correlation_summary(post)
+        assert df.loc["a~b", "bf10_is_lower_bound"]
+        assert np.isfinite(df.loc["a~b", "bf10"]) and np.isnan(df.loc["a~b", "bf10_extrapolated"])
 
     def test_bayes_factor_uses_the_effective_sample_size(self, idata):
         # The table passes the effective sample size of each coefficient (the smaller

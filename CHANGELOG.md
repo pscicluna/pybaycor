@@ -22,6 +22,12 @@ All notable changes to pybaycor are documented here. The format follows
     dominated by noise, often `inf`; the new ones are finite and limited by the number
     of draws, to a few tens or hundreds for 4000 draws. Every strongly detected
     correlation is in this case.
+  - The new column `bf10_extrapolated` of `correlation_summary()` is a point value
+    for ranking pairs: equal to `bf10` where that is an estimate, an extrapolation
+    with a Normal tail on the Fisher scale where it is a bound, and `nan` where
+    nothing can be extrapolated. It overstates the evidence for realistic posteriors
+    (by about a factor of 2 at four standard deviations, 5 to 10 at six, two orders
+    of magnitude at seven and more beyond). Quote `bf10`.
   - `bayes_factor(..., details=True)` returns the value, the flag, an extrapolated
     value (a Normal tail on the Fisher scale) and the number of draws around the null
     value. The extrapolated value is an order of magnitude at best and overstates the

@@ -535,7 +535,8 @@ def correlation_summary(
         ``sd``, the interval bounds, ``prob_positive`` (``P(rho > ref_val)``; a value
         near 0 or 1 means the sign is well determined), ``prob_outside_rope`` if
         ``rope`` is given, ``bf10`` (Savage-Dickey Bayes factor for ``rho != ref_val``),
-        ``bf10_is_lower_bound`` and the raw indices ``i``, ``j``.
+        ``bf10_is_lower_bound``, ``bf10_extrapolated`` and the raw indices ``i``,
+        ``j``.
 
         Where ``bf10_is_lower_bound`` is true, too few draws lie around ``ref_val`` to
         estimate the posterior density there, and ``bf10`` is a lower bound on the
@@ -545,6 +546,18 @@ def correlation_summary(
         ``bf_method="fisher"`` the number of draws is the effective sample size (the
         smaller of ArviZ's bulk and tail values) when the posterior has chains.
         ``bf_method="kde"`` never marks a bound.
+
+        ``bf10_extrapolated`` is a point value for every row, for ranking pairs. In a
+        row that is not flagged it equals ``bf10``, and nothing is extrapolated. In a
+        flagged row it continues the posterior of ``atanh(rho)`` beyond its draws with
+        a Normal tail. That is an order-of-magnitude figure which overstates the
+        evidence for realistic posteriors: by about a factor of 2 with ``ref_val``
+        four standard deviations from the posterior, 5 to 10 at six, two orders of
+        magnitude at seven and more beyond. Quote ``bf10``, as "at least"; use
+        ``bf10_extrapolated`` to order strong correlations. It is never below
+        ``bf10``, and is ``nan`` in a flagged row for which nothing can be
+        extrapolated: no draw lies near ``ref_val`` and no Normal tail can be fitted
+        (fewer than 400 draws, or a second mode beyond ``ref_val``).
 
     Examples
     --------
@@ -563,7 +576,7 @@ def correlation_summary(
     >>> tab = correlation_summary(post, ci_prob=0.9, ci_kind="eti")
     >>> list(tab.columns)  # doctest: +NORMALIZE_WHITESPACE
     ['i', 'j', 'mean', 'median', 'sd', 'eti_5%', 'eti_95%', 'prob_positive', 'bf10',
-     'bf10_is_lower_bound']
+     'bf10_is_lower_bound', 'bf10_extrapolated']
     >>> round(float(tab.loc["x~y", "mean"]), 1), float(tab.loc["x~y", "prob_positive"])
     (0.6, 1.0)
 
@@ -571,6 +584,11 @@ def correlation_summary(
 
     >>> bool(tab.loc["x~y", "bf10_is_lower_bound"]), bool(tab.loc["x~y", "bf10"] > 10)
     (True, True)
+
+    The extrapolated value is the order of magnitude, and errs upwards:
+
+    >>> bool(tab.loc["x~y", "bf10_extrapolated"] > 1e4)
+    True
 
     The probability that the correlation is larger in size than 0.5:
 
@@ -633,5 +651,6 @@ def correlation_summary(
         )
         row["bf10"] = bf.bf10
         row["bf10_is_lower_bound"] = bf.is_lower_bound
+        row["bf10_extrapolated"] = float(bf.extrapolated)
         rows.append(row)
     return pd.DataFrame(rows).set_index("pair")
