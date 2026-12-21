@@ -65,7 +65,7 @@ All notable changes to pybaycor are documented here. The format follows
   posterior, and `ModelInfo.marginalise_missing` / `ModelInfo.n_marginalised`.
 - `fit_model(..., impute=False)` skips the draws of the integrated-out values.
 
-## [0.3.2] - unreleased
+## [0.3.2] - 2026-12-20
 
 ### Fixed
 
