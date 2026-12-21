@@ -204,6 +204,11 @@ No change to the model or to the results of default fits.
   classical z-score), needs a second fit and a pointwise likelihood that PyMC cannot
   provide for most pybaycor models, so it is considered as a predictive check only,
   after the batched term.
+* **Bayes factor from the learned harmonic mean estimator**
+  ([#47](https://github.com/pscicluna/pybaycor/issues/47)): an optional cross-check
+  of the Bayes factor from the evidences of the correlated and independent fits,
+  using the `harmonic` package. It suits models with few parameters, so it follows
+  the 0.5.0 work on the marginal likelihood.
 * **Censored entries without an uncertainty** ([#42](https://github.com/pscicluna/pybaycor/issues/42)): their limit is applied to the
   true value, not to the measurement. From 0.4.0 the data object warns; whether the
   model should do more is open.
