@@ -187,8 +187,12 @@ EDGES: tuple[tuple[str, str], ...] = (
 )
 
 #: Model variables that deliberately have no node: the data containers that
-#: ``build_model(mutable_values=True)`` creates so that null_pvalue() can swap data sets.
+#: ``build_model(mutable_values=True)`` creates so that null_pvalue() can swap data
+#: sets, and the mask of the missing entries that are integrated out, which is stored
+#: with the trace and enters no density.
+MASK = "integrated_out"
 NOT_SHOWN: tuple[str, ...] = (
+    MASK,
     "values_z",
     "fixed_values_z",
     "free_init_z",

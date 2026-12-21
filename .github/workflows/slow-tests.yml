@@ -2,7 +2,8 @@ name: Slow tests
 
 # The whole test suite: the MCMC recovery tests (pytest marker `slow`) and the tests of
 # the optional samplers, which the per-push CI job leaves out. It runs
-#   * on pull requests that change the package, the tests or the environments;
+#   * on pull requests that change the package, the tests or the environments, without
+#     the measurements of compilation time (pytest marker `timing`, several minutes);
 #   * weekly, to catch breakage from new releases of the dependencies. GitHub switches
 #     scheduled workflows off after 60 days without activity in the repository; a
 #     notice then appears in the Actions tab, where it can be switched on again;
@@ -30,7 +31,7 @@ jobs:
   slow:
     name: Full test suite (Linux; slow tests, JAX and nutpie back-ends)
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # a normal run takes about four minutes
+    timeout-minutes: 40  # about ten minutes on a pull request, twenty with the timing tests
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,4 +42,7 @@ jobs:
           cache: true
       # The `full` environment has the optional samplers, so the back-end tests that the
       # ordinary CI job skips run here too.
-      - run: pixi run -e full test-all
+      - if: github.event_name == 'pull_request'
+        run: pixi run -e full test-all -m "not timing"
+      - if: github.event_name != 'pull_request'
+        run: pixi run -e full test-all

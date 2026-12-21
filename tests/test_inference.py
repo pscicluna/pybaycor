@@ -24,9 +24,17 @@ from conftest import (
     make_gaussian_data_3d,
 )
 from pybaycor import BayesianCorrelation, CorrelationData, build_model, fit_model, impute_missing
-from pybaycor.model import IMPUTATION_ATTR, MARGINAL_PREFIX
+from pybaycor.model import (
+    IMPUTATION_ATTR,
+    INTEGRATED_OUT_MASK,
+    MARGINAL_PREFIX,
+    MAX_AUTO_PATTERNS,
+)
 
 slow = pytest.mark.slow
+# Measurements of compilation time: run by the weekly and the on-demand slow workflow,
+# not on pull requests (see .github/workflows/slow-tests.yml).
+timing = pytest.mark.timing
 
 NUTS = {"nuts_sampler": "pymc", "progressbar": False, "compute_convergence_checks": False}
 
@@ -178,29 +186,114 @@ def test_functional_path_draws_the_missing_values(missing_smoke_fit, missing_val
     miss = np.isnan(missing_values)
     assert np.all(vals.std(("chain", "draw")).to_numpy()[miss] > 0)
 
+    # The sampler stored the mask of the integrated-out entries with the trace.
+    stored = idata["constant_data"][INTEGRATED_OUT_MASK]
+    assert stored.dims == ("point", "feature")
+    np.testing.assert_array_equal(stored.to_numpy(), miss)
+
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
         fig = plot_data(data, idata, info)
-    assert not [w for w in record if "conditional means" in str(w.message)]
+    assert not [w for w in record if "no posterior draws" in str(w.message)]
     plt.close(fig)
 
-    # The same trace with the conditional means of the model graph in ``vals``, as
-    # pymc.sample would leave it: the plot draws the values itself and says so.
-    plain = idata["posterior"].to_dataset()
-    cond_mean, _ = _conditionals_2d(plain, missing_values)
-    means = np.where(miss, cond_mean, missing_values).reshape(vals.shape)
-    plain["vals"] = plain["vals"].copy(data=means).drop_attrs()
-    with pytest.warns(UserWarning, match="holds conditional means, not posterior draws"):
-        fig = plot_data(data, xr.DataTree.from_dict({"posterior": plain}), info)
+    # The same fit without the draws, which is how pymc.sample leaves the trace: the
+    # entries are NaN, and the plot draws the values itself and says so.
+    bare, _ = fit_model(model, random_seed=3, impute=False, **SMOKE_FIT_KWARGS)
+    assert IMPUTATION_ATTR not in bare["posterior"]["vals"].attrs
+    unfilled = bare["posterior"]["vals"].to_numpy().reshape(-1, *missing_values.shape)
+    assert np.isnan(unfilled[:, miss]).all() and np.isfinite(unfilled[:, ~miss]).all()
+    with pytest.warns(UserWarning, match="has no posterior draws of the 9 missing values"):
+        fig = plot_data(data, bare, info)
     plt.close(fig)
-    # impute_missing stores the draws, after which nothing warns.
-    raw = xr.DataTree.from_dict({"posterior": plain})
-    assert impute_missing(raw, data, info, random_seed=1) is raw
-    assert raw["posterior"]["vals"].attrs[IMPUTATION_ATTR] == "conditional_draw"
+    # impute_missing stores the draws, from the trace alone, after which nothing warns.
+    assert impute_missing(bare, random_seed=1) is bare
+    assert bare["posterior"]["vals"].attrs[IMPUTATION_ATTR] == "conditional_draw"
+    assert np.isfinite(bare["posterior"]["vals"].to_numpy()).all()
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
-        plt.close(plot_data(data, raw, info))
-    assert not [w for w in record if "conditional means" in str(w.message)]
+        plt.close(plot_data(data, bare, info))
+    assert not [w for w in record if "no posterior draws" in str(w.message)]
+
+
+def _check_self_describing(idata, values, tmp_path, seed):
+    """A trace sampled by PyMC itself has all that impute_missing needs, also from disk."""
+    miss = np.isnan(values)
+    stored = idata["constant_data"][INTEGRATED_OUT_MASK]
+    np.testing.assert_array_equal(stored.transpose("point", "feature").to_numpy(), miss)
+    vals = idata["posterior"]["vals"]
+    assert IMPUTATION_ATTR not in vals.attrs
+    flat = vals.transpose("chain", "draw", "point", "feature").to_numpy()
+    flat = flat.reshape(-1, *values.shape)
+    assert np.isnan(flat[:, miss]).all()
+    np.testing.assert_allclose(flat[:, ~miss], np.broadcast_to(values[~miss], flat[:, ~miss].shape))
+    # A trace written to disk and read back in another session: the two groups are
+    # all that is needed.
+    idata["posterior"].to_dataset().to_netcdf(tmp_path / "posterior.nc", engine="scipy")
+    idata["constant_data"].to_dataset().to_netcdf(tmp_path / "constant.nc", engine="scipy")
+    with (
+        xr.open_dataset(tmp_path / "posterior.nc", engine="scipy") as post,
+        xr.open_dataset(tmp_path / "constant.nc", engine="scipy") as constant,
+    ):
+        loaded = xr.DataTree.from_dict({"posterior": post.load(), "constant_data": constant.load()})
+    impute_missing(loaded, random_seed=seed)
+    impute_missing(idata, random_seed=seed)
+    filled = idata["posterior"]["vals"]
+    assert filled.attrs[IMPUTATION_ATTR] == "conditional_draw"
+    np.testing.assert_allclose(loaded["posterior"]["vals"].to_numpy(), filled.to_numpy())
+    flat = filled.transpose("chain", "draw", "point", "feature").to_numpy()
+    flat = flat.reshape(-1, *values.shape)
+    assert np.isfinite(flat).all() and np.all(flat[:, miss].std(axis=0) > 0)
+    return flat
+
+
+def test_trace_of_pymc_sample_is_self_describing(missing_values, tmp_path):
+    # A model from build_model sampled by calling PyMC directly, without fit_model:
+    # the trace says which entries were integrated out, they are NaN and not a
+    # plausible-looking number, and impute_missing fills them in from the trace alone.
+    import pymc as pm
+
+    model, info = build_model(CorrelationData(missing_values, names=MISSING_NAMES))
+    assert info.n_marginalised == 9
+    with model:
+        idata = pm.sample(random_seed=3, **SMOKE_FIT_KWARGS)
+    flat = _check_self_describing(idata, missing_values, tmp_path, seed=2)
+    cond_mean, cond_sd = _conditionals_2d(idata["posterior"], missing_values)
+    z = ((flat - cond_mean) / cond_sd)[:, np.isnan(missing_values)]
+    assert z.std() == pytest.approx(1.0, abs=0.12)
+    assert abs(z.mean()) < 0.15
+
+
+@slow
+@pytest.mark.parametrize(
+    "sampler",
+    [
+        pytest.param("nutpie", marks=pytest.mark.nutpie),
+        pytest.param("numpyro", marks=pytest.mark.jax),
+    ],
+)
+@pytest.mark.parametrize("robust", [False, True], ids=["normal", "robust"])
+def test_trace_of_other_samplers_is_self_describing(sampler, robust, tmp_path):
+    # The other NUTS implementations must store the constant data of the model too.
+    import pymc as pm
+
+    pytest.importorskip(sampler)
+    observed, _ = _small_missing("marginal")
+    observed = observed[np.r_[0:8, 9:40]]  # without the row that has nothing observed
+    model, info = build_model(CorrelationData(observed), robust=robust)
+    assert info.n_marginalised == 8
+    with model:
+        idata = pm.sample(
+            draws=200,
+            tune=200,
+            chains=2,
+            nuts_sampler=sampler,
+            random_seed=5,
+            progressbar=False,
+            compute_convergence_checks=False,
+        )
+    assert ("nu" in idata["posterior"]) is robust
+    _check_self_describing(idata, observed, tmp_path, seed=2)
 
 
 # --------------------------------------------------------------- (a) exact 2-D
@@ -754,7 +847,9 @@ _METHOD_KWARGS = {
 # particles: scipy rejects the covariance of the particles as singular when the
 # independent Metropolis-Hastings kernel builds its proposal ("When `allow_singular is
 # False`, the input matrix must be symmetric positive definite", from
-# pymc/smc/kernels.py, IMH.tune). It is not caused by the integrated-out rows. With the
+# pymc/smc/kernels.py, IMH.tune). It is not caused by the integrated-out rows, and is
+# https://github.com/pscicluna/pybaycor/issues/40; the documentation says that SMC is
+# not supported for the Normal model on such data. With the
 # Student-t model (robust=True) SMC runs on the same data, so only the Normal case is
 # marked. The test runs and must fail in this way (the seed is fixed): if SMC starts to
 # work here, the unexpected pass fails the suite and this mark has to go. The chains run
@@ -764,7 +859,7 @@ _SMC_MIXED_NORMAL_FAILS = pytest.mark.xfail(
     strict=True,
     raises=(ParallelSamplingError, np.linalg.LinAlgError),
     reason="pymc.sample_smc fails on the mixed data with the Normal model, with both "
-    "formulations (singular covariance of the particles in IMH.tune)",
+    "formulations (singular covariance of the particles in IMH.tune): issue #40",
 )
 
 
@@ -948,20 +1043,27 @@ def _scattered_missing():
     return values
 
 
+def _compile(model):
+    """Compile the log-density and its gradient; returns the function and the seconds."""
+    start = time.perf_counter()
+    fn = model.compile_fn([model.logp(), model.dlogp()])
+    fn(model.initial_point())  # the first call triggers the just-in-time compilation
+    return fn, time.perf_counter() - start
+
+
 @pytest.fixture(scope="module", params=[True, False], ids=["integrated-out", "sampled"])
 def scattered_model(request):
     """The compiled log-density and gradient of the 8-variable model (timed as set-up)."""
     values = _scattered_missing()
     model, info = build_model(CorrelationData(values), marginalise_missing=request.param)
-    start = time.perf_counter()
-    fn = model.compile_fn([model.logp(), model.dlogp()])
-    fn(model.initial_point())  # the first call triggers the just-in-time compilation
-    return model, info, fn, time.perf_counter() - start
+    fn, seconds = _compile(model)
+    return model, info, fn, seconds
 
 
 @slow
+@timing
 @pytest.mark.filterwarnings("ignore:.*distinct patterns:UserWarning")
-def test_many_missingness_patterns(scattered_model):
+def test_many_missingness_patterns(scattered_model, capsys):
     # The model has one observed variable per pattern, each with its own factorisation
     # of a sub-covariance, so its cost grows with the number of patterns. This keeps an
     # eye on it: the set-up time of this test is the compilation (including the first
@@ -971,6 +1073,7 @@ def test_many_missingness_patterns(scattered_model):
     values = _scattered_missing()
     n_patterns = len(np.unique(np.isnan(values), axis=0))
     assert n_patterns == 51 and np.isnan(values).sum() == 239
+    assert info.n_patterns == n_patterns - 1 > MAX_AUTO_PATTERNS  # the complete rows apart
     if info.marginalise_missing:
         assert info.case == "marginal" and info.n_marginalised == 239
         assert len(model.observed_RVs) == n_patterns
@@ -986,8 +1089,80 @@ def test_many_missingness_patterns(scattered_model):
         logp, grad = fn(trial)
         assert np.isfinite(logp) and np.isfinite(grad).all()
     eval_time = time.perf_counter() - start
+    with capsys.disabled():
+        print(
+            f"\n[compile-time] patterns={info.n_patterns} variables=8 "
+            f"integrated_out={info.marginalise_missing} compile={compile_time:.1f}s "
+            f"200_gradients={eval_time:.2f}s"
+        )
     assert compile_time < 1200.0, f"compiling took {compile_time:.0f} s"
     assert eval_time < 20.0, f"200 gradient evaluations took {eval_time:.1f} s"
+
+
+def _patterned_missing(n_patterns, n_dim, seed=3):
+    """Exact data in which the rows with missing entries have exactly ``n_patterns`` patterns.
+
+    Ten rows per pattern, each pattern missing one to three variables, and 100
+    complete rows.
+    """
+    rng = np.random.default_rng(seed)
+    patterns = set()
+    while len(patterns) < n_patterns:
+        missing = rng.choice(n_dim, size=rng.integers(1, 4), replace=False)
+        patterns.add(tuple(sorted(int(j) for j in missing)))
+    a = rng.normal(size=(n_dim, n_dim))
+    cov = a @ a.T / n_dim + np.eye(n_dim)
+    values = rng.multivariate_normal(np.zeros(n_dim), cov, size=100 + 10 * n_patterns)
+    for k, missing in enumerate(sorted(patterns)):
+        values[10 * k : 10 * (k + 1), list(missing)] = np.nan
+    return values
+
+
+@slow
+@timing
+@pytest.mark.filterwarnings("ignore:.*distinct patterns:UserWarning")
+@pytest.mark.parametrize("n_dim", [4, 8])
+@pytest.mark.parametrize("n_patterns", [3, 7, 10, 20])
+def test_compile_time_by_number_of_patterns(n_patterns, n_dim, capsys):
+    # The measurement behind MAX_AUTO_PATTERNS: the time to compile the log-density and
+    # its gradient of the two formulations, by the number of missingness patterns. The
+    # numbers are printed (search the log for "[compile-time]"); the assertion only
+    # guards against a gross regression.
+    if n_patterns > 2**n_dim - 2:
+        pytest.skip("more patterns than the variables allow")
+    values = _patterned_missing(n_patterns, n_dim)
+    cd = CorrelationData(values)
+    seconds = {}
+    for marginalise in (False, True):
+        model, info = build_model(cd, marginalise_missing=marginalise)
+        assert info.n_patterns == n_patterns and info.marginalise_missing is marginalise
+        assert len(model.observed_RVs) == (n_patterns + 1 if marginalise else 0)
+        fn, seconds[marginalise] = _compile(model)
+        logp, grad = fn(model.initial_point())
+        assert np.isfinite(logp) and np.isfinite(grad).all()
+    with capsys.disabled():
+        print(
+            f"\n[compile-time] patterns={n_patterns} variables={n_dim} "
+            f"integrated_out={seconds[True]:.1f}s sampled={seconds[False]:.1f}s"
+        )
+    assert seconds[True] < 600.0
+
+
+@pytest.mark.parametrize("n_patterns", [MAX_AUTO_PATTERNS, MAX_AUTO_PATTERNS + 1])
+def test_default_follows_the_number_of_patterns(n_patterns):
+    # The data sets of the measurement above, on either side of the threshold.
+    cd = CorrelationData(_patterned_missing(n_patterns, 8))
+    if n_patterns <= MAX_AUTO_PATTERNS:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            bc = BayesianCorrelation(cd)
+        assert bc.info.marginalise_missing and bc.info.case == "marginal"
+    else:
+        with pytest.warns(UserWarning, match="sampled as latent values and not integrated out"):
+            bc = BayesianCorrelation(cd)
+        assert not bc.info.marginalise_missing and bc.info.case == "augmented"
+    assert bc.info.n_patterns == n_patterns
+    assert bc.marginalise_missing is bc.info.marginalise_missing
 
 
 # ------------------------------------------------------ (m) other NUTS samplers

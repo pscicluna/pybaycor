@@ -16,6 +16,9 @@ from scipy import stats as sps
 from conftest import eval_at_point, free_rv_names, make_gaussian_data
 from pybaycor import DEFAULT_PRIORS, CorrelationData, Standardisation, build_model
 from pybaycor.model import (
+    IMPUTATION_ATTR,
+    INTEGRATED_OUT_MASK,
+    MAX_AUTO_PATTERNS,
     ModelInfo,
     impute_missing,
     set_model_values,
@@ -679,6 +682,24 @@ def _conditional(row, mu, cov):
     return mean, cond_cov, delta
 
 
+def _expected_means(values, mu, cov):
+    """``values`` with every missing entry replaced by its conditional mean."""
+    out = values.copy()
+    for row in out:
+        mis = np.isnan(row)
+        if mis.any():
+            row[mis] = _conditional(row, mu, cov)[0]
+    return out
+
+
+def _with_mask(idata, mask):
+    """Add the constant data that a sampler stores for a model with integrated-out rows."""
+    constant = xr.Dataset({"integrated_out": (("point", "feature"), mask.astype("int8"))})
+    return xr.DataTree.from_dict(
+        {"posterior": idata["posterior"].to_dataset(), "constant_data": constant}
+    )
+
+
 def _fake_posterior(mu, cov, vals, n_draws, nu=None):
     """A two-chain posterior in which every draw has the same population parameters."""
     n, d = vals.shape
@@ -778,17 +799,40 @@ class TestMarginalisedMissing:
 
     @pytest.mark.parametrize("robust", [False, True])
     @pytest.mark.parametrize("standardize", [True, False])
-    def test_vals_hold_the_conditional_mean(self, robust, standardize):
+    def test_vals_are_empty_where_entries_are_integrated_out(self, robust, standardize):
+        # The integrated-out entries are not in the graph: ``vals`` is NaN there, which
+        # cannot be mistaken for an inferred value, and the model says which they are.
         values = _missing_3d()
-        model, _ = build_model(CorrelationData(values), standardize=standardize, robust=robust)
-        mu, cov, vals = _population(model, _perturbed_point(model))
+        model, info = build_model(CorrelationData(values), standardize=standardize, robust=robust)
+        _, _, vals = _population(model, _perturbed_point(model))
         present = ~np.isnan(values)
         np.testing.assert_allclose(vals[present], values[present], rtol=1e-10, atol=1e-10)
-        for row, got in zip(values, vals, strict=True):
-            if np.isnan(row).any():
-                mean, _, _ = _conditional(row, mu, cov)
-                np.testing.assert_allclose(got[np.isnan(row)], mean, rtol=1e-8)
-        np.testing.assert_allclose(vals[4], mu)  # nothing observed: the population mean
+        assert np.isnan(vals[~present]).all()
+        mask = model[INTEGRATED_OUT_MASK]
+        assert model.named_vars_to_dims[INTEGRATED_OUT_MASK] == ("point", "feature")
+        assert mask in model.data_vars
+        np.testing.assert_array_equal(mask.get_value(), ~present)
+        assert int(mask.get_value().sum()) == info.n_marginalised == 8
+
+    def test_mask_marks_only_the_integrated_out_entries(self):
+        # In mixed data the missing entries of rows with a latent value are sampled,
+        # and a model without integrated-out entries has no mask at all.
+        values = _missing_3d()
+        sig = np.zeros(values.shape)
+        sig[[0, 6, 7], 0] = 0.3
+        cd = CorrelationData(values, sigma=sig)
+        model, _ = build_model(cd)
+        expected = np.isnan(values)
+        expected[0] = False  # row 0 has an uncertain entry
+        np.testing.assert_array_equal(model[INTEGRATED_OUT_MASK].get_value(), expected)
+        vals = eval_at_point(model, ["vals"])["vals"]
+        np.testing.assert_array_equal(np.isnan(vals), expected)
+        for other in (
+            build_model(cd, marginalise_missing=False)[0],
+            build_model(CorrelationData(values, sigma=0.3))[0],
+            build_model(CorrelationData(np.nan_to_num(values)))[0],
+        ):
+            assert INTEGRATED_OUT_MASK not in other.named_vars
 
     def test_mutable_values(self):
         values = _missing_3d()
@@ -851,7 +895,59 @@ class TestImputeMissing:
         assert out is idata
         got = idata["posterior"]["vals"]
         assert got.dims == ("chain", "draw", "point", "feature")
-        np.testing.assert_allclose(got.to_numpy(), np.broadcast_to(vals, got.shape), rtol=1e-8)
+        expected = _expected_means(values, mu, cov)
+        np.testing.assert_allclose(got.to_numpy(), np.broadcast_to(expected, got.shape), rtol=1e-8)
+
+    @pytest.mark.parametrize("robust", [False, True])
+    def test_trace_alone_is_enough(self, robust):
+        # The mask stored with the trace, or failing that the NaN the model leaves in
+        # ``vals``, identify the entries; the data and the ModelInfo are not needed.
+        values, cd, info, mu, cov, vals, nu = self._setup(robust)
+        assert np.isnan(vals[np.isnan(values)]).all()
+        reference = _fake_posterior(mu, cov, vals, 50, nu)
+        impute_missing(reference, cd, info, random_seed=6)
+        expected = reference["posterior"]["vals"].to_numpy()
+        assert np.isfinite(expected).all()
+        with_mask = _with_mask(_fake_posterior(mu, cov, vals, 50, nu), np.isnan(values))
+        assert impute_missing(with_mask, random_seed=6) is with_mask
+        np.testing.assert_array_equal(with_mask["posterior"]["vals"].to_numpy(), expected)
+        assert with_mask["posterior"]["vals"].attrs[IMPUTATION_ATTR] == "conditional_draw"
+        bare = _fake_posterior(mu, cov, vals, 50, nu)
+        impute_missing(bare, random_seed=6)
+        np.testing.assert_array_equal(bare["posterior"]["vals"].to_numpy(), expected)
+        # The mask of the trace is what counts, also when its dimensions are swapped
+        # and the entries were filled with something else before.
+        filled = np.where(np.isnan(values), -99.0, vals)
+        swapped = _fake_posterior(mu, cov, filled, 50, nu)["posterior"].to_dataset()
+        constant = xr.Dataset({"integrated_out": (("feature", "point"), np.isnan(values).T)})
+        tree = xr.DataTree.from_dict({"posterior": swapped, "constant_data": constant})
+        impute_missing(tree, random_seed=6)
+        np.testing.assert_array_equal(tree["posterior"]["vals"].to_numpy(), expected)
+
+    def test_robust_trace_without_nu_is_not_taken_for_normal(self):
+        values, cd, _, mu, cov, vals, nu = self._setup(robust=True)
+        post = _fake_posterior(mu, cov, vals, 2, nu)["posterior"].to_dataset()
+        post["nu_minus_one"] = post["nu"] - 1.0
+        tree = _with_mask(
+            xr.DataTree.from_dict({"posterior": post.drop_vars("nu")}), np.isnan(values)
+        )
+        with pytest.raises(ValueError, match=r"the trace lacks \['nu'\]"):
+            impute_missing(tree)
+        with pytest.raises(TypeError, match="both data and info"):
+            impute_missing(tree, cd)
+
+    def test_trace_of_sampled_missing_values_is_left_alone(self):
+        # A trace of pybaycor 0.3, or of marginalise_missing=False: the missing values
+        # were sampled, there is no mask and no NaN, and nothing is overwritten.
+        values, _, _, mu, cov, vals, _ = self._setup(robust=False)
+        sampled = np.where(np.isnan(values), 7.5, vals)
+        idata = _fake_posterior(mu, cov, sampled, 4)
+        assert impute_missing(idata, random_seed=1) is idata
+        got = idata["posterior"]["vals"]
+        np.testing.assert_array_equal(got.to_numpy(), np.broadcast_to(sampled, got.shape))
+        assert IMPUTATION_ATTR not in got.attrs
+        with pytest.raises(ValueError, match="has shape"):
+            impute_missing(_with_mask(idata, np.isnan(values)[:-1]))
 
     @pytest.mark.parametrize("robust", [False, True])
     def test_draws_follow_the_conditional_distribution(self, robust):
@@ -1036,19 +1132,19 @@ class TestImputeMissing:
         assert abs(z.mean()) < 0.1
 
     def test_result_is_marked_and_the_mark_survives(self, tmp_path):
-        from pybaycor.model import IMPUTATION_ATTR, _needs_imputation
+        from pybaycor.model import _needs_imputation
 
         _, cd, info, mu, cov, vals, _ = self._setup(robust=False)
         idata = _fake_posterior(mu, cov, vals, 3)
         assert IMPUTATION_ATTR not in idata["posterior"]["vals"].attrs
-        assert _needs_imputation(idata["posterior"], info)  # unmarked: conditional means
+        assert _needs_imputation(idata["posterior"], cd, info)  # still NaN
         impute_missing(idata, cd, info, draw=False)
         assert idata["posterior"]["vals"].attrs[IMPUTATION_ATTR] == "conditional_mean"
-        assert _needs_imputation(idata["posterior"], info)
+        assert _needs_imputation(idata["posterior"], cd, info)  # means of several draws
         impute_missing(idata, cd, info, random_seed=1)
         vals_da = idata["posterior"]["vals"]
         assert vals_da.attrs[IMPUTATION_ATTR] == "conditional_draw"
-        assert not _needs_imputation(idata["posterior"], info)
+        assert not _needs_imputation(idata["posterior"], cd, info)
         # Indexing, stacking and transposing keep the mark; so does a file.
         stacked = vals_da.stack(sample=("chain", "draw")).isel(sample=slice(0, 2))
         assert stacked.transpose().attrs[IMPUTATION_ATTR] == "conditional_draw"
@@ -1056,44 +1152,67 @@ class TestImputeMissing:
         idata["posterior"].to_dataset().to_netcdf(path, engine="scipy")
         with xr.open_dataset(path, engine="scipy") as back:
             assert back["vals"].attrs[IMPUTATION_ATTR] == "conditional_draw"
-            assert not _needs_imputation(back, info)
-        # A point estimate has no spread to understate.
+            assert not _needs_imputation(back, cd, info)
+        # A point estimate has no spread to understate: its conditional means will do.
         single = _fake_posterior(mu, cov, vals, 1).isel(chain=[0])
-        assert not _needs_imputation(single["posterior"], info)
-        # Nothing integrated out: nothing to mark.
+        assert _needs_imputation(single["posterior"], cd, info)  # still NaN
+        impute_missing(single, cd, info, draw=False)
+        assert not _needs_imputation(single["posterior"], cd, info)
+        # Nothing integrated out: nothing to draw.
         _, latent_info = build_model(cd, marginalise_missing=False)
-        assert not _needs_imputation(_fake_posterior(mu, cov, vals, 3)["posterior"], latent_info)
+        sampled = _fake_posterior(mu, cov, np.nan_to_num(vals), 3)["posterior"]
+        assert not _needs_imputation(sampled, cd, latent_info)
+        # Values that were sampled (a trace of pybaycor 0.3) are not second-guessed.
+        assert not _needs_imputation(sampled, cd, info)
 
-    def test_reading_conditional_means_draws_them_and_warns(self):
-        from pybaycor.model import IMPUTATION_ATTR, _reported_vals
+    def test_reading_an_unfilled_trace_draws_the_values_and_warns(self):
+        from pybaycor.model import _reported_vals
 
         values, cd, info, mu, cov, vals, _ = self._setup(robust=False)
         idata = _fake_posterior(mu, cov, vals, 2000)
         before = idata["posterior"]["vals"].to_numpy().copy()
-        with pytest.warns(UserWarning, match="holds conditional means, not posterior draws"):
+        with pytest.warns(UserWarning, match="has no posterior draws of the 8 missing values"):
             drawn = _reported_vals(idata["posterior"], cd, info)
         np.testing.assert_array_equal(idata["posterior"]["vals"].to_numpy(), before)  # untouched
         assert drawn.attrs[IMPUTATION_ATTR] == "conditional_draw"
         miss = np.isnan(values)
+        assert np.isfinite(drawn.to_numpy()).all()
         sd = drawn.std(("chain", "draw")).to_numpy()
         assert np.all(sd[miss] > 0) and np.all(sd[~miss] < 1e-12)
         _, cond_cov, _ = _conditional(values[3], mu, cov)
         assert sd[3, 2] == pytest.approx(np.sqrt(cond_cov[0, 0]), rel=0.05)
-        with pytest.warns(UserWarning, match="conditional means"):
+        with pytest.warns(UserWarning, match="no posterior draws"):
             again = _reported_vals(idata["posterior"], cd, info)
         np.testing.assert_array_equal(drawn.to_numpy(), again.to_numpy())  # seeded
-        # If they cannot be drawn, the means are returned with a different warning.
+        # If they cannot be drawn, the trace is returned as it is, with a different
+        # warning.
         without = idata["posterior"].to_dataset().drop_vars("cov")
         with pytest.warns(UserWarning, match="could not be drawn here"):
             kept = _reported_vals(without, cd, info)
         np.testing.assert_array_equal(kept.to_numpy(), before)
-        # Draws are passed through silently.
+        # Draws are passed through silently, and so are values that were sampled.
         idata = _fake_posterior(mu, cov, vals, 3)
         impute_missing(idata, cd, info, random_seed=1)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            out = _reported_vals(idata["posterior"], cd, info)
-        np.testing.assert_array_equal(out.to_numpy(), idata["posterior"]["vals"].to_numpy())
+        sampled = _fake_posterior(mu, cov, np.where(miss, 7.5, vals), 3)
+        for tree in (idata, sampled):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                out = _reported_vals(tree["posterior"], cd, info)
+            np.testing.assert_array_equal(out.to_numpy(), tree["posterior"]["vals"].to_numpy())
+
+    def test_only_numerical_errors_are_reported_as_warnings(self, monkeypatch):
+        import pybaycor.model as model_module
+        from pybaycor.model import _reported_vals
+
+        _, cd, info, mu, cov, vals, _ = self._setup(robust=False)
+        post = _fake_posterior(mu, cov, vals, 3)["posterior"]
+
+        def broken(*args, **kwargs):
+            raise KeyError("a programming error")
+
+        monkeypatch.setattr(model_module, "_conditional_values", broken)
+        with pytest.raises(KeyError, match="a programming error"):
+            _reported_vals(post, cd, info)
 
 
 @pytest.mark.filterwarnings("ignore:.*every variable missing:UserWarning")
@@ -1136,16 +1255,75 @@ class TestPatternGroupCoordinates:
         assert coords == {"point_010": [2], "point_101": [1], "point_110": [3]}
         assert list(model.coords["feature_101"]) == ["x0", "x2"]
 
-    def test_many_patterns_are_reported(self):
-        # One observed variable per pattern: compiling many of them takes long.
+    def test_automatic_choice_follows_the_number_of_patterns(self, monkeypatch):
+        import pybaycor.model as model_module
+
+        # Three patterns with something observed (the row without observations has no
+        # term of its own and is not counted).
+        cd = CorrelationData(_missing_3d())
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            model, info = build_model(cd)
+        assert info.n_patterns == 3 <= MAX_AUTO_PATTERNS
+        assert info.marginalise_missing and info.case == "marginal" and info.n_marginalised == 8
+        monkeypatch.setattr(model_module, "MAX_AUTO_PATTERNS", 3)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            assert build_model(cd, marginalise_missing="auto")[1].marginalise_missing
+        monkeypatch.setattr(model_module, "MAX_AUTO_PATTERNS", 2)
+        with pytest.warns(UserWarning, match="3 distinct patterns of missing entries, more than 2"):
+            model, info = build_model(cd)
+        assert not info.marginalise_missing and info.n_patterns == 3
+        assert info.case == "augmented" and info.n_marginalised == 0
+        assert model["theta_free"].type.shape == (8,)
+        assert not model.observed_RVs and INTEGRATED_OUT_MASK not in model.named_vars
+        # Either formulation can be forced; forcing the costly one says what it costs.
+        with pytest.warns(UserWarning, match=r"have 3 distinct patterns of missing entries"):
+            _, info = build_model(cd, marginalise_missing=True)
+        assert info.marginalise_missing and info.n_patterns == 3
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            _, info = build_model(cd, marginalise_missing=False)
+        assert not info.marginalise_missing and info.n_patterns == 3
+
+    def test_automatic_choice_counts_only_rows_that_can_be_integrated_out(self):
+        # Rows with an uncertain entry are sampled in any case: their patterns do not
+        # count. Data without missing entries have none.
+        values = _missing_3d()
+        sig = np.zeros(values.shape)
+        sig[[0, 6, 7], 0] = 0.3
+        assert build_model(CorrelationData(values, sigma=sig))[1].n_patterns == 3
+        sig[1, 0] = 0.3  # the other row of the pattern "101"
+        assert build_model(CorrelationData(values, sigma=sig))[1].n_patterns == 2
+        info = build_model(CorrelationData(values, sigma=0.3))[1]
+        assert info.n_patterns == 0 and info.marginalise_missing
+        info = build_model(CorrelationData(np.nan_to_num(values)))[1]
+        assert info.n_patterns == 0 and info.marginalise_missing and info.case == "observed"
+
+    @pytest.mark.parametrize("setting", ["yes", "Auto", 1, 0, None])
+    def test_invalid_setting_is_rejected(self, setting):
+        cd = CorrelationData(_missing_3d())
+        with pytest.raises((TypeError, ValueError), match="must be True, False or 'auto'"):
+            build_model(cd, marginalise_missing=setting)
+
+    def test_many_patterns_are_sampled_by_default(self):
+        # One observed variable per pattern: compiling many of them takes long, so the
+        # default leaves such data to the latent formulation and says so.
         rng = np.random.default_rng(0)
         values = rng.normal(size=(200, 8))
         values[rng.uniform(size=values.shape) < 0.15] = np.nan
         cd = CorrelationData(values)
         small = CorrelationData(_missing_3d())
+        with pytest.warns(
+            UserWarning, match=r"\d+ distinct patterns of missing entries, more than"
+        ):
+            model, info = build_model(cd)
+        assert info.n_patterns > MAX_AUTO_PATTERNS and not info.marginalise_missing
+        assert info.case == "augmented" and info.n_marginalised == 0
+        assert model["theta_free"].type.shape == (int(np.isnan(values).sum()),)
         with pytest.warns(UserWarning, match=r"have \d+ distinct patterns of missing entries"):
-            model, _ = build_model(cd)
-        assert len(model.observed_RVs) > 30
+            model, info = build_model(cd, marginalise_missing=True)
+        assert info.marginalise_missing and len(model.observed_RVs) == info.n_patterns + 1
         with warnings.catch_warnings():
             warnings.simplefilter("error", UserWarning)
             build_model(cd, marginalise_missing=False)

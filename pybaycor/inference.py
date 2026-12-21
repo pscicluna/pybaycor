@@ -32,7 +32,9 @@ For a model from :func:`~pybaycor.model.build_model` in which missing entries ar
 integrated out, :func:`fit_model` finishes by drawing those entries from their
 conditional distribution, so that ``vals`` in the returned posterior holds posterior
 draws of every true value whichever method ran (see
-:func:`~pybaycor.model.impute_missing`).
+:func:`~pybaycor.model.impute_missing`). It recognises such a model by its constant
+data ``integrated_out``, so a copy of the model, or one transformed with
+``pymc.observe`` or ``pymc.do``, is treated in the same way.
 """
 
 from __future__ import annotations
@@ -47,7 +49,14 @@ import numpy as np
 import pymc as pm
 import xarray as xr
 
-from .model import _BUILT, _PACKAGE_DIR, _mark_conditional_means, impute_missing
+from .model import (
+    _IMPUTATION_ERRORS,
+    _PACKAGE_DIR,
+    INTEGRATED_OUT_MASK,
+    _impute,
+    _model_mask,
+    _store_mask,
+)
 
 __all__ = ["METHODS", "NUTS_SAMPLERS", "available_nuts_samplers", "fit_model"]
 
@@ -164,35 +173,40 @@ def _impute_after_fit(
 ) -> None:
     """Draw the integrated-out missing values of a model built by ``build_model``.
 
-    A failure must not cost the user the fit: it is reported as a warning, and ``vals``
-    is marked as holding conditional means.
+    The model says by itself whether it has any (its constant data ``integrated_out``),
+    and the trace is given their mask if the algorithm did not store it. A numerical
+    failure of the draws must not cost the user the fit: it is reported as a warning,
+    and the entries stay ``NaN``. Any other exception is a programming error and
+    propagates.
     """
-    built = _BUILT.get(model)
-    if built is None:
+    if INTEGRATED_OUT_MASK not in model.named_vars:
         return
-    data, info = built
     try:
         has_vals = "vals" in idata["posterior"]
     except (KeyError, TypeError):
         has_vals = False
-    if not info.n_marginalised or not has_vals:
+    if not has_vals:
         return
-    if impute:
-        try:
-            impute_missing(idata, data, info, random_seed=_imputation_rng(random_seed), draw=draw)
-            return
-        except Exception as err:
-            warnings.warn(
-                f"The fit succeeded, but the {info.n_marginalised} missing values that were "
-                f"integrated out could not be drawn afterwards ({type(err).__name__}: {err}). "
-                "'vals' holds their conditional means instead, whose posterior standard "
-                "deviation understates the uncertainty of the missing values; the other "
-                "variables are unaffected. Once the cause is removed, "
-                "pybaycor.impute_missing(idata, data, info) stores the draws.",
-                UserWarning,
-                skip_file_prefixes=(_PACKAGE_DIR,),
-            )
-    _mark_conditional_means(idata, info)
+    _store_mask(idata, model)
+    if not impute:
+        return
+    try:
+        _impute(
+            idata,
+            rng=_imputation_rng(random_seed),
+            draw=draw,
+            robust="nu" in model.named_vars,
+        )
+    except _IMPUTATION_ERRORS as err:
+        n_out = int(_model_mask(model).sum())
+        warnings.warn(
+            f"The fit succeeded, but the {n_out} missing values that were integrated out "
+            f"could not be drawn afterwards ({type(err).__name__}: {err}). They are NaN in "
+            "'vals'; the other variables are unaffected. Once the cause is removed, "
+            "pybaycor.impute_missing(idata) stores the draws.",
+            UserWarning,
+            skip_file_prefixes=(_PACKAGE_DIR,),
+        )
 
 
 def fit_model(
@@ -215,12 +229,14 @@ def fit_model(
     If ``model`` integrates missing entries out (see
     :func:`~pybaycor.model.build_model`), their values are drawn from the conditional
     distribution after the fit and stored in ``vals``, so that ``vals`` holds posterior
-    draws of every true value, as it does when the missing entries are sampled. The
-    data needed for this are remembered by :func:`~pybaycor.model.build_model`; nothing
-    has to be passed here. A point estimate (``method="map"``) gets the conditional
-    mean. If the draws fail, for example because ``var_names`` excluded ``mu`` or
-    ``cov`` from the trace, the fit is still returned, with a warning, and
-    ``vals.attrs["integrated_out_values"]`` is ``"conditional_mean"``.
+    draws of every true value, as it does when the missing entries are sampled.
+    Everything needed for this is in the model and the trace (see
+    :func:`~pybaycor.model.impute_missing`); nothing has to be passed here, and the
+    trace always gets the mask of those entries, ``constant_data["integrated_out"]``.
+    A point estimate (``method="map"``) gets the conditional mean. If the draws fail
+    numerically, for example because ``var_names`` excluded ``mu`` or ``cov`` from the
+    trace, the fit is still returned, with a warning, and those entries of ``vals`` are
+    ``NaN``.
 
     Parameters
     ----------
@@ -245,9 +261,9 @@ def fit_model(
     vi_iterations : int
         Optimisation steps for the variational methods.
     impute : bool, default True
-        Draw the integrated-out missing values after the fit. With ``False`` the
-        posterior keeps their conditional means in ``vals`` (marked as such), which is
-        enough when only the population parameters are of interest.
+        Draw the integrated-out missing values after the fit. With ``False`` they
+        stay ``NaN`` in ``vals``, which is enough when only the population parameters
+        are of interest; :func:`~pybaycor.model.impute_missing` fills them in later.
     **kwargs
         Passed through to the underlying PyMC function (:func:`pymc.sample`,
         :func:`pymc.fit`, :func:`pymc.sample_smc`, ...).
@@ -257,8 +273,8 @@ def fit_model(
     idata : xarray.DataTree
         The posterior (and sample statistics where available). For models with
         integrated-out missing entries, ``idata["posterior"]["vals"]`` carries the
-        attribute ``integrated_out_values``: ``"conditional_draw"`` or
-        ``"conditional_mean"``.
+        attribute ``integrated_out_values`` once they are filled in:
+        ``"conditional_draw"`` or, for ``method="map"``, ``"conditional_mean"``.
     extra : object or None
         Algorithm-specific object: the :class:`pymc.Approximation` for variational
         methods, the raw point for ``"map"``, ``None`` otherwise.

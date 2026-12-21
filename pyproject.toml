@@ -108,10 +108,15 @@ markers = [
   "slow: slow integration tests that run MCMC",
   "jax: requires jax/numpyro",
   "nutpie: requires nutpie",
+  "timing: measurements of compilation time; the slow-tests workflow leaves them out on pull requests",
 ]
 # Silence DeprecationWarnings raised by third-party libraries; our own code
 # (pybaycor.*) is deliberately not listed so its deprecations stay visible.
 filterwarnings = [
+  # A failed imputation after a fit is only a warning for users, so that they keep the
+  # fit. In the tests it is an error, or a bug in the imputation would leave the suite
+  # green; the tests that provoke it catch it with pytest.warns.
+  "error:The fit succeeded, but the \\d+ missing values:UserWarning",
   "ignore::DeprecationWarning:pytensor.*",
   "ignore::DeprecationWarning:pymc.*",
   "ignore::DeprecationWarning:arviz.*",

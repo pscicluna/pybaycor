@@ -503,9 +503,10 @@ def plot_data(
     censored. Rows with every variable missing are not drawn.
     For latent models the posterior mean and standard deviation of the inferred
     true values are overlaid; connectors are drawn only for complete input pairs. If
-    ``idata`` holds conditional means for missing values that were integrated out (a
-    model that was sampled without :func:`pybaycor.fit_model`), they are drawn from
-    their conditional distribution for the plot, with a warning. The
+    ``idata`` lacks posterior draws of missing values that were integrated out (a
+    model that was sampled without :func:`pybaycor.fit_model`, in whose trace they are
+    ``NaN``), they are drawn from their conditional distribution for the plot, with a
+    warning. The
     ellipse containing probability ``prob`` of the fitted Gaussian with the posterior
     mean ``mu`` and ``cov`` is shaded; for robust (Student-t) models this is the
     corresponding region of a Gaussian with the fitted scale matrix.
@@ -539,7 +540,7 @@ def plot_data(
         in ``kwargs`` overrides ``color_input`` for the input points.
     random_seed : int, optional
         Seed for the choice of posterior draws when ``n_ellipses > 0``, and for the
-        values drawn for the plot when ``idata`` holds conditional means (see above);
+        values drawn for the plot when ``idata`` lacks them (see above);
         the latter use a separate random stream derived from this seed. With the
         default, repeated calls draw the same plot.
     **kwargs
@@ -556,7 +557,7 @@ def plot_data(
     names = list(data.names)
     rng = np.random.default_rng(random_seed)
     if plot_fitted and info.has_latent and "vals" in post:
-        # Draws, not conditional means, for missing values that were integrated out.
+        # Draws for missing values that were integrated out, if the trace lacks them.
         # They use a child stream of ``rng``: spawning does not advance ``rng``, so the
         # choice of the ellipses below is the same with and without these draws, and
         # the two do not consume the same random numbers.

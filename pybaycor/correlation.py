@@ -81,12 +81,16 @@ class BayesianCorrelation:
         Infer a per-variable multiplicative correction to the quoted uncertainties.
     standardize : bool, default True
         Fit in standardised coordinates (recommended).
-    marginalise_missing : bool, default True
-        Integrate out the missing entries of rows whose other entries are all exact
-        and uncensored, instead of sampling one latent value for each. The posterior is
-        the same; the imputed values in ``vals`` are then drawn after the fit (see
-        :func:`~pybaycor.model.impute_missing`). ``False`` gives the latent
-        formulation of pybaycor 0.3. Data without any exact entry are not affected.
+    marginalise_missing : bool or "auto", default "auto"
+        Whether to integrate out the missing entries of rows whose other entries are
+        all exact and uncensored, instead of sampling one latent value for each. The
+        posterior is the same; the imputed values in ``vals`` are then drawn after the
+        fit (see :func:`~pybaycor.model.impute_missing`). ``False`` gives the latent
+        formulation of pybaycor 0.3. ``"auto"`` integrates out when those rows have at
+        most :data:`~pybaycor.model.MAX_AUTO_PATTERNS` distinct missingness patterns,
+        because the time to compile the model grows with their number, and uses the
+        latent formulation, with a message, otherwise; ``info.marginalise_missing``
+        says which was chosen. Data without any exact entry are not affected.
     ndim : int, optional
         Deprecated; the number of variables is taken from the data.
     mu_prior, sigma_prior : optional
@@ -147,7 +151,7 @@ class BayesianCorrelation:
         priors: dict[str, Any] | None = None,
         error_scale: bool = False,
         standardize: bool = True,
-        marginalise_missing: bool = True,
+        marginalise_missing: bool | str = "auto",
         ndim: int | None = None,
         mu_prior: ArrayLike | None = None,
         sigma_prior: float | ArrayLike | None = None,
@@ -245,7 +249,6 @@ class BayesianCorrelation:
         self.robust = bool(robust)
         self.error_scale = bool(error_scale)
         self.standardize = bool(standardize)
-        self.marginalise_missing = bool(marginalise_missing)
         self.priors = priors
         self.model, self.info = build_model(
             cdata,
@@ -253,10 +256,13 @@ class BayesianCorrelation:
             priors=priors,
             error_scale=self.error_scale,
             standardize=self.standardize,
-            marginalise_missing=self.marginalise_missing,
+            marginalise_missing=marginalise_missing,
         )
-        # build_model drops the error-scale factors when there are no uncertainties.
+        # build_model drops the error-scale factors when there are no uncertainties,
+        # and settles marginalise_missing="auto"; later models of the same data (in
+        # null_pvalue) follow that choice.
         self.error_scale = self.info.error_scale
+        self.marginalise_missing: bool = self.info.marginalise_missing
         self.trace: xr.DataTree | None = None
         self.summary: pd.DataFrame | None = None
         self.approx: Any = None
@@ -370,9 +376,8 @@ class BayesianCorrelation:
             warnings.warn("steps= is deprecated, use draws=", DeprecationWarning, stacklevel=2)
             draws = int(steps)
         # fit_model also draws the missing values that were integrated out (the
-        # conditional mean for a point estimate). If that fails it warns and returns
-        # the fit, so the state below is only assigned for a complete result and a
-        # sampling run is never lost to the imputation.
+        # conditional mean for a point estimate). If that fails numerically it warns
+        # and returns the fit, so a sampling run is not lost to the imputation.
         trace, approx = fit_model(
             self.model,
             method=method,
@@ -451,19 +456,20 @@ class BayesianCorrelation:
     def data_summary(self, printout: bool = True, **kwargs: Any) -> pd.DataFrame:
         """Tabulate the inferred true values ``vals`` (latent models only).
 
-        If the trace holds conditional means for missing values that were integrated
-        out (it was not sampled with :func:`pybaycor.fit_model`, or the draws failed),
-        their values are drawn from the conditional distribution for this call, with a
-        warning. These draws use a fixed seed, so repeated calls give the same table;
-        the trace is not modified (:func:`pybaycor.impute_missing` stores draws in it).
+        If the trace lacks posterior draws of missing values that were integrated out
+        (it was not sampled with :func:`pybaycor.fit_model`, or the draws failed, so
+        that they are ``NaN``), their values are drawn from the conditional distribution
+        for this call, with a warning. These draws use a fixed seed, so repeated calls
+        give the same table; the trace is not modified
+        (:func:`pybaycor.impute_missing` stores draws in it).
         """
         import arviz as az
 
         idata = self._require_fit()
         if not self.info.has_latent:
             raise ValueError("This model has no latent values: every entry is exact and observed")
-        if _needs_imputation(idata["posterior"], self.info):
-            # A trace with conditional means for the integrated-out values (see
+        if _needs_imputation(idata["posterior"], self.data, self.info):
+            # A trace without draws of the integrated-out values (see
             # _reported_vals): summarise draws of them instead.
             vals = _reported_vals(idata["posterior"], self.data, self.info)
             idata = xr.DataTree.from_dict({"posterior": vals.to_dataset(name="vals")})
@@ -502,12 +508,12 @@ class BayesianCorrelation:
     def inferred_values(self) -> tuple[np.ndarray, np.ndarray]:
         """Posterior mean and standard deviation of the true values (latent models).
 
-        If the trace holds conditional means for missing values that were integrated
-        out (it was not sampled with :func:`pybaycor.fit_model`, or the draws failed),
-        their values are drawn from the conditional distribution for this call, with a
-        warning. These draws use a fixed seed, so repeated calls return the same
-        numbers; the trace is not modified (:func:`pybaycor.impute_missing` stores
-        draws in it).
+        If the trace lacks posterior draws of missing values that were integrated out
+        (it was not sampled with :func:`pybaycor.fit_model`, or the draws failed, so
+        that they are ``NaN``), their values are drawn from the conditional distribution
+        for this call, with a warning. These draws use a fixed seed, so repeated calls
+        return the same numbers; the trace is not modified
+        (:func:`pybaycor.impute_missing` stores draws in it).
 
         Returns
         -------

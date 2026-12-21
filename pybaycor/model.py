@@ -40,32 +40,36 @@ sub-vector. Such rows are grouped by missingness pattern into the observed varia
 Each of these variables has its own dimensions, ``point_<pattern>`` (the indices of its
 rows in the data) and ``feature_<pattern>`` (the names of the observed variables), so
 that the observed data and a pointwise log-likelihood can be mapped back to the rows.
-``marginalise_missing=False`` samples every missing entry as a latent value instead.
-
-In the model graph ``vals`` then holds the conditional *mean* of each integrated-out
-entry given the observed entries of its row. The posterior spread of a conditional mean
-is smaller than that of the missing value, so :func:`impute_missing` replaces these
-entries by draws from the conditional distribution after sampling.
-:func:`pybaycor.fit_model` (and therefore :meth:`pybaycor.BayesianCorrelation.fit`) does
-this for every model made by :func:`build_model`. The attribute
-``posterior["vals"].attrs["integrated_out_values"]`` (:data:`IMPUTATION_ATTR`) records
-which of the two a trace holds: ``"conditional_draw"`` or ``"conditional_mean"``. A
-trace sampled by calling PyMC directly has no such attribute and holds conditional
-means; the functions of this package that read ``vals`` then draw the values on the
-fly and warn.
 
 The number of ``obs_marginal_*`` variables is the number of distinct missingness
 patterns among the integrated-out rows, at most ``2**n_dim - 1``. Each has its own
 factorisation of a sub-matrix of the covariance, so the size of the model graph and the
 time to compile it grow with the number of patterns (and not with the number of rows
-that share a pattern); see ``marginalise_missing`` in :func:`build_model` for numbers.
+that share a pattern). By default (``marginalise_missing="auto"``) the entries are
+therefore integrated out only when there are at most :data:`MAX_AUTO_PATTERNS`
+patterns; otherwise, and with ``marginalise_missing=False``, every missing entry is
+sampled as a latent value, as in pybaycor 0.3. ``ModelInfo.marginalise_missing`` says
+which of the two a model uses. See ``marginalise_missing`` in :func:`build_model`.
+
+The integrated-out entries are not part of the model graph. The model records which
+they are in the constant data ``integrated_out`` (:data:`INTEGRATED_OUT_MASK`,
+``dims=("point", "feature")``, 1 for an integrated-out entry), which every sampler
+stores in the ``constant_data`` group of the trace, and ``vals`` as computed by the
+model is ``NaN`` there. :func:`impute_missing` fills them in after sampling, with one
+draw per posterior sample from the conditional distribution of the missing entries
+given the observed ones. It needs only the trace. :func:`pybaycor.fit_model` (and
+therefore :meth:`pybaycor.BayesianCorrelation.fit`) calls it, so its result has no
+``NaN``; a trace sampled by calling PyMC directly has them until
+:func:`impute_missing` is called. The attribute
+``posterior["vals"].attrs["integrated_out_values"]`` (:data:`IMPUTATION_ATTR`) records
+what was filled in: ``"conditional_draw"`` or, for a point estimate,
+``"conditional_mean"``.
 """
 
 from __future__ import annotations
 
 import os
 import warnings
-import weakref
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -80,7 +84,9 @@ from .data import CorrelationData, Standardisation
 __all__ = [
     "DEFAULT_PRIORS",
     "IMPUTATION_ATTR",
+    "INTEGRATED_OUT_MASK",
     "MARGINAL_PREFIX",
+    "MAX_AUTO_PATTERNS",
     "ModelInfo",
     "build_model",
     "impute_missing",
@@ -91,26 +97,32 @@ __all__ = [
 #: integrated out; the suffix is the missingness pattern (``1`` = observed).
 MARGINAL_PREFIX = "obs_marginal_"
 
-#: Name of the attribute of ``posterior["vals"]`` that says what the integrated-out
-#: entries hold: ``"conditional_draw"`` (one draw per posterior sample from the
-#: conditional distribution of the missing entries; set by :func:`impute_missing`) or
-#: ``"conditional_mean"`` (the conditional mean, as computed in the model graph; its
-#: posterior spread understates the uncertainty of the missing value). A trace without
-#: the attribute holds conditional means.
+#: Name of the constant data (``dims=("point", "feature")``) that mark the missing
+#: entries that are integrated out: 1 for such an entry, 0 otherwise. It is part of
+#: every model that integrates entries out and is stored in the ``constant_data`` group
+#: of its traces, which is what lets :func:`impute_missing` work from a trace alone.
+INTEGRATED_OUT_MASK = "integrated_out"
+
+#: Name of the attribute of ``posterior["vals"]`` that says what :func:`impute_missing`
+#: stored in the integrated-out entries: ``"conditional_draw"`` (one draw per posterior
+#: sample from the conditional distribution of the missing entries) or
+#: ``"conditional_mean"`` (its mean; used for point estimates). Without the attribute
+#: the entries are as the model computed them: ``NaN`` where an entry was integrated out.
 IMPUTATION_ATTR = "integrated_out_values"
 _DRAW, _MEAN = "conditional_draw", "conditional_mean"
 
-# The data and the ModelInfo of every model made by build_model, so that fit_model can
-# draw the integrated-out values without being handed them again. Weak keys: an entry
-# lives as long as its model.
-_BUILT: weakref.WeakKeyDictionary[pm.Model, tuple[CorrelationData, ModelInfo]] = (
-    weakref.WeakKeyDictionary()
-)
+# The errors that count as a numerical failure of the conditional draws: they are
+# reported as a warning and leave the fit intact. Anything else is a programming error
+# and propagates.
+_IMPUTATION_ERRORS = (ValueError, np.linalg.LinAlgError, MemoryError)
 _PACKAGE_DIR = os.path.dirname(__file__) + os.sep
 
-# build_model warns when the integrated-out rows have more distinct missingness
-# patterns than this: every pattern adds an observed variable to compile.
-_MANY_PATTERNS = 30
+#: With ``marginalise_missing="auto"`` (the default) the missing entries of otherwise
+#: exact rows are integrated out when those rows have at most this many distinct
+#: missingness patterns, and sampled as latent values otherwise: every pattern adds an
+#: observed variable to the model, and the time to compile it grows in proportion (see
+#: :func:`build_model`).
+MAX_AUTO_PATTERNS = 10
 
 #: Default hyper-parameters, expressed in *standardised* units (see
 #: :class:`~pybaycor.data.Standardisation`). Keys:
@@ -164,10 +176,17 @@ class ModelInfo:
         replacement data must match.
     marginalise_missing : bool
         Whether the missing entries of otherwise exact, uncensored rows are integrated
-        out analytically instead of being sampled.
+        out analytically instead of being sampled. This is the formulation the model
+        uses: with ``marginalise_missing="auto"`` in :func:`build_model` it is the
+        choice that was made for the data.
     n_marginalised : int
         The number of missing entries that are integrated out. The number of latent
         values the model samples is ``CorrelationData.n_latent - n_marginalised``.
+    n_patterns : int
+        The number of distinct missingness patterns among the rows whose missing
+        entries can be integrated out (rows with nothing observed not counted), whether
+        or not they are: the number that ``marginalise_missing="auto"`` compares with
+        :data:`MAX_AUTO_PATTERNS`.
     """
 
     transform: Standardisation
@@ -184,6 +203,7 @@ class ModelInfo:
     pattern: dict[str, np.ndarray] | None = None
     marginalise_missing: bool = False
     n_marginalised: int = 0
+    n_patterns: int = 0
 
     @property
     def has_latent(self) -> bool:
@@ -315,6 +335,55 @@ def _pattern_groups(present: np.ndarray, rows: np.ndarray) -> list[tuple[np.ndar
     ]
 
 
+def _resolve_marginalise(data: CorrelationData, setting: Any) -> tuple[bool, int]:
+    """Turn the ``marginalise_missing`` argument into the formulation to use.
+
+    Returns ``(marginalise, n_patterns)``, where ``n_patterns`` is the number of
+    distinct missingness patterns, with something observed, among the rows whose
+    missing entries can be integrated out. ``"auto"`` integrates out when there are at
+    most :data:`MAX_AUTO_PATTERNS` of them, and says so when it does not.
+    """
+    if isinstance(setting, str):
+        if setting != "auto":
+            raise ValueError(f"marginalise_missing must be True, False or 'auto'; got {setting!r}")
+    elif not isinstance(setting, (bool, np.bool_)):
+        raise TypeError(f"marginalise_missing must be True, False or 'auto'; got {setting!r}")
+    eligible = _marginal_rows(data, True)
+    groups = _pattern_groups(~data.is_missing, np.nonzero(eligible)[0])
+    n_patterns = sum(1 for _, obs, _ in groups if obs.size)
+    if isinstance(setting, str):
+        if n_patterns <= MAX_AUTO_PATTERNS:
+            return True, n_patterns
+        warnings.warn(
+            f"The rows with missing entries have {n_patterns} distinct patterns of missing "
+            f"entries, more than {MAX_AUTO_PATTERNS}, so the missing values are sampled as "
+            "latent values and not integrated out (the posterior is the same). "
+            "marginalise_missing=False chooses this without the message; "
+            "marginalise_missing=True integrates them out, which samples fewer parameters "
+            "but takes several seconds per pattern to compile.",
+            UserWarning,
+            skip_file_prefixes=(_PACKAGE_DIR,),
+        )
+        return False, n_patterns
+    if setting and n_patterns > MAX_AUTO_PATTERNS:
+        warnings.warn(
+            f"The rows whose missing entries are integrated out have {n_patterns} "
+            "distinct patterns of missing entries, and the model has one observed "
+            "variable for each. Compiling it takes time in proportion (several seconds "
+            "per pattern, minutes for about 50 patterns of 8 variables); once compiled it "
+            "is fast. marginalise_missing=False gives a model that compiles in seconds but "
+            "samples one parameter per missing entry.",
+            UserWarning,
+            skip_file_prefixes=(_PACKAGE_DIR,),
+        )
+    return bool(setting), n_patterns
+
+
+def _integrated_out(data: CorrelationData, info: ModelInfo) -> np.ndarray:
+    """Mask of the entries of ``data`` that the model of ``info`` integrates out."""
+    return _marginal_rows(data, info.marginalise_missing)[:, None] & data.is_missing
+
+
 def _free_mask(z: CorrelationData, marginal: np.ndarray) -> np.ndarray:
     """Mask of the latent entries that are sampled as unbounded free parameters."""
     return z.is_latent & ~(z.is_exact & z.is_censored) & ~marginal[:, None]
@@ -373,8 +442,6 @@ def set_model_values(model: pm.Model, info: ModelInfo, data: CorrelationData) ->
         data.standardised(info.transform), _marginal_rows(data, info.marginalise_missing)
     )
     pm.set_data({k: v for k, v in arrays.items() if k in model.named_vars}, model=model)
-    if model in _BUILT:
-        _BUILT[model] = (data, info)
 
 
 def _solve(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -390,34 +457,52 @@ def _solve(a: np.ndarray, b: np.ndarray) -> np.ndarray:
         return np.linalg.pinv(a, hermitian=True) @ b
 
 
+def _sample_view(vals: xr.DataArray) -> tuple[xr.DataArray, list[str]]:
+    """``vals`` with its dimensions in the order (sample dimensions, point, feature)."""
+    sample_dims = [str(dd) for dd in vals.dims if dd not in ("point", "feature")]
+    return vals.transpose(*sample_dims, "point", "feature"), sample_dims
+
+
+def _trace_mask(idata: Any) -> np.ndarray | None:
+    """Return the mask of integrated-out entries stored in the trace, or ``None``."""
+    try:
+        stored = idata["constant_data"][INTEGRATED_OUT_MASK]
+    except (KeyError, TypeError):
+        return None
+    return np.asarray(stored.transpose("point", "feature").to_numpy()) != 0
+
+
 def _conditional_values(
     post: Any,
-    data: CorrelationData,
-    info: ModelInfo,
+    mask: np.ndarray,
     *,
+    robust: bool,
     rng: np.random.Generator,
     draw: bool,
 ) -> xr.DataArray:
     """``post["vals"]`` with its integrated-out entries drawn (or set to their mean).
 
-    ``post`` is the posterior group (a dataset or a tree node). Nothing is modified; the
-    returned array has the dimensions and coordinates of ``post["vals"]`` and carries
-    :data:`IMPUTATION_ATTR`.
+    ``post`` is the posterior group (a dataset or a tree node) and ``mask`` marks the
+    integrated-out entries (``(n_points, n_dim)``). The observed entries of their rows
+    are read from ``vals``, in which they are the same for every sample. Nothing is
+    modified; the returned array has the dimensions and coordinates of ``post["vals"]``
+    and carries :data:`IMPUTATION_ATTR`.
     """
-    if data.shape != (info.n_points, info.n_dim):
-        raise ValueError(
-            f"The data have shape {data.shape}, but the model was built from data of shape "
-            f"{(info.n_points, info.n_dim)}"
-        )
-    required = ["mu", "cov", "vals"] + (["nu"] if info.robust else [])
+    required = ["mu", "cov", "vals"] + (["nu"] if robust else [])
     absent = [name for name in required if name not in post]
     if absent:
         raise ValueError(
             "Drawing the integrated-out missing values needs the posterior variables "
             f"{required}; the trace lacks {absent}"
         )
-    marginal = _marginal_rows(data, info.marginalise_missing)
-    d = data.n_dim
+    original = post["vals"]
+    n, d = original.sizes["point"], original.sizes["feature"]
+    mask = np.asarray(mask, dtype=bool)
+    if mask.shape != (n, d):
+        raise ValueError(
+            f"The mask of integrated-out entries has shape {mask.shape}, but 'vals' in the "
+            f"trace has {n} points and {d} variables"
+        )
     # Everything is brought to the order (sample dimensions, point, feature), with the
     # sample dimensions in the order of ``mu``, so that the parameters and the values
     # of one posterior draw are paired whatever the order of the dimensions in the trace.
@@ -426,20 +511,29 @@ def _conditional_values(
     mu = post["mu"].transpose(*sample_dims, "feature").to_numpy().reshape(-1, d)
     cov = post["cov"].transpose(*sample_dims, "feature", "feature2").to_numpy().reshape(-1, d, d)
     nu = None
-    if info.robust:
+    if robust:
         nu = post["nu"].transpose(*sample_dims).to_numpy().reshape(-1)
-    original = post["vals"]
     template = original.transpose(*sample_dims, "point", "feature")
-    vals = np.array(template.to_numpy(), dtype=float).reshape(-1, data.n_points, d)
+    vals = np.array(template.to_numpy(), dtype=float).reshape(-1, n, d)
     n_samples = mu.shape[0]
+    # The observed entries of a row with integrated-out entries are exact, hence equal
+    # in every sample.
+    values = vals[0].copy()
 
-    for rows, obs, mis in _pattern_groups(~data.is_missing, np.nonzero(marginal)[0]):
+    for rows, obs, mis in _pattern_groups(~mask, np.nonzero(mask.any(axis=1))[0]):
         n_obs, shape_out = obs.size, (n_samples, rows.size, mis.size)
         cov_mm = cov[:, mis[:, None], mis[None, :]]
         if n_obs:
             cov_oo = cov[:, obs[:, None], obs[None, :]]
             cov_om = cov[:, obs[:, None], mis[None, :]]
-            resid = data.values[rows[:, None], obs[None, :]][None] - mu[:, None, obs]
+            x_obs = values[rows[:, None], obs[None, :]]
+            if not np.all(np.isfinite(x_obs)):
+                raise ValueError(
+                    "'vals' in the trace is not finite at observed entries of the rows whose "
+                    "missing entries were integrated out, so their conditional distribution "
+                    "cannot be formed"
+                )
+            resid = x_obs[None] - mu[:, None, obs]
             gain = _solve(cov_oo, cov_om)
             mean = mu[:, None, mis] + resid @ gain
             cond_cov = cov_mm - np.swapaxes(cov_om, -1, -2) @ gain
@@ -465,34 +559,79 @@ def _conditional_values(
             mean = mean + noise
         vals[:, rows[:, None], mis[None, :]] = mean
 
-    filled = template.copy(data=vals.reshape(*shape, data.n_points, d)).transpose(*original.dims)
+    filled = template.copy(data=vals.reshape(*shape, n, d)).transpose(*original.dims)
     filled.attrs[IMPUTATION_ATTR] = _DRAW if draw else _MEAN
     return filled
 
 
+def _impute(
+    idata: Any,
+    data: CorrelationData | None = None,
+    info: ModelInfo | None = None,
+    *,
+    rng: np.random.Generator,
+    draw: bool,
+    robust: bool | None = None,
+) -> Any:
+    """Implement :func:`impute_missing`; ``robust`` overrides what is inferred."""
+    post = idata["posterior"]
+    if "vals" not in post:
+        return idata
+    if (data is None) != (info is None):
+        raise TypeError("Pass both data and info, or neither")
+    mask = _trace_mask(idata)
+    if mask is None and data is not None and info is not None:
+        if data.shape != (info.n_points, info.n_dim):
+            raise ValueError(
+                f"The data have shape {data.shape}, but the model was built from data of "
+                f"shape {(info.n_points, info.n_dim)}"
+            )
+        mask = _integrated_out(data, info)
+    if mask is None:
+        # A trace that was stripped of its constant data: the entries the model left
+        # empty are still recognisable.
+        view, sample_dims = _sample_view(post["vals"])
+        mask = np.isnan(view.to_numpy()).all(axis=tuple(range(len(sample_dims))))
+    if not mask.any():
+        return idata
+    if robust is None:
+        robust = info.robust if info is not None else ("nu" in post or "nu_minus_one" in post)
+    idata["posterior"]["vals"] = _conditional_values(post, mask, robust=robust, rng=rng, draw=draw)
+    return idata
+
+
 def impute_missing(
     idata: Any,
-    data: CorrelationData,
-    info: ModelInfo,
+    data: CorrelationData | None = None,
+    info: ModelInfo | None = None,
     *,
     random_seed: Any = None,
     draw: bool = True,
 ) -> Any:
     r"""Fill the integrated-out missing entries of ``vals`` in a fitted posterior.
 
-    When missing entries are integrated out (``marginalise_missing=True``), they are not
-    parameters, and ``vals`` as computed by the model holds only their conditional mean
-    given the observed entries of the same row. This function replaces them, for every
-    posterior draw of ``mu``, ``cov`` (and ``nu``), by one draw from the conditional
-    distribution of the missing entries :math:`x_M` given the observed ones
-    :math:`x_O`. Together with the draw of the parameters this is a draw from the joint
-    posterior, exactly as if the missing entries had been sampled as latent values, so
-    the posterior mean and standard deviation of ``vals`` keep their meaning.
+    When missing entries are integrated out (see ``marginalise_missing`` in
+    :func:`build_model`), they are not parameters, and ``vals`` as computed by the model
+    is ``NaN`` for them. This function fills them in, for every posterior draw of
+    ``mu``, ``cov`` (and ``nu``), with one draw from the conditional distribution of the
+    missing entries :math:`x_M` given the observed ones :math:`x_O`. Together with the
+    draw of the parameters this is a draw from the joint posterior, exactly as if the
+    missing entries had been sampled as latent values, so the posterior mean and
+    standard deviation of ``vals`` keep their meaning.
 
     :func:`pybaycor.fit_model` and :meth:`pybaycor.BayesianCorrelation.fit` call this
     function themselves. It is needed by hand only for a model from
     :func:`build_model` that was sampled by calling PyMC directly (``pymc.sample``),
-    or when the automatic call reported that it failed.
+    after ``fit_model(..., impute=False)``, or when the automatic call reported that it
+    failed.
+
+    Everything it needs is in the trace: the model stores the mask of integrated-out
+    entries as the constant data ``integrated_out``, which PyMC's samplers put into the
+    ``constant_data`` group, and the observed entries of those rows are read from
+    ``vals``. The trace may therefore come from a copy of the model, from
+    ``pymc.observe`` or ``pymc.do``, from another session or from a file. A trace
+    without the mask and without ``NaN`` in ``vals``, such as one made by pybaycor 0.3
+    (which sampled every missing value), is returned unchanged.
 
     With :math:`m = \mu_M + \Sigma_{MO} \Sigma_{OO}^{-1} (x_O - \mu_O)` and
     :math:`C = \Sigma_{MM} - \Sigma_{MO} \Sigma_{OO}^{-1} \Sigma_{OM}`, the
@@ -504,29 +643,32 @@ def impute_missing(
     outlying the observed part of a row, the wider the distribution of its missing
     part. A row with nothing observed is drawn from the population distribution.
 
+    The Student-t form is used when the posterior contains ``nu`` (or, with ``info``,
+    when ``info.robust`` is true). A trace of a robust model from which ``var_names``
+    removed ``nu`` raises ``ValueError`` if it still has ``nu_minus_one`` or if ``info``
+    is given; without either there is nothing in the trace to tell it from a Normal
+    model, so pass ``data`` and ``info`` for such a trace.
+
     The result is marked: ``idata["posterior"]["vals"].attrs["integrated_out_values"]``
     is ``"conditional_draw"`` (or ``"conditional_mean"`` with ``draw=False``). The
     functions of this package keep the mark, and it survives indexing, stacking and
     transposing the array and a NetCDF round trip of the trace. Beyond that it is an
     ordinary xarray attribute and is not a reliable record of what a derived array
     holds: whether arithmetic and reductions keep or drop attributes depends on the
-    xarray version and its ``keep_attrs`` option (recent versions keep them, so the mean
-    over the draws can still be marked ``"conditional_draw"``), and
-    ``xarray.concat`` gives the result the attributes of its first argument, so
-    concatenating a marked trace with an unmarked one or with one that holds conditional
-    means (for instance the chains of two runs) can yield an array marked
-    ``"conditional_draw"`` of which only a part holds draws. Check the mark of each
-    trace before combining them, or call this function on the combined trace.
+    xarray version and its ``keep_attrs`` option, and ``xarray.concat`` gives the result
+    the attributes of its first argument. Calling this function again on a combined
+    trace draws every integrated-out entry anew.
 
     Parameters
     ----------
     idata : xarray.DataTree
         The fit, with ``mu``, ``cov``, ``vals`` (and ``nu`` for robust models) in its
         ``posterior`` group. It is modified in place.
-    data : CorrelationData
-        The data the model was built from, in their original units.
-    info : ModelInfo
-        The second return value of :func:`build_model`.
+    data : CorrelationData, optional
+        The data the model was built from, in their original units. Only used, together
+        with ``info``, for a trace that lacks the ``constant_data`` group.
+    info : ModelInfo, optional
+        The second return value of :func:`build_model`; see ``data``.
     random_seed : int, sequence of int or numpy.random.Generator, optional
         Seed for the conditional draws (anything :func:`numpy.random.default_rng`
         accepts).
@@ -548,54 +690,84 @@ def impute_missing(
 
     Examples
     --------
-    The conditional mean of a missing entry, for one "posterior draw" written by hand:
+    The conditional mean of a missing entry, for one "posterior draw" written by hand.
+    A trace from a sampler has the ``constant_data`` group already:
 
     >>> import numpy as np, xarray as xr
-    >>> from pybaycor import CorrelationData, build_model, impute_missing
-    >>> data = CorrelationData([[0.0, 1.0], [1.0, 0.0], [2.0, np.nan], [-1.0, -2.0]])
-    >>> model, info = build_model(data)
+    >>> from pybaycor import impute_missing
+    >>> values = np.array([[0.0, 1.0], [1.0, 0.0], [2.0, np.nan], [-1.0, -2.0]])
     >>> posterior = xr.Dataset(
     ...     {
     ...         "mu": (("chain", "draw", "feature"), [[[0.0, 0.0]]]),
     ...         "cov": (("chain", "draw", "feature", "feature2"), [[[[1.0, 0.5], [0.5, 1.0]]]]),
-    ...         "vals": (("chain", "draw", "point", "feature"), [[np.nan_to_num(data.values)]]),
+    ...         "vals": (("chain", "draw", "point", "feature"), [[values]]),
     ...     }
     ... )
-    >>> idata = xr.DataTree.from_dict({"posterior": posterior})
-    >>> idata = impute_missing(idata, data, info, draw=False)
+    >>> constant = xr.Dataset({"integrated_out": (("point", "feature"), np.isnan(values))})
+    >>> idata = xr.DataTree.from_dict({"posterior": posterior, "constant_data": constant})
+    >>> idata = impute_missing(idata, draw=False)
     >>> float(idata["posterior"]["vals"].isel(point=2, feature=1).squeeze())
     1.0
     >>> idata["posterior"]["vals"].attrs["integrated_out_values"]
     'conditional_mean'
     """
-    if not info.n_marginalised or "vals" not in idata["posterior"]:
-        return idata
-    filled = _conditional_values(
-        idata["posterior"], data, info, rng=np.random.default_rng(random_seed), draw=draw
+    return _impute(idata, data, info, rng=np.random.default_rng(random_seed), draw=draw)
+
+
+def _model_mask(model: pm.Model) -> np.ndarray:
+    """Return the mask of the entries that ``model`` integrates out."""
+    var = model[INTEGRATED_OUT_MASK]
+    value = var.get_value() if hasattr(var, "get_value") else var.eval()
+    return np.asarray(value) != 0
+
+
+def _store_mask(idata: Any, model: pm.Model) -> None:
+    """Make sure the trace of ``model`` carries the mask of integrated-out entries.
+
+    PyMC's samplers store the constant data of the model; a posterior assembled by hand
+    (the MAP estimate) or by a function that does not is completed here.
+    """
+    if _trace_mask(idata) is not None:
+        return
+    mask = xr.DataArray(
+        _model_mask(model).astype("int8"),
+        dims=("point", "feature"),
+        coords={
+            "point": np.asarray(model.coords["point"]),
+            "feature": list(model.coords["feature"]),
+        },
     )
-    idata["posterior"]["vals"] = filled
-    return idata
+    try:
+        idata["constant_data"][INTEGRATED_OUT_MASK] = mask
+    except KeyError:
+        idata["constant_data"] = xr.DataTree(mask.to_dataset(name=INTEGRATED_OUT_MASK))
 
 
-def _mark_conditional_means(idata: Any, info: ModelInfo) -> None:
-    """Record that the integrated-out entries of ``vals`` are conditional means."""
-    if info.n_marginalised and "vals" in idata["posterior"]:
-        idata["posterior"]["vals"].attrs[IMPUTATION_ATTR] = _MEAN
+def _needs_imputation(post: Any, data: CorrelationData, info: ModelInfo) -> bool:
+    """Whether ``post["vals"]`` lacks posterior draws of the integrated-out entries.
 
-
-def _needs_imputation(post: Any, info: ModelInfo) -> bool:
-    """Whether ``post["vals"]`` holds conditional means where draws are expected.
-
-    A single posterior sample (a point estimate such as the MAP) is exempt: every
-    variable has zero spread there, and the conditional mean is the natural value.
+    That is the case when they are still ``NaN`` (the trace did not go through
+    :func:`pybaycor.fit_model` or :func:`impute_missing`), or when they were filled
+    with conditional means although the posterior has more than one sample. A single
+    sample (a point estimate such as the MAP) is exempt from the second: every variable
+    has zero spread there, and the conditional mean is the natural value. A trace
+    without the mark and without ``NaN`` holds values that were sampled (pybaycor 0.3,
+    or ``marginalise_missing=False``) and needs nothing.
     """
     if not info.n_marginalised or "vals" not in post:
         return False
     vals = post["vals"]
-    if vals.attrs.get(IMPUTATION_ATTR) == _DRAW:
+    mark = vals.attrs.get(IMPUTATION_ATTR)
+    if mark == _DRAW:
         return False
-    sizes = [size for dim, size in vals.sizes.items() if dim not in ("point", "feature")]
-    return int(np.prod(sizes)) > 1
+    view, sample_dims = _sample_view(vals)
+    mask = _integrated_out(data, info)
+    if view.shape[-2:] != mask.shape:
+        return False
+    if np.isnan(view.to_numpy()[..., mask]).any():
+        return True
+    n_samples = int(np.prod([view.sizes[dd] for dd in sample_dims]))
+    return mark == _MEAN and n_samples > 1
 
 
 def _reported_vals(
@@ -603,35 +775,38 @@ def _reported_vals(
 ) -> xr.DataArray:
     """``post["vals"]`` as the package reports it: with draws for integrated-out entries.
 
-    If the posterior holds conditional means for them (a trace that did not go through
-    :func:`pybaycor.fit_model` or :func:`impute_missing`), the values are drawn here,
-    without modifying the trace, and a warning says so. The draws are seeded, so that
-    repeated calls agree.
+    If the posterior lacks them (see :func:`_needs_imputation`), the values are drawn
+    here, without modifying the trace, and a warning says so. The draws are seeded, so
+    that repeated calls agree.
     """
     vals = post["vals"]
-    if not _needs_imputation(post, info):
+    if not _needs_imputation(post, data, info):
         return vals
     hint = (
-        "call pybaycor.impute_missing(idata, data, info) to store draws from their "
-        "conditional distribution in the trace"
+        "call pybaycor.impute_missing(idata) to store draws from their conditional "
+        "distribution in the trace"
     )
     try:
         drawn = _conditional_values(
-            post, data, info, rng=np.random.default_rng(random_seed), draw=True
+            post,
+            _integrated_out(data, info),
+            robust=info.robust,
+            rng=np.random.default_rng(random_seed),
+            draw=True,
         )
-    except Exception as err:
+    except _IMPUTATION_ERRORS as err:
         warnings.warn(
-            f"For the {info.n_marginalised} missing values that were integrated out, 'vals' "
-            "holds conditional means, whose posterior standard deviation understates the "
-            f"uncertainty of the missing values, and they could not be drawn here ({err}); " + hint,
+            f"The trace has no posterior draws of the {info.n_marginalised} missing values "
+            f"that were integrated out, and they could not be drawn here ({err}); 'vals' is "
+            "reported as it is in the trace for them. Once the cause is removed, " + hint,
             UserWarning,
             skip_file_prefixes=(_PACKAGE_DIR,),
         )
         return vals
     warnings.warn(
-        f"For the {info.n_marginalised} missing values that were integrated out, 'vals' in "
-        "this trace holds conditional means, not posterior draws (it was not sampled with "
-        "pybaycor.fit_model, or the draws failed). They were drawn for this call only; " + hint,
+        f"The trace has no posterior draws of the {info.n_marginalised} missing values that "
+        "were integrated out (it was not sampled with pybaycor.fit_model, or was sampled "
+        "with impute=False, or the draws failed). They were drawn for this call only; " + hint,
         UserWarning,
         skip_file_prefixes=(_PACKAGE_DIR,),
     )
@@ -660,7 +835,7 @@ def build_model(
     transform: Standardisation | None = None,
     independent: bool = False,
     mutable_values: bool = False,
-    marginalise_missing: bool = True,
+    marginalise_missing: bool | str = "auto",
 ) -> tuple[pm.Model, ModelInfo]:
     """Build the PyMC model for ``data``.
 
@@ -696,29 +871,33 @@ def build_model(
         Store the observed values in :func:`pymc.Data` containers so that
         :func:`set_model_values` can swap in another data set with the same
         uncertainty and censoring pattern without rebuilding the model.
-    marginalise_missing : bool, default True
-        Integrate out, analytically, the missing entries of every row whose other
-        entries are all exact and uncensored: such a row contributes the marginal
-        density of its observed entries (a multivariate Normal, or a multivariate
-        Student-t with the same ``nu``), and its missing entries are not parameters.
-        ``vals`` then holds the conditional mean of those entries given the observed
-        ones; :func:`impute_missing` turns them into posterior draws after sampling,
-        and :func:`pybaycor.fit_model` calls it for every model built here.
-        Rows that contain an uncertain or censored entry always keep latent values, and
-        so does every row of a data set without any exact entry (case ``"latent"``).
-        With ``False`` every missing entry is sampled as a latent value; the posterior
-        is the same, but the model has one more parameter per missing entry.
+    marginalise_missing : bool or "auto", default "auto"
+        Whether to integrate out, analytically, the missing entries of every row whose
+        other entries are all exact and uncensored. Such a row then contributes the
+        marginal density of its observed entries (a multivariate Normal, or a
+        multivariate Student-t with the same ``nu``), and its missing entries are not
+        parameters. With ``False`` every missing entry is sampled as a latent value, as
+        in pybaycor 0.3; the posterior is the same, but the model has one more
+        parameter per missing entry. Rows that contain an uncertain or censored entry
+        always keep latent values, and so does every row of a data set without any
+        exact entry (case ``"latent"``).
 
-        The model gets one observed variable per distinct missingness pattern of the
-        integrated-out rows (at most ``2**n_dim - 1``), each with its own factorisation
-        of a sub-matrix of the covariance. The size of the graph and the time to
-        compile it therefore grow with the number of patterns, not with the number of
-        rows: for 200 points in 8 variables with 15% of the entries missing (51
-        patterns), compiling the log-density and its gradient took 3 to 4.5 minutes on
-        a CI machine, against a few seconds with ``marginalise_missing=False`` (whose
-        graph does not depend on the patterns, but which samples 239 more parameters).
-        Once compiled, an evaluation of the gradient took less than 35 ms. A warning is
-        issued for more than 30 patterns.
+        Integrating out gives the model one observed variable per distinct missingness
+        pattern of those rows (at most ``2**n_dim - 1``), each with its own
+        factorisation of a sub-matrix of the covariance, and the time to compile the
+        model grows with the number of patterns, not with the number of rows.
+        ``"auto"`` therefore integrates out when there are at most
+        :data:`MAX_AUTO_PATTERNS` patterns and samples the missing entries otherwise,
+        with a message. ``True`` and ``False`` force either; ``True`` warns above that
+        number. ``info.marginalise_missing`` says which formulation the model uses, and
+        ``info.n_patterns`` how many patterns were counted.
+
+        COMPILE_NUMBERS
+
+        The integrated-out entries are ``NaN`` in ``vals`` as the model computes it,
+        and the model stores which they are in the constant data ``integrated_out``.
+        :func:`impute_missing` fills them with posterior draws after sampling, from the
+        trace alone, and :func:`pybaycor.fit_model` calls it.
 
     Returns
     -------
@@ -793,6 +972,7 @@ def build_model(
     scale_outer = np.outer(transform.scale, transform.scale)
 
     exact_censored = data.is_exact & data.is_censored
+    marginalise_missing, n_patterns = _resolve_marginalise(data, marginalise_missing)
     marginal = _marginal_rows(data, marginalise_missing)
     if not data.is_latent.any():
         case = "observed"
@@ -892,8 +1072,8 @@ def build_model(
                 mutable_values=mutable_values,
                 pattern=_data_pattern(data) if mutable_values else None,
                 marginalise_missing=marginalise_missing,
+                n_patterns=n_patterns,
             )
-            _BUILT[model] = (data, info)
             return model, info
 
         init = _initial_latent(z)
@@ -969,39 +1149,20 @@ def build_model(
                 pm.logp(mv_dist((keep.size, d)), rows_theta).sum() + pt.sum(pt.stack(extra_logp)),
             )
 
-        # ``theta`` enters the densities; ``reported`` is what ``vals`` shows. They differ
-        # in the integrated-out entries, which ``theta`` does not have.
-        reported = theta
+        vals = theta * scale + loc
         if marginal.any():
             # Rows whose missing entries are integrated out: one observed variable per
             # missingness pattern, holding the marginal density of the observed
             # entries. When nothing else is latent, the complete rows are simply the
             # pattern without missing entries.
             direct = np.ones(n, dtype=bool) if case == "marginal" else marginal
-            groups = _pattern_groups(~z.is_missing, np.nonzero(direct)[0])
-            if len(groups) > _MANY_PATTERNS:
-                warnings.warn(
-                    f"The rows whose missing entries are integrated out have {len(groups)} "
-                    "distinct patterns of missing entries, and the model has one observed "
-                    "variable for each. Compiling it takes time in proportion (minutes for "
-                    "about 50 patterns of 8 variables); once compiled it is fast. "
-                    "marginalise_missing=False gives a model that compiles in seconds but "
-                    "samples one parameter per missing entry.",
-                    UserWarning,
-                    skip_file_prefixes=(_PACKAGE_DIR,),
-                )
-            for rows, obs, mis in groups:
+            for rows, obs, mis in _pattern_groups(~z.is_missing, np.nonzero(direct)[0]):
                 if obs.size == 0:
-                    # Nothing observed: no density, and the expected value is the mean.
-                    reported = pt.set_subtensor(reported[rows], mu_z)
-                    continue
-                x_obs = fixed[rows[:, None], obs[None, :]]
-                mu_obs = mu_z[obs]
+                    continue  # nothing observed: no density
                 if mis.size == 0:
                     params = {"chol": chol}
                 else:
-                    cov_obs = cov_z[obs[:, None], obs[None, :]]
-                    params = {"scale" if robust else "cov": cov_obs}
+                    params = {"scale" if robust else "cov": cov_z[obs[:, None], obs[None, :]]}
                 if robust:
                     params["nu"] = nu
                 pattern = "".join("0" if j in mis else "1" for j in range(d))
@@ -1012,27 +1173,23 @@ def build_model(
                 model.add_coord(group_dims[1], [data.names[j] for j in obs])
                 (pm.MvStudentT if robust else pm.MvNormal)(
                     f"{MARGINAL_PREFIX}{pattern}",
-                    mu=mu_obs,
-                    observed=x_obs,
+                    mu=mu_z[obs],
+                    observed=fixed[rows[:, None], obs[None, :]],
                     dims=group_dims,
                     **params,
                 )
-                if mis.size:
-                    # E[x_M | x_O] = mu_M + Sigma_MO Sigma_OO^-1 (x_O - mu_O), for the
-                    # Normal and for the Student-t alike. The product is written as a
-                    # sum over the observed variables rather than a matrix product,
-                    # which keeps numba's np.dot away from the non-contiguous arrays
-                    # that the solve returns. This does not silence numba's
-                    # NumbaPerformanceWarning about np.dot on non-contiguous arrays:
-                    # it still appears when models with integrated-out rows in three
-                    # or more variables are compiled, from a source that has not been
-                    # identified. The warning does not affect the results.
-                    gain = pt.linalg.solve(cov_obs, cov_z[obs[:, None], mis[None, :]])
-                    resid = x_obs - mu_obs
-                    expected = mu_z[mis] + pt.sum(resid[:, :, None] * gain[None, :, :], axis=1)
-                    reported = pt.set_subtensor(reported[rows[:, None], mis[None, :]], expected)
+            # The integrated-out entries are not in the graph. Their mask is constant
+            # data, so that it is stored with every trace of the model and
+            # impute_missing can fill the entries in from the trace alone; until then
+            # they are NaN, which cannot be mistaken for an inferred value.
+            integrated_out = pm.Data(
+                INTEGRATED_OUT_MASK,
+                (marginal[:, None] & data.is_missing).astype("int8"),
+                dims=("point", "feature"),
+            )
+            vals = pt.switch(pt.eq(integrated_out, 1), np.nan, vals)
 
-        pm.Deterministic("vals", reported * scale + loc, dims=("point", "feature"))
+        pm.Deterministic("vals", vals, dims=("point", "feature"))
 
         # ---- error scaling ---------------------------------------------------------
         if error_scale:
@@ -1120,6 +1277,6 @@ def build_model(
         pattern=_data_pattern(data) if mutable_values else None,
         marginalise_missing=marginalise_missing,
         n_marginalised=int(data.is_missing[marginal].sum()),
+        n_patterns=n_patterns,
     )
-    _BUILT[model] = (data, info)
     return model, info

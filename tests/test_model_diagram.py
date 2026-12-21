@@ -160,12 +160,16 @@ def test_every_model_variable_belongs_to_a_node():
     for name in CONFIGS:
         model, _, _ = _build(name)
         seen |= set(_graph(model))
-    assert unclaimed(seen) == set(), "model variables missing from scripts/model_diagram.py"
+    # The mask of integrated-out entries is constant data that enters no density.
+    assert unclaimed(seen) == {diagram.MASK}, (
+        "model variables missing from scripts/model_diagram.py"
+    )
     assert claimed - seen == set(), "scripts/model_diagram.py names variables the model lacks"
     for prefix in prefixes:
         assert any(name.startswith(prefix) for name in seen), f"no variable named {prefix}*"
 
-    # The data containers of the mutable models are the only variables without a node.
+    # The data containers of the mutable models are the only other variables without a
+    # node.
     mutable = set()
     for name in ("exact", "every channel", "missing"):
         model, _, _ = _build(name, mutable_values=True)
