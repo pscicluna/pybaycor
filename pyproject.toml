@@ -171,6 +171,21 @@ numpyro = ">=0.15"
 [tool.pixi.feature.nutpie.dependencies]
 nutpie = ">=0.16.10"
 
+# Pathfinder (method="pathfinder"). Only the full environment has pymc-extras: the slow
+# test suite runs there, and the other environments stay as small as the package's
+# required dependencies. (The ImportError for a missing pymc-extras is tested in every
+# environment, by a test that overrides the import check.)
+#
+# The pin is deliberate. Each pymc-extras release accepts one PyMC minor series:
+# 0.15.x is the newest that accepts the PyMC 6.3.x / PyTensor 3.3.x locked here, and
+# later releases need PyMC >= 6.5. Relaxing the pin makes the next `pixi lock` move the
+# full environment, and with it the slow tests, to a newer PyMC than the other
+# environments test. Raise it together with PyMC, not on its own. The pip extra
+# (`pybaycor[extras]`) is not pinned; pip then picks the pymc-extras that matches the
+# installed PyMC.
+[tool.pixi.feature.extras.dependencies]
+pymc-extras = "0.15.*"
+
 [tool.pixi.feature.docs.dependencies]
 sphinx = ">=7"
 myst-parser = "*"
@@ -198,7 +213,7 @@ python = "3.13.*"
 default = { solve-group = "default" }
 dev = { features = ["dev"], solve-group = "default" }
 jax = { features = ["jax", "dev"] }
-full = { features = ["jax", "nutpie", "dev"] }
+full = { features = ["jax", "nutpie", "extras", "dev"] }
 docs = { features = ["docs"] }
 examples = { features = ["examples", "nutpie"] }
 py312 = { features = ["py312", "dev"] }

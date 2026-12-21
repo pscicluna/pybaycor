@@ -130,6 +130,7 @@ lower = np.full(data.shape, np.nan)
 upper = np.full(data.shape, np.nan)
 upper[3, 0] = 2.5  # x_3 < 2.5
 lower[7, 1], upper[7, 1] = 0.1, 0.4  # 0.1 < y_7 < 0.4
+data[7, 1] = np.nan  # an interval has no measured value (or store one inside the bounds)
 bc = pbc.BayesianCorrelation(data, lower=lower, upper=upper)
 ```
 

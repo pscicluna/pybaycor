@@ -6,8 +6,61 @@ All notable changes to pybaycor are documented here. The format follows
 
 ## [0.4.0] - unreleased
 
+### Added
+
+- `BayesianCorrelation.sample_posterior_predictive()` simulates replicated data sets
+  from the posterior, in the units of the data, for posterior predictive checks
+  ([#10](https://github.com/pscicluna/pybaycor/issues/10)). It draws new true values
+  from the posterior of `mu`, `cov` and `nu`, applies the measurement model of each
+  entry (two-piece Normal noise, with the inferred error-scale factors), compares the
+  simulated values of censored entries with their limits, and keeps missing entries
+  missing. It works for every model structure, because it does not depend on how the
+  likelihood is expressed in the PyMC model. The result is an `xarray.DataTree` with
+  `posterior_predictive` and `observed_data` groups, which hold all variables in one
+  `(point, feature)` array with `NaN` for missing entries (`observed_data` holds the
+  input as it is recorded for the comparison: a one-sided limit by its limit, an
+  interval by the midpoint of its bounds), and a `censoring` group with the masks of
+  censored entries and the kind of censoring of each. The variables
+  `posterior_chain` and `posterior_draw` are always present and record which
+  posterior draw each replicated data set was simulated from, which with `draws=`
+  cannot be read from its labels. It is not meant to be passed to the
+  `arviz.plot_ppc_*` functions as it is, because they would pool the variables into
+  one distribution.
+- `marginalise_missing=` on `BayesianCorrelation` and `build_model`: `"auto"` (the
+  default), `True` or `False`; `False` gives the latent formulation of 0.3.
+  `ModelInfo.marginalise_missing`, `ModelInfo.n_marginalised` and
+  `ModelInfo.n_patterns` describe the model that was built, and
+  `pybaycor.model.MAX_AUTO_PATTERNS` is the threshold of `"auto"`.
+- `pybaycor.impute_missing(idata)`, which fills the integrated-out entries of `vals`
+  in a posterior. It needs only the trace (the mask in `constant_data`, the observed
+  entries in `vals` and the parameters), so it works for a trace of a copied, pickled
+  or `pymc.do`/`pymc.observe`-transformed model and for a trace read from a file. A
+  trace in which the missing values were sampled, such as one of pybaycor 0.3, is left
+  unchanged. The mask also records whether the model was robust, so a robust trace
+  from which `nu` was dropped raises an error and is not filled in as if it were
+  Normal; and the mask is matched to `vals` by the `point` and `feature` labels, so a
+  posterior that was reordered on its own is still filled in at the right entries (or
+  refused, if the labels cannot be matched).
+  A trace that is already filled is left unchanged, with a message, so that a second
+  call does not silently replace the draws (nor replace them by means with
+  `draw=False`); `impute_missing(idata, force=True)` fills it again. A trace in which
+  some integrated-out entries are still `NaN` is not treated as filled.
+- `fit_model(..., impute=False)` skips the draws of the integrated-out values and
+  leaves them `NaN`.
+- `BayesianCorrelation.marginalise_missing`, a read-only property that says which
+  formulation the model uses (it reads `info.marginalise_missing`). Assigning to it
+  raises `AttributeError`: the formulation is fixed when the object is created.
+
 ### Changed
 
+- The simulation of synthetic data sets in `null_pvalue()` moved to an internal module
+  that `sample_posterior_predictive()` shares. The results of `null_pvalue()` are
+  the same as in 0.3.2, including for a given `random_seed`. The simulator now raises
+  a `ValueError` for a non-finite mean, scale or covariance, for a `nu` that is not
+  finite and positive and for error-scale factors that are not finite and positive
+  (a diverged or failed fit), instead of returning `NaN` data.
+- `CorrelationData` warns when an interval-censored entry is given a value outside
+  its bounds. The value is still accepted, because the model uses only the bounds.
 - Missing entries of rows whose other entries are all exact and uncensored are, by
   default, integrated out of the model analytically instead of being sampled as one
   latent parameter each, when those rows have at most 10 distinct patterns of missing
@@ -101,33 +154,6 @@ All notable changes to pybaycor are documented here. The format follows
   values are integrated out. The warning about such rows no longer says that they
   always add parameters.
 
-### Added
-
-- `marginalise_missing=` on `BayesianCorrelation` and `build_model`: `"auto"` (the
-  default), `True` or `False`; `False` gives the latent formulation of 0.3.
-  `ModelInfo.marginalise_missing`, `ModelInfo.n_marginalised` and
-  `ModelInfo.n_patterns` describe the model that was built, and
-  `pybaycor.model.MAX_AUTO_PATTERNS` is the threshold of `"auto"`.
-- `pybaycor.impute_missing(idata)`, which fills the integrated-out entries of `vals`
-  in a posterior. It needs only the trace (the mask in `constant_data`, the observed
-  entries in `vals` and the parameters), so it works for a trace of a copied, pickled
-  or `pymc.do`/`pymc.observe`-transformed model and for a trace read from a file. A
-  trace in which the missing values were sampled, such as one of pybaycor 0.3, is left
-  unchanged. The mask also records whether the model was robust, so a robust trace
-  from which `nu` was dropped raises an error and is not filled in as if it were
-  Normal; and the mask is matched to `vals` by the `point` and `feature` labels, so a
-  posterior that was reordered on its own is still filled in at the right entries (or
-  refused, if the labels cannot be matched).
-  A trace that is already filled is left unchanged, with a message, so that a second
-  call does not silently replace the draws (nor replace them by means with
-  `draw=False`); `impute_missing(idata, force=True)` fills it again. A trace in which
-  some integrated-out entries are still `NaN` is not treated as filled.
-- `fit_model(..., impute=False)` skips the draws of the integrated-out values and
-  leaves them `NaN`.
-- `BayesianCorrelation.marginalise_missing`, a read-only property that says which
-  formulation the model uses (it reads `info.marginalise_missing`). Assigning to it
-  raises `AttributeError`: the formulation is fixed when the object is created.
-
 ### Known issues
 
 - `fit(method="smc")` fails for the Normal model (`robust=False`) on data that mix
@@ -136,6 +162,7 @@ All notable changes to pybaycor are documented here. The format follows
   ([#40](https://github.com/pscicluna/pybaycor/issues/40)). It fails in the same way
   whether missing entries are integrated out or sampled; whether 0.3 is affected has
   not been checked. Use `robust=True` or NUTS for such data.
+
 
 ## [0.3.2] - 2026-12-20
 
