@@ -66,11 +66,12 @@ error pointing to `numpyro` and `nutpie`.
 
 ```python
 bc.summarise()  # ArviZ summary of the population parameters
-bc.correlation_summary()  # per pair: mean, median, sd, interval, P(rho>0), BF10
+bc.correlation_summary()  # per pair: mean, median, sd, interval, P(rho>0), BF10 and its flag
 bc.correlation(0, 1)  # posterior samples of one coefficient
 bc.correlation_summary(rope=0.1)  # adds P(|rho| > 0.1), the threshold being your choice
 bc.prob_outside_rope(0, 1, rope=0.1)  # the same probability for one pair
 bc.bayes_factor(0, 1)  # Savage-Dickey BF10 against rho = 0
+bc.bayes_factor(0, 1, details=True)  # with the lower-bound flag and the extrapolated value
 bc.inferred_values()  # posterior mean and sd of the true values
 bc.null_pvalue(0, 1, n_sim=100)  # parametric-bootstrap p-value (slow)
 ```
@@ -82,8 +83,14 @@ you consider negligible, and has no default threshold; `bf10` compares the model
 one in which the correlation is exactly zero, and depends directly on the prior
 (`eta` and the number of variables).
 
-The Bayes factor is estimated on the Fisher z scale since 0.4.0, which makes large
-values far less noisy; `bc.bayes_factor(0, 1, method="kde")` and
+The Bayes factor is estimated on the Fisher z scale since 0.4.0. Where too few
+posterior draws lie near zero to estimate the density there, which is the case for
+any strongly detected correlation, `bf10` is a **lower bound** and the column
+`bf10_is_lower_bound` is `True`: read "at least this". The bound is limited by the
+number of draws (a few tens to a few hundred for 4000), so it does not rank strong
+correlations. `bc.bayes_factor(0, 1, details=True).extrapolated` gives an
+order-of-magnitude extrapolation, which overstates the evidence for real posteriors;
+see [the model page](model.md). `bc.bayes_factor(0, 1, method="kde")` and
 `bc.correlation_summary(bf_method="kde")` give the estimator of earlier versions.
 
 `correlation_summary()` has one row per pair, indexed by `"name_i~name_j"`. Its

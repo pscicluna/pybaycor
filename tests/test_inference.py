@@ -56,7 +56,11 @@ def test_smoke_nuts_fit(smoke_fit):
     assert 0 < sd < 0.3
     assert lo < mean < hi
     assert smoke_fit.correlation().shape == (100,)
-    assert smoke_fit.bayes_factor() > 1
+    # 100 draws do not reach zero: the default is a lower bound, and a weak one.
+    bf = smoke_fit.bayes_factor(details=True)
+    assert bf.is_lower_bound and 0.1 < bf.bf10 < 100
+    assert smoke_fit.bayes_factor() == bf.bf10
+    assert smoke_fit.bayes_factor(method="kde") > 1
     summary = smoke_fit.summarise(printout=False)
     assert "chol_corr[a, b]" in summary.index
     assert np.isfinite(summary["mean"]).all()
@@ -80,7 +84,10 @@ def test_exact_recovery(exact_fit):
     assert 0.02 < sd < 0.15
     df = exact_fit.correlation_summary()
     assert df.loc["a~b", "prob_positive"] == 1.0
-    assert df.loc["a~b", "bf10"] > 10
+    # No draw is near zero: the Bayes factor is a lower bound, limited by the number
+    # of draws.
+    assert df.loc["a~b", "bf10_is_lower_bound"]
+    assert 2 < df.loc["a~b", "bf10"] < 300
     # mu and chol_stds come back in data units.
     post = exact_fit.trace["posterior"]
     mu = post["mu"].mean(("chain", "draw")).values
@@ -457,17 +464,27 @@ def test_significance_measures_on_a_strong_correlation(exact_fit):
     s = exact_fit.correlation()
     assert np.abs(s).min() > 0.1
     fisher = exact_fit.bayes_factor()
-    assert np.isfinite(fisher) and fisher > 1e4
     assert fisher == exact_fit.bayes_factor(method="fisher")
+    # The draws show that the Bayes factor is at least a few tens: a lower bound, which
+    # the true value (about 1e7 for this posterior) exceeds by orders of magnitude.
+    res = exact_fit.bayes_factor(details=True)
+    assert res.bf10 == fisher and res.is_lower_bound and res.n_local < 1.0
+    assert 2 < fisher < 300
+    # The extrapolation is the order of magnitude, and errs upwards for real posteriors.
+    assert np.isfinite(res.extrapolated) and res.extrapolated > 1e4
     old = exact_fit.bayes_factor(method="kde")
     assert old > 1e4 or np.isinf(old)
+    assert not exact_fit.bayes_factor(method="kde", details=True).is_lower_bound
     assert exact_fit.prob_outside_rope(rope=0.3) > 0.98
     assert exact_fit.prob_outside_rope(rope=0.3) == np.mean(np.abs(s) > 0.3)
     assert exact_fit.prob_outside_rope(rope=0.3, ref_val=0.7) < 0.5
     df = exact_fit.correlation_summary(rope=0.3)
     assert df.loc["a~b", "prob_outside_rope"] == exact_fit.prob_outside_rope(rope=0.3)
     assert df.loc["a~b", "bf10"] == pytest.approx(fisher)
-    assert exact_fit.correlation_summary(bf_method="kde").loc["a~b", "bf10"] == pytest.approx(old)
+    assert df.loc["a~b", "bf10_is_lower_bound"]
+    old_df = exact_fit.correlation_summary(bf_method="kde")
+    assert old_df.loc["a~b", "bf10"] == pytest.approx(old)
+    assert not old_df.loc["a~b", "bf10_is_lower_bound"]
 
 
 @slow
@@ -476,22 +493,30 @@ def test_bayes_factor_estimators_agree_on_a_weak_correlation():
     # estimator of pybaycor 0.3 is reliable. The new default must agree with it.
     data = make_gaussian_data(40, 0.25, seed=3)
     bc = fit_nuts(BayesianCorrelation(data, names=["a", "b"]), seed=3, draws=1500, tune=600)
-    s = bc.correlation()
-    assert 0.005 < min(np.mean(s < 0), np.mean(s > 0))  # zero is not in the far tail
-    fisher, old = bc.bayes_factor(), bc.bayes_factor(method="kde")
-    assert 0.02 < old < 200
-    assert fisher == pytest.approx(old, rel=0.25)
+    res, old = bc.bayes_factor(details=True), bc.bayes_factor(method="kde")
+    assert old > 0 and np.isfinite(res.bf10)
+    if res.is_lower_bound:
+        # Zero ended up beyond the draws of this fit after all. Then only the bound can
+        # be compared: it must not claim more than the kernel estimate, within its noise.
+        assert res.bf10 < 2.0 * old
+    else:
+        assert res.bf10 == pytest.approx(old, rel=0.25)
+        assert res.extrapolated == res.bf10
 
 
 @slow
 @pytest.mark.parametrize(("n_dim", "eta"), [(3, 2.0), (4, 1.0)])
 def test_lkj_prior_marginal_is_the_one_the_bayes_factor_uses(n_dim, eta):
     # The Bayes factor divides by the prior density of one coefficient, taken to be
-    # (r + 1) / 2 ~ Beta(a, a) with a = eta - 1 + n_dim / 2. Sample the prior that the
-    # model declares (through its log-density, as a fit does) and compare every pair.
+    # (r + 1) / 2 ~ Beta(a, a) with a = eta - 1 + n_dim / 2. Sample the prior as
+    # build_model declares it (half-Cauchy scales; through its log-density, as a fit
+    # does) and compare every pair. The second moment E[r^2] = 1 / (2a + 1) is what
+    # tells a from its neighbours: the tolerance is 0.4 of the gap to a +- 1/2, and
+    # four or more standard errors of the estimate.
     import pymc as pm
     from scipy import stats as sps
 
+    from pybaycor.model import DEFAULT_PRIORS
     from pybaycor.stats import lkj_marginal_density
 
     with pm.Model():
@@ -499,28 +524,31 @@ def test_lkj_prior_marginal_is_the_one_the_bayes_factor_uses(n_dim, eta):
             "chol",
             n=n_dim,
             eta=eta,
-            sd_dist=pm.HalfNormal.dist(sigma=1.0, shape=(n_dim,)),
+            sd_dist=pm.HalfCauchy.dist(beta=DEFAULT_PRIORS["sigma"], shape=(n_dim,)),
             compute_corr=True,
         )
         idata = pm.sample(
             draws=3000,
             tune=1000,
-            chains=2,
+            chains=4,
             cores=1,
             random_seed=17,
             nuts_sampler="pymc",
             progressbar=False,
             compute_convergence_checks=False,
-            target_accept=0.95,  # the standard deviations below need well-mixed chains
+            target_accept=0.95,  # the moments below need well-mixed chains
         )
     corr = idata["posterior"]["chol_corr"].to_numpy().reshape(-1, n_dim, n_dim)
     a = eta - 1.0 + n_dim / 2.0
     dist = sps.beta(a, a)
     central = dist.cdf(0.6) - dist.cdf(0.4)  # P(|r| < 0.2)
+    second = 1.0 / (2.0 * a + 1.0)
+    gap = min(1.0 / (2.0 * a) - second, second - 1.0 / (2.0 * a + 2.0))
     for i in range(n_dim):
         for j in range(i + 1, n_dim):
             r = corr[:, i, j]
-            assert r.std() == pytest.approx(np.sqrt(1.0 / (2.0 * a + 1.0)), abs=0.035)
+            assert abs(r.mean()) < 0.03
+            assert np.mean(r**2) == pytest.approx(second, abs=0.4 * gap)
             assert np.mean(np.abs(r) < 0.2) == pytest.approx(central, abs=0.04)
             # The density at zero, as a Bayes factor estimates it from draws.
             dens0 = sps.gaussian_kde(r).evaluate([0.0])[0]

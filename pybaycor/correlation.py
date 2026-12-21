@@ -17,7 +17,15 @@ from numpy.typing import ArrayLike
 from .data import CorrelationData, Standardisation
 from .inference import Method, NutsSampler, fit_model
 from .model import ModelInfo, build_model, set_model_values
-from .stats import bayes_factor, correlation_samples, correlation_summary, prob_outside_rope
+from .stats import (
+    BayesFactorDetails,
+    _effective_draws,
+    _posterior,
+    bayes_factor,
+    correlation_samples,
+    correlation_summary,
+    prob_outside_rope,
+)
 
 __all__ = [
     "BayesianCorrelation",
@@ -443,7 +451,10 @@ class BayesianCorrelation:
         probability of a positive correlation and the Savage-Dickey Bayes factor
         against zero correlation. ``rope=0.1`` adds the posterior probability that
         the correlation is larger in size than 0.1, and ``bf_method="kde"`` selects
-        the density estimator of pybaycor 0.3 for the Bayes factor.
+        the density estimator of pybaycor 0.3 for the Bayes factor. Where the column
+        ``bf10_is_lower_bound`` is true, ``bf10`` is a lower bound: the draws do not
+        reach the null value, so they show that the Bayes factor is at least that
+        large, not how large it is.
         """
         idata = self._require_fit()
         kwargs.setdefault("eta", float(self.info.priors["eta"]))
@@ -455,19 +466,35 @@ class BayesianCorrelation:
         return correlation_samples(self._require_fit(), i, j)
 
     def bayes_factor(
-        self, i: int = 0, j: int = 1, ref_val: float = 0.0, *, method: str = "fisher"
-    ) -> float:
+        self,
+        i: int = 0,
+        j: int = 1,
+        ref_val: float = 0.0,
+        *,
+        method: str = "fisher",
+        details: bool = False,
+    ) -> float | BayesFactorDetails:
         """Savage-Dickey Bayes factor ``BF10`` for ``corr[i, j] != ref_val``.
 
         ``method`` selects the estimator of the posterior density, see
-        :func:`pybaycor.stats.bayes_factor`.
+        :func:`pybaycor.stats.bayes_factor`. With the default, ``"fisher"``, the value
+        is a **lower bound** on the Bayes factor when too few draws lie around
+        ``ref_val`` to estimate the posterior density there, which is the case for
+        every clearly detected correlation. ``details=True`` returns a
+        :class:`~pybaycor.stats.BayesFactorDetails` that says whether it is
+        (``is_lower_bound``) and carries an extrapolated point value, an order of
+        magnitude at best. The number of draws is the effective sample size of the
+        coefficient, as in :meth:`correlation_summary`.
         """
+        idata = self._require_fit()
         return bayes_factor(
-            self.correlation(i, j),
+            correlation_samples(idata, i, j),
             eta=float(self.info.priors["eta"]),
             n_dim=self.ndim,
             ref_val=ref_val,
             method=method,
+            ess=_effective_draws(_posterior(idata), i, j) if method == "fisher" else None,
+            details=details,
         )
 
     def prob_outside_rope(

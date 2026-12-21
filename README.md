@@ -168,7 +168,8 @@ reported quantities are transformed back to data units.
 
 `correlation_summary()` reports `prob_positive`, the posterior probability that the
 correlation exceeds zero, and `bf10`, the Savage-Dickey Bayes factor for a non-zero
-correlation. `correlation_summary(rope=0.1)` adds `prob_outside_rope`, the posterior
+correlation. Where the posterior draws do not reach zero, `bf10` is a lower bound and
+`bf10_is_lower_bound` says so. `correlation_summary(rope=0.1)` adds `prob_outside_rope`, the posterior
 probability that the correlation is larger in size than a threshold of your choice.
 Its interval is ArviZ's default, an 89% equal-tailed interval; pass e.g.
 `correlation_summary(ci_prob=0.95, ci_kind="hdi")` for another. A parametric-bootstrap

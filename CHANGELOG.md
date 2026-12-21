@@ -11,19 +11,30 @@ All notable changes to pybaycor are documented here. The format follows
 - **The Bayes factor is estimated differently, so reported `bf10` values change**
   ([#25](https://github.com/pscicluna/pybaycor/issues/25)). The quantity is the same
   Savage-Dickey ratio; what changes is the estimate of the posterior density at the
-  null value. It is now made on the Fisher scale `z = atanh(rho)`: a kernel density
-  estimate where draws surround the null value, blended into a Normal tail (fitted to
-  two quantiles of `z` on the side of the null value) where few draws are near it.
-  - Where zero is in the bulk of the posterior, values change by up to about ten
-    per cent.
-  - Where zero is in the tail, values were dominated by noise and are now stable to
-    within a factor of a few; they can differ from the old ones by orders of
-    magnitude, and fewer are `inf`. Such values are extrapolations: read them as
-    orders of magnitude.
+  null value, which is now made on the Fisher scale `z = atanh(rho)`.
+  - Where the null value is in the bulk of the posterior, a kernel density estimate
+    of `z` is used. Values change by a few per cent for posteriors of moderate width,
+    and by a factor of two or more for wide posteriors with the null value close to
+    -1 or 1, where the old estimate was biased by the boundary.
+  - **Where too few draws lie near the null value, `bf10` is now a lower bound** and
+    not an estimate: the largest Bayes factor that the draws support. The new column
+    `bf10_is_lower_bound` of `correlation_summary()` flags it. Old values there were
+    dominated by noise, often `inf`; the new ones are finite and limited by the number
+    of draws, to a few tens or hundreds for 4000 draws. Every strongly detected
+    correlation is in this case.
+  - `bayes_factor(..., details=True)` returns the value, the flag, an extrapolated
+    value (a Normal tail on the Fisher scale) and the number of draws around the null
+    value. The extrapolated value is an order of magnitude at best and overstates the
+    evidence for real posteriors; see the model page.
+  - `bayes_factor(..., ess=...)` takes the effective sample size, which
+    `correlation_summary()` and `BayesianCorrelation.bayes_factor()` supply from
+    ArviZ, so that autocorrelated chains give a weaker bound.
   - `bayes_factor(..., method="kde")`, `BayesianCorrelation.bayes_factor(method="kde")`
     and `correlation_summary(bf_method="kde")` give the previous estimator.
 - `bayes_factor` raises `ValueError` for a `ref_val` outside `(-1, 1)`; it used to
-  return 0, `nan` or `inf` depending on the samples.
+  return 0, `nan` or `inf` depending on the samples. It also raises `ValueError` for
+  samples that contain `nan`, and returns `nan` for samples that are all equal,
+  whichever the method.
 
 ### Added
 
@@ -31,7 +42,9 @@ All notable changes to pybaycor are documented here. The format follows
   correlation is larger in size than a threshold: as a function, as
   `BayesianCorrelation.prob_outside_rope(i, j, rope=...)`, and as the column
   `prob_outside_rope` of `correlation_summary(rope=...)`. There is no default
-  threshold, and the column is absent unless `rope` is given.
+  threshold, and the column is absent unless `rope` is given. `rope` is the
+  half-width of a closed region centred on `ref_val`; values that are not positive
+  finite numbers, or that cover every correlation, raise `ValueError`.
 - The model page describes the four measures of significance side by side, and what
   each depends on.
 
