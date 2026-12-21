@@ -109,8 +109,22 @@ ppc["observed_data"][
 
 Without `draws` there is one replicated data set per posterior draw, which for a
 default fit of a large data set is a large array (4000 draws of 1000 points in 5
-variables take about 180 MB) and takes correspondingly long. A few hundred replicated
+variables take about 200 MB) and takes correspondingly long. A few hundred replicated
 data sets are enough for most checks.
+
+With `draws=`, the posterior draws are picked at random and the replicated data sets
+are numbered from 0, so their `draw` labels say nothing about the trace: arithmetic
+between `ppc["posterior_predictive"]["obs"]` and a variable of `bc.trace` would align
+on those labels and pair each replicated data set with the wrong parameters, without
+an error. The variables `posterior_chain` and `posterior_draw` record the position of
+the draw that each replicated data set was simulated from:
+
+```python
+pp = ppc["posterior_predictive"]
+mu_used = bc.trace["posterior"]["mu"].isel(
+    chain=pp["posterior_chain"].variable, draw=pp["posterior_draw"].variable
+)  # dims: chain, draw, feature; aligned with pp["obs"]
+```
 
 Each replicated data set uses one posterior draw of `mu`, `cov` and, where present,
 `nu` and `error_scale`. New true values are drawn for every data point from the
@@ -122,7 +136,7 @@ model of the corresponding entry of the input:
 | exact | the new true value |
 | uncertain | the new true value plus two-piece Normal noise with the quoted uncertainties (times the error-scale factor, if inferred) |
 | upper or lower limit | simulated as above, then compared with the limit of that entry: beyond the limit (below an upper limit, above a lower limit) it is censored again and recorded as the limit; otherwise it is a measurement with the simulated value |
-| interval | simulated as above, then compared with the two bounds: between them it is censored again and recorded as the value the input stores for the entry (the value given with it or, when none was given, its upper bound); otherwise it is a measurement with the simulated value |
+| interval | simulated as above, then compared with the two bounds: between them it is censored again and recorded as the midpoint of the two bounds, where `plot_data()` also places it; otherwise it is a measurement with the simulated value |
 | missing | missing (`NaN`) |
 
 The result is a new `xarray.DataTree`; the trace is not changed. The simulation is
@@ -140,10 +154,13 @@ Three points to keep in mind:
 * A censored entry is recorded by one number, in `observed_data` and in the
   replicated data alike, so the two are compared like for like: an upper or a lower
   limit by its limit (also where the input stores another value for the entry, such
-  as a value of 5 given with `upper=3`), an interval by the stored value. The group
+  as a value of 5 given with `upper=3`), an interval by the midpoint of its bounds,
+  whatever value the input stores for it. The group
   `censoring` holds the masks: `ppc["censoring"]["predictive"]` for the replicated
   data sets and
-  `ppc["censoring"]["observed"]` for the input. With `recensor=False` the censored
+  `ppc["censoring"]["observed"]` for the input, and the kind of censoring of each
+  entry in `predictive_kind` and `observed_kind` (`0` not censored, `-1` upper limit,
+  `1` lower limit, `2` interval). With `recensor=False` the censored
   entries keep their simulated values instead, which shows what the model predicts
   behind the limits.
 * Only entries that are censored in the input have a known limit, so only those can

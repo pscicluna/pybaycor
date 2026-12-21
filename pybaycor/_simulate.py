@@ -198,9 +198,10 @@ def recorded_values(data: CorrelationData) -> NDArray[np.float64]:
     * an upper limit by its limit ``data.upper`` and a lower limit by its limit
       ``data.lower``. This is not always the stored value ``data.values``: an entry
       given as the value 5 with an explicit ``upper=3`` stores 5 and is recorded as 3;
-    * an interval-censored entry has two limits and no single one to record. It is
-      recorded by its stored value, which is the value given with it or, when none was
-      given, its upper bound.
+    * an interval-censored entry by the midpoint of its two bounds, whatever value the
+      input stores for it (its upper bound when no value was given, its lower bound for
+      a lower limit given with an explicit ``upper=``, or any value given with it).
+      :func:`~pybaycor.plotting.plot_data` places such entries at the same point.
 
     Examples
     --------
@@ -208,22 +209,26 @@ def recorded_values(data: CorrelationData) -> NDArray[np.float64]:
     >>> from pybaycor import CorrelationData
     >>> from pybaycor._simulate import recorded_values
     >>> values = np.array([[0.0, 5.0], [1.0, 0.1], [2.0, np.nan], [3.0, 1.0]])
-    >>> lower = [[np.nan, np.nan], [np.nan, -0.5], [np.nan, -0.5], [np.nan, np.nan]]
+    >>> lower = [[np.nan, np.nan], [np.nan, -0.5], [np.nan, -0.7], [np.nan, np.nan]]
     >>> upper = [[np.nan, 3.0], [np.nan, 0.5], [np.nan, 0.5], [np.nan, np.nan]]
     >>> cd = CorrelationData(values, lower=lower, upper=upper)
     >>> recorded_values(cd)[:, 1]
-    array([3. , 0.1, 0.5, 1. ])
+    array([ 3. ,  0. , -0.1,  1. ])
     """
     out = data.values.copy()
-    up, lo = data.is_upper_limit, data.is_lower_limit
+    up, lo, iv = data.is_upper_limit, data.is_lower_limit, data.is_interval
     out[up] = data.upper[up]
     out[lo] = data.lower[lo]
+    out[iv] = 0.5 * (data.lower[iv] + data.upper[iv])
     return out
 
 
 def apply_pattern(
-    data: CorrelationData, sim: ArrayLike, *, recensor: bool = True
-) -> tuple[NDArray[np.float64], NDArray[np.bool_]]:
+    data: CorrelationData, sim: ArrayLike, *, recensor: bool = True, return_kind: bool = False
+) -> (
+    tuple[NDArray[np.float64], NDArray[np.bool_]]
+    | tuple[NDArray[np.float64], NDArray[np.bool_], NDArray[np.int8]]
+):
     """Give simulated measurements the censoring and missing pattern of ``data``.
 
     An entry that is censored in ``data`` has known limits, so its simulated
@@ -231,7 +236,7 @@ def apply_pattern(
     (below an upper limit, above a lower limit, between the two bounds of an interval)
     it would again have been reported as censored, and it is recorded as
     :func:`recorded_values` records the censored entries of ``data``: an upper or a
-    lower limit by its limit, an interval by the value stored for it. Otherwise it
+    lower limit by its limit, an interval by the midpoint of its bounds. Otherwise it
     would have been reported as a measurement and keeps its simulated value. Entries
     that are observed in ``data`` have no known limit and always keep their simulated
     value. Missing entries become ``NaN``.
@@ -246,6 +251,8 @@ def apply_pattern(
         Compare the entries that are censored in ``data`` with their limits. With
         ``False`` they keep their simulated values and only the missing pattern is
         applied.
+    return_kind : bool, default False
+        Also return the kind of censoring of every entry.
 
     Returns
     -------
@@ -253,6 +260,11 @@ def apply_pattern(
         The simulated data set.
     censored : ndarray of bool, shape (n_points, n_dim)
         Which entries of ``values`` are censored (all ``False`` without ``recensor``).
+    kind : ndarray of int8, shape (n_points, n_dim)
+        Only with ``return_kind``: the kind of censoring of each entry, in the codes of
+        :attr:`CorrelationData.censoring <pybaycor.data.CorrelationData>` (0 not
+        censored, -1 upper limit, 1 lower limit, 2 interval). A censored entry of the
+        simulated data set has the kind it has in ``data``.
 
     Examples
     --------
@@ -283,7 +295,10 @@ def apply_pattern(
         sim = np.where(censored, recorded_values(data), sim)
     else:
         censored = np.zeros(data.shape, dtype=bool)
-    return np.where(data.is_missing, np.nan, sim), censored
+    values = np.where(data.is_missing, np.nan, sim)
+    if return_kind:
+        return values, censored, np.where(censored, data.censoring, 0).astype(np.int8)
+    return values, censored
 
 
 def simulate_data(
@@ -347,7 +362,11 @@ def simulate_data(
     with warnings.catch_warnings():
         # The real data already raised the warnings about its missing pattern; do not
         # repeat them for every simulated data set.
-        for pattern in (".*weakly identified", ".*every variable missing"):
+        for pattern in (
+            ".*weakly identified",
+            ".*every variable missing",
+            ".*outside its bounds",
+        ):
             warnings.filterwarnings("ignore", message=pattern, category=UserWarning)
         return CorrelationData(
             sim,

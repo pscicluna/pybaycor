@@ -18,9 +18,11 @@ All notable changes to pybaycor are documented here. The format follows
   likelihood is expressed in the PyMC model. The result is an `xarray.DataTree` with
   `posterior_predictive` and `observed_data` groups, which hold all variables in one
   `(point, feature)` array with `NaN` for missing entries (`observed_data` holds the
-  input as it is recorded for the comparison: a one-sided limit by its limit), and a
-  `censoring` group
-  with the masks of censored entries. It is not meant to be passed to the
+  input as it is recorded for the comparison: a one-sided limit by its limit, an
+  interval by the midpoint of its bounds), and a `censoring` group with the masks of
+  censored entries and the kind of censoring of each. With `draws=`, the variables
+  `posterior_chain` and `posterior_draw` record which posterior draw each replicated
+  data set was simulated from. It is not meant to be passed to the
   `arviz.plot_ppc_*` functions as it is, because they would pool the variables into
   one distribution.
 
@@ -32,6 +34,8 @@ All notable changes to pybaycor are documented here. The format follows
   a `ValueError` for a non-finite mean, scale or covariance, for a `nu` that is not
   finite and positive and for error-scale factors that are not finite and positive
   (a diverged or failed fit), instead of returning `NaN` data.
+- `CorrelationData` warns when an interval-censored entry is given a value outside
+  its bounds. The value is still accepted, because the model uses only the bounds.
 
 ## [0.3.2] - 2026-12-20
 

@@ -391,6 +391,24 @@ class CorrelationData:
         values = np.where(no_point & has_hi, hi, values)
         values = np.where(no_point & has_lo & ~has_hi, lo, values)
 
+        # The model uses only the bounds of an interval-censored entry. A value given
+        # with it that lies outside them is accepted, since nothing depends on it, but
+        # it is most likely a mistake in the bounds or in the value.
+        outside = (cens == INTERVAL) & np.isfinite(values) & ((values < lo) | (values > hi))
+        if np.any(outside):
+            i0, j0 = (int(v) for v in np.argwhere(outside)[0])
+            more = int(outside.sum()) - 1
+            warnings.warn(
+                f"Interval-censored entry ({i0}, {j0})"
+                + (f" and {more} more" if more else "")
+                + f" has a value ({values[i0, j0]:g}) outside its bounds "
+                f"({lo[i0, j0]:g}, {hi[i0, j0]:g}). The model uses only the bounds; "
+                "plots and posterior predictive checks show such an entry at the "
+                "midpoint of its bounds",
+                UserWarning,
+                skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
+            )
+
         self.values = values
         self.sigma_lower = s_lo
         self.sigma_upper = s_hi

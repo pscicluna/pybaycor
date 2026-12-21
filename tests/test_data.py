@@ -319,6 +319,32 @@ class TestCensoring:
         with pytest.raises(ValueError, match="lower < upper"):
             CorrelationData(x, lower=lo, upper=hi)
 
+    def test_value_outside_its_interval_warns(self, x):
+        # The model uses only the bounds, so the value is accepted; it is most likely
+        # a mistake, and it is not where plots and predictive checks show the entry.
+        lo = np.full(x.shape, np.nan)
+        hi = np.full(x.shape, np.nan)
+        lo[0, 0], hi[0, 0] = 1.0, 3.0
+        lo[2, 1], hi[2, 1] = 1.0, 3.0
+        values = x.copy()
+        values[0, 0], values[2, 1] = 5.0, 0.0
+        with pytest.warns(UserWarning, match=r"entry \(0, 0\) and 1 more has a value \(5\)") as rec:
+            cd = CorrelationData(values, lower=lo, upper=hi)
+        assert "outside its bounds (1, 3)" in str(rec[0].message)
+        assert rec[0].filename == __file__  # attributed to the caller
+        assert cd.values[0, 0] == 5.0 and cd.is_interval[0, 0]
+        # Inside or on the bounds, or without a value, there is nothing to report.
+        for inside in (1.0, 2.0, 3.0, np.nan):
+            values[0, 0] = values[2, 1] = inside
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                CorrelationData(values, lower=lo, upper=hi)
+        # One-sided limits may store any value (the quoted limit is what counts).
+        values[0, 0] = values[2, 1] = 5.0
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            CorrelationData(values, upper=hi)
+
     def test_nan_in_observed_entry_is_missing(self, x):
         xx = x.copy()
         xx[4, 1] = np.nan

@@ -36,6 +36,7 @@ def mixed_data(n: int = 40, seed: int = 0) -> CorrelationData:
     lower = np.full((n, 3), np.nan)
     upper = np.full((n, 3), np.nan)
     lower[20, 1], upper[20, 1] = -0.5, 0.5  # interval
+    values[20, 1] = 0.1  # a value inside it (set after the draws above)
     return CorrelationData(
         values, sigma_lower=s_lo, sigma_upper=s_hi, censoring=censoring, lower=lower, upper=upper
     )
@@ -435,7 +436,10 @@ def test_recensored_entries_record_the_limit_not_the_stored_value():
     d = CorrelationData(values, lower=lower, upper=upper, censoring=censoring)
     np.testing.assert_array_equal(d.values[:2, 1], [5.0, 1.0])
     recorded = recorded_values(d)
-    np.testing.assert_array_equal(recorded[:, 1], [3.0, 2.0, 0.1, 0.5, 1.5, 0.0])
+    # The two intervals (-0.5, 0.5) are recorded by their midpoint, whether a value
+    # was given with them (0.1) or not (stored as the upper bound 0.5).
+    np.testing.assert_array_equal(d.values[2:4, 1], [0.1, 0.5])
+    np.testing.assert_array_equal(recorded[:, 1], [3.0, 2.0, 0.0, 0.0, 1.5, 0.0])
     np.testing.assert_array_equal(recorded[:, 0], d.values[:, 0])
     assert recorded is not d.values and d.values[0, 1] == 5.0  # the data are not modified
     # Simulated measurements inside every censoring interval...
@@ -444,11 +448,54 @@ def test_recensored_entries_record_the_limit_not_the_stored_value():
     rep, censored = apply_pattern(d, sim)
     np.testing.assert_array_equal(censored[:, 1], [True, True, True, True, True, False])
     np.testing.assert_array_equal(rep[:, 1], recorded[:, 1])
+    rep_k, censored_k, kind = apply_pattern(d, sim, return_kind=True)
+    np.testing.assert_array_equal(rep_k, rep)
+    np.testing.assert_array_equal(censored_k, censored)
+    assert kind.dtype == np.int8
+    np.testing.assert_array_equal(kind[:, 1], [-1, 1, 2, 2, -1, 0])
+    np.testing.assert_array_equal(kind[:, 0], 0)
     # ...and outside: between the limit 3 and the stored 5 is a detection.
     sim[:5, 1] = [4.0, 1.5, 0.7, -0.9, 1.6]
-    rep, censored = apply_pattern(d, sim)
-    assert not censored.any()
+    rep, censored, kind = apply_pattern(d, sim, return_kind=True)
+    assert not censored.any() and not kind.any()
     np.testing.assert_array_equal(rep, sim)
+    _, _, kind = apply_pattern(d, np.zeros((6, 2)), recensor=False, return_kind=True)
+    assert not kind.any()
+
+
+@pytest.mark.parametrize(
+    ("value", "flag", "lower", "upper", "stored"),
+    [
+        (np.nan, 0, 1.0, 3.0, 3.0),  # no value: the upper bound is stored
+        (1.0, 1, np.nan, 3.0, 1.0),  # a lower limit with upper=: the lower bound
+        (2.5, 0, 1.0, 3.0, 2.5),  # a value inside the bounds
+        (5.0, 0, 1.0, 3.0, 5.0),  # a value outside them (accepted with a warning)
+    ],
+)
+def test_an_interval_is_recorded_by_its_midpoint(value, flag, lower, upper, stored):
+    """However the interval (1, 3) is entered, it is recorded where plot_data puts it."""
+    values = np.zeros((4, 2))
+    values[0, 1] = value
+    censoring = np.zeros((4, 2), dtype=int)
+    censoring[0, 1] = flag
+    lo = np.full((4, 2), np.nan)
+    hi = np.full((4, 2), np.nan)
+    lo[0, 1], hi[0, 1] = lower, upper
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*outside its bounds")
+        d = CorrelationData(values, censoring=censoring, lower=lo, upper=hi)
+    assert d.is_interval[0, 1] and (d.lower[0, 1], d.upper[0, 1]) == (1.0, 3.0)
+    assert d.values[0, 1] == stored
+    assert recorded_values(d)[0, 1] == 2.0
+    sim = np.full((4, 2), 1.2)
+    rep, censored = apply_pattern(d, sim)
+    assert censored[0, 1] and rep[0, 1] == 2.0
+    # A data set simulated for null_pvalue() keeps the stored value and does not
+    # repeat the warning about it.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        again = simulate_data(d, np.zeros(2), np.random.default_rng(0), stds=np.ones(2))
+    assert again.values[0, 1] == stored and again.is_interval[0, 1]
 
 
 def test_apply_pattern_without_recensoring():

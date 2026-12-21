@@ -117,12 +117,32 @@ class TestEveryModelCase:
         np.testing.assert_array_equal(rep["point"].values, np.arange(N))
         obs = ppc["observed_data"]["obs"]
         assert obs.dims == ("point", "feature")
-        # In these fits every limit is the stored value of its entry.
-        np.testing.assert_array_equal(obs.values, bc.data.values)
+        # In these fits every one-sided limit is the stored value of its entry, and
+        # the one interval is centred on its stored value.
+        iv = bc.data.is_interval
+        np.testing.assert_array_equal(obs.values[~iv], bc.data.values[~iv])
+        np.testing.assert_allclose(obs.values[iv], bc.data.values[iv], rtol=1e-12)
+        np.testing.assert_array_equal(obs.values[iv], 0.5 * (bc.data.lower[iv] + bc.data.upper[iv]))
         flags = ppc["censoring"]
         assert flags["predictive"].dims == PREDICTIVE_DIMS
         assert flags["predictive"].dtype == bool
         np.testing.assert_array_equal(flags["observed"].values, bc.data.is_censored)
+        # The kind of censoring: the codes of CorrelationData.censoring, 0 elsewhere.
+        assert flags["predictive_kind"].dims == PREDICTIVE_DIMS
+        assert flags["observed_kind"].dims == ("point", "feature")
+        assert flags["predictive_kind"].dtype == np.int8
+        assert flags["observed_kind"].dtype == np.int8
+        np.testing.assert_array_equal(flags["observed_kind"].values, bc.data.censoring)
+        kind = flags["predictive_kind"].values
+        np.testing.assert_array_equal(kind != 0, flags["predictive"].values)
+        expected = np.broadcast_to(bc.data.censoring, kind.shape)
+        np.testing.assert_array_equal(kind[kind != 0], expected[kind != 0])
+        # Which posterior draw each replicated data set came from (a MAP fit has one).
+        pp = ppc["posterior_predictive"]
+        for name in ("posterior_chain", "posterior_draw"):
+            assert pp[name].dims == ("chain", "draw")
+            assert pp[name].dtype.kind == "i"
+            np.testing.assert_array_equal(pp[name].values, 0)
 
     def test_fit_is_left_unchanged(self, fits, case):
         bc = fits[case]
@@ -294,6 +314,34 @@ def test_draws_with_replacement_only_when_needed(fit_observed):
     assert rep.shape == (1, 20, N, 2)
 
 
+@pytest.mark.parametrize("draws", [5, 8, 20])
+def test_draws_record_the_posterior_draw_they_used(fit_observed, draws):
+    """``posterior_chain`` and ``posterior_draw`` pair a replicate with its parameters."""
+    n_chain, n_draw = 2, 4
+    many = with_repeated_draws(fit_observed, n_chain=n_chain, n_draw=n_draw)
+    post = many.trace["posterior"].to_dataset()
+    tags = np.arange(n_chain * n_draw).reshape(n_chain, n_draw)
+    mu = post["mu"] + xr.DataArray(1000.0 * tags, dims=("chain", "draw"))
+    many.trace = xr.DataTree.from_dict({"posterior": post.assign(mu=mu)})
+    pp = many.sample_posterior_predictive(draws=draws, random_seed=9)["posterior_predictive"]
+    chain, draw = pp["posterior_chain"].values, pp["posterior_draw"].values
+    assert chain.shape == draw.shape == (1, draws)
+    assert ((chain >= 0) & (chain < n_chain)).all() and ((draw >= 0) & (draw < n_draw)).all()
+    used = np.round(pp["obs"].values[0].mean(axis=(1, 2)) / 1000.0).astype(int)
+    np.testing.assert_array_equal(tags[chain[0], draw[0]], used)
+    # The labels of the replicates, by contrast, say nothing about the posterior...
+    np.testing.assert_array_equal(pp["draw"].values, np.arange(draws))
+    # ...and the recorded positions select the parameters behind each replicate, as
+    # the docstring shows, aligned with the replicates.
+    mu_used = many.trace["posterior"]["mu"].isel(
+        chain=pp["posterior_chain"].variable, draw=pp["posterior_draw"].variable
+    )
+    assert mu_used.dims == ("chain", "draw", "feature")
+    residual = pp["obs"] - mu_used
+    assert residual.shape == pp["obs"].shape
+    assert float(np.abs(residual).max()) < 100.0  # the tags of 1000 per draw are gone
+
+
 @pytest.mark.parametrize(
     "draws",
     [
@@ -378,6 +426,11 @@ def test_default_maps_chains_and_draws():
     np.testing.assert_array_equal(rep["chain"].values, [5, 6, 7])
     np.testing.assert_array_equal(rep["draw"].values, [20, 21, 22, 23])
     np.testing.assert_allclose(rep.values.mean(axis=2), shift, atol=1.0)
+    # The recorded positions number the posterior draws in order (positions, not the
+    # coordinate labels 5..7 and 20..23).
+    pp = bc.sample_posterior_predictive(random_seed=36)["posterior_predictive"]
+    np.testing.assert_array_equal(pp["posterior_chain"].values, tags // n_draw)
+    np.testing.assert_array_equal(pp["posterior_draw"].values, tags % n_draw)
 
 
 @pytest.mark.parametrize("standardize", [True, False])
@@ -426,7 +479,7 @@ def test_explicit_limits_that_differ_from_the_values():
     upper = np.full((n, 2), np.nan)
     data[0, 0], upper[0, 0] = 5.0, 3.0  # upper limit 3 stored with the value 5
     data[1, 0], lower[1, 0] = -7.0, -3.0  # lower limit -3 stored with the value -7
-    data[2, 0], lower[2, 0], upper[2, 0] = 0.25, -3.0, 3.0  # interval with a value
+    data[2, 0], lower[2, 0], upper[2, 0] = 1.0, -3.0, 3.5  # interval with a value
     data[3, 0], lower[3, 0], upper[3, 0] = np.nan, -3.0, 3.0  # interval without one
     data[4:, 0] = np.linspace(-1.0, 1.0, n - 4)
     trace = posterior_tree([0.0, 0.0], np.eye(2))
@@ -435,15 +488,21 @@ def test_explicit_limits_that_differ_from_the_values():
     assert d.values[0, 0] == 5.0 and d.values[1, 0] == -7.0
     ppc = bc.sample_posterior_predictive(draws=200, random_seed=39)
     obs = ppc["observed_data"]["obs"].values
-    np.testing.assert_array_equal(obs[:4, 0], [3.0, -3.0, 0.25, 3.0])
+    # An interval is recorded by the midpoint of its bounds, not by the stored value
+    # (1, and the upper bound 3 where no value was given).
+    np.testing.assert_array_equal(obs[:4, 0], [3.0, -3.0, 0.25, 0.0])
+    np.testing.assert_array_equal(ppc["censoring"]["observed_kind"].values[:5, 0], [-1, 1, 2, 2, 0])
     np.testing.assert_array_equal(obs[4:], d.values[4:])
     rep = ppc["posterior_predictive"]["obs"].values[0]
     censored = ppc["censoring"]["predictive"].values[0]
-    for row, value in enumerate([3.0, -3.0, 0.25, 3.0]):
+    kind = ppc["censoring"]["predictive_kind"].values[0]
+    for row, (value, code) in enumerate([(3.0, -1), (-3.0, 1), (0.25, 2), (0.0, 2)]):
         flag = censored[:, row, 0]
         # With limits at 3 sd nearly every replicate of these entries is censored.
         assert flag.mean() > 0.9
         np.testing.assert_array_equal(rep[flag, row, 0], value)
+        np.testing.assert_array_equal(kind[flag, row, 0], code)
+        np.testing.assert_array_equal(kind[~flag, row, 0], 0)
     # The simulated measurements behind the limits are available without recensoring.
     free = bc.sample_posterior_predictive(draws=200, random_seed=39, recensor=False)
     assert np.abs(free["posterior_predictive"]["obs"].values[0][:, :4, 0]).max() < 10.0

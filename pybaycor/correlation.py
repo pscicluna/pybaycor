@@ -512,8 +512,8 @@ class BayesianCorrelation:
         an upper limit by its limit (``data.upper``) and a lower limit by its limit
         (``data.lower``), also where the input stores another value for the entry (a
         value of 5 given with ``upper=3`` is recorded as 3). An interval-censored entry
-        has two limits; it is recorded by the value the input stores for it, which is
-        the value given with the entry or, when none was given, its upper bound.
+        has two limits; it is recorded by the midpoint of its bounds, which is also
+        where :meth:`plot_data` places it, whatever value the input stores for it.
 
         Parameters
         ----------
@@ -537,7 +537,11 @@ class BayesianCorrelation:
             A new tree (the trace is not modified) with three groups:
 
             * ``posterior_predictive``: the variable ``obs`` with dims
-              ``(chain, draw, point, feature)``, the replicated data sets;
+              ``(chain, draw, point, feature)``, the replicated data sets, and the
+              integer variables ``posterior_chain`` and ``posterior_draw`` with dims
+              ``(chain, draw)``: the positions, along the ``chain`` and ``draw``
+              dimensions of the posterior, of the draw each replicated data set was
+              simulated from (see the Notes);
             * ``observed_data``: the variable ``obs`` with dims ``(point, feature)``,
               the input as it is recorded for the comparison. This is the value of a
               measured entry, the number described above for a censored entry (the
@@ -545,7 +549,11 @@ class BayesianCorrelation:
               ``NaN`` for a missing entry;
             * ``censoring``: boolean masks of the censored entries, ``predictive``
               with dims ``(chain, draw, point, feature)`` for the replicated data sets
-              and ``observed`` with dims ``(point, feature)`` for the input.
+              and ``observed`` with dims ``(point, feature)`` for the input; and the
+              kind of censoring of each entry, ``predictive_kind`` and
+              ``observed_kind`` with the same dims, as ``int8`` in the codes of
+              :attr:`CorrelationData.censoring <pybaycor.data.CorrelationData>`
+              (0 not censored, -1 upper limit, 1 lower limit, 2 interval).
 
             The groups have the names ArviZ uses, but the tree is not meant to be
             passed to the ``arviz.plot_ppc_*`` functions as it is: they would pool
@@ -566,9 +574,24 @@ class BayesianCorrelation:
         measurements of the inferred true values ``vals``. They check the population
         model and the measurement model together.
 
-        The result holds one float and one boolean per entry of every replicated data
-        set, that is ``9 * n_rep * n_points * n_dim`` bytes: about 180 MB for the
-        4000 draws of a default fit of 1000 points in 5 variables. The time grows in
+        With ``draws=``, the ``chain`` and ``draw`` coordinates of the result number
+        the replicated data sets and say nothing about the posterior: the replicated
+        data set labelled ``draw=3`` was not simulated from draw 3 of the trace, and
+        arithmetic between the two aligns on those labels without an error. Use
+        ``posterior_chain`` and ``posterior_draw`` to pair them. They are positions,
+        for ``isel``, and are passed without their own coordinates (``.variable``),
+        which would otherwise conflict with those of the posterior::
+
+            pp = ppc["posterior_predictive"]
+            mu_used = bc.trace["posterior"]["mu"].isel(
+                chain=pp["posterior_chain"].variable, draw=pp["posterior_draw"].variable
+            )  # dims (chain, draw, feature), aligned with pp["obs"]
+
+        With ``draws=None`` they number the draws of the posterior in order.
+
+        The result holds one float, one boolean and one ``int8`` per entry of every
+        replicated data set, that is ``10 * n_rep * n_points * n_dim`` bytes: about
+        200 MB for the 4000 draws of a default fit of 1000 points in 5 variables. The time grows in
         proportion as well (one pass over the data per replicated data set). A few
         hundred replicated data sets are enough for most checks, so pass ``draws``
         for large data sets or long chains.
@@ -616,6 +639,11 @@ class BayesianCorrelation:
         scale_s = stacked("error_scale", "feature") if "error_scale" in post else None
         n_samp = mu_s.shape[0]
 
+        # The stacked sample index runs over the draws within each chain, so its
+        # position along the two dimensions of the posterior is (index // n_draw,
+        # index % n_draw). A posterior without those dimensions (a MAP fit may have
+        # neither) has a single position, 0.
+        n_draw_post = int(post.sizes.get("draw", 1)) if "draw" in sample_dims else 1
         if draws is None:
             index = np.arange(n_samp)
             n_chain = int(post.sizes.get("chain", 1))
@@ -631,6 +659,7 @@ class BayesianCorrelation:
         d = self.data
         values = np.empty((index.size, *d.shape))
         censored = np.empty((index.size, *d.shape), dtype=bool)
+        kind = np.empty((index.size, *d.shape), dtype=np.int8)
         for s, idx in enumerate(index):
             sim = simulate_values(
                 d,
@@ -640,7 +669,9 @@ class BayesianCorrelation:
                 nu=None if nu_s is None else float(nu_s[idx]),
                 error_scale=None if scale_s is None else scale_s[idx],
             )
-            values[s], censored[s] = apply_pattern(d, sim, recensor=recensor)
+            values[s], censored[s], kind[s] = apply_pattern(
+                d, sim, recensor=recensor, return_kind=True
+            )
 
         shape = (chain.size, draw.size, *d.shape)
         point = {"point": np.arange(d.n_points), "feature": list(d.names)}
@@ -649,7 +680,18 @@ class BayesianCorrelation:
         return xr.DataTree.from_dict(
             {
                 "posterior_predictive": xr.Dataset(
-                    {"obs": (predictive_dims, values.reshape(shape))}, coords=sample
+                    {
+                        "obs": (predictive_dims, values.reshape(shape)),
+                        "posterior_chain": (
+                            ("chain", "draw"),
+                            (index // n_draw_post).reshape(shape[:2]),
+                        ),
+                        "posterior_draw": (
+                            ("chain", "draw"),
+                            (index % n_draw_post).reshape(shape[:2]),
+                        ),
+                    },
+                    coords=sample,
                 ),
                 "observed_data": xr.Dataset(
                     {"obs": (("point", "feature"), recorded_values(d))}, coords=point
@@ -658,6 +700,11 @@ class BayesianCorrelation:
                     {
                         "predictive": (predictive_dims, censored.reshape(shape)),
                         "observed": (("point", "feature"), d.is_censored.copy()),
+                        "predictive_kind": (predictive_dims, kind.reshape(shape)),
+                        "observed_kind": (
+                            ("point", "feature"),
+                            np.where(d.is_censored, d.censoring, 0).astype(np.int8),
+                        ),
                     },
                     coords=sample,
                 ),
