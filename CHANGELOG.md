@@ -15,7 +15,8 @@ All notable changes to pybaycor are documented here. The format follows
   Such a row contributes the marginal density of its observed entries, a multivariate
   Normal or, with `robust=True`, a multivariate Student-t with the same `nu`; rows are
   grouped by missingness pattern into observed variables `obs_marginal_<pattern>`.
-  The posterior is unchanged. Rows that contain an uncertain or censored entry keep
+  The posterior is unchanged (but see the point estimates and variational
+  approximations below). Rows that contain an uncertain or censored entry keep
   their latent values, including those of their missing entries, and so does every row
   of a data set without any exact entry (`info.case == "latent"`, unchanged).
   **This changes the variables of the trace, which matters to code that reads them:**
@@ -29,14 +30,27 @@ All notable changes to pybaycor are documented here. The format follows
     `obs_marginal_<pattern>` per missingness pattern, with dimensions
     `point_<pattern>` (the indices of its rows in the data) and `feature_<pattern>`
     (the names of its observed variables). In the `"marginal"` case the complete rows
-    are `obs_marginal_11...1`; there is no `obs_z` with dimensions `(point, feature)`.
+    are one more such variable, `obs_marginal_11...1` (so 10 patterns give 11 observed
+    variables); there is no `obs_z` with dimensions `(point, feature)`.
   - The model has the constant data `integrated_out` (dimensions `point`, `feature`),
     the mask of the integrated-out entries, and every trace carries it in its
-    `constant_data` group.
+    `constant_data` group. Its value for an integrated-out entry is 1 in a Normal
+    model and 2 in a robust one, 0 elsewhere.
 
   `vals`, `mu`, `chol_stds`, `chol_corr`, `cov` and `nu` keep their names, dimensions
-  and meaning, and the methods of `BayesianCorrelation` give the same results with
-  either formulation.
+  and meaning.
+- **The two formulations have the same posterior, but not the same point estimate or
+  variational approximation.** Methods that sample the posterior exactly (NUTS, SMC)
+  give the same results with either formulation, up to Monte Carlo error.
+  `method="map"` does not: when the missing values are sampled it maximises the joint
+  density of the parameters and the missing values, and when they are integrated out
+  it maximises the marginal density of the parameters, and the two maxima differ (the
+  joint mode gives a smaller covariance). `"advi"`, `"fullrank_advi"` and
+  `"pathfinder"` approximate posteriors over different sets of parameters and differ
+  as well. The estimates of 0.3 for data with missing entries are those of
+  `marginalise_missing=False`. With `"auto"`, a data set that crosses the threshold of
+  10 patterns changes formulation, and with it the numbers of these methods, including
+  the statistics of `null_pvalue(method="map")`.
 - **Which formulation is used depends on the data.** The model has one observed
   variable per missingness pattern, and the time to compile it grows in proportion:
   in CI, compiling the log-density and its gradient took about 7 to 12 s for 3
@@ -48,7 +62,8 @@ All notable changes to pybaycor are documented here. The format follows
   `False` force either formulation (`True` warns above 10 patterns), and
   `info.marginalise_missing` and `info.n_patterns` record what was used. Adding a data
   point with a new pattern can move a data set across the threshold: the posterior
-  does not change, the layout of the trace does. A formulation whose cost does not
+  does not change; the layout of the trace does, and so do point estimates and
+  variational approximations (see above). A formulation whose cost does not
   grow with the number of patterns is planned
   ([#41](https://github.com/pscicluna/pybaycor/issues/41)).
 - `vals` and `inferred_values()` still report the missing values. For the integrated-out
@@ -57,17 +72,28 @@ All notable changes to pybaycor are documented here. The format follows
   or Student-t with `nu + n_observed` degrees of freedom), which has the same
   distribution as sampling them; `method="map"` stores the conditional mean. The draws
   use a random stream of their own derived from `random_seed`, so a fit with a fixed
-  integer seed is reproducible.
+  integer seed is reproducible. They are computed in units of each draw's population
+  standard deviations, so variables whose scales differ by many orders of magnitude
+  do not lose precision.
 - The integrated-out entries are not part of the PyMC model: `vals` as the model
   computes it is `NaN` for them. A model from `build_model` that is sampled with PyMC
   directly, not with `fit_model`, therefore has `NaN` there, not a number that could
   be mistaken for an inferred value, until `pybaycor.impute_missing(idata)` is called;
   `plot_data`, `inferred_values()` and `data_summary()` draw the values for the call
-  and warn. `posterior["vals"].attrs["integrated_out_values"]` records what was filled
-  in: `"conditional_draw"` or `"conditional_mean"`.
-- If the draws fail for a numerical reason (for instance when `var_names` leaves `mu`
-  or `cov` out of the trace), the fit is returned with a warning, with `NaN` for those
-  entries, instead of being lost. Any other error in the imputation is raised.
+  and warn; the three show the same draws for one trace, whatever `random_seed` the
+  plot is given. `posterior["vals"].attrs["integrated_out_values"]` records what those
+  entries hold: `"conditional_draw"` or `"conditional_mean"` when they are filled, and
+  `"not_imputed"` (after `fit_model(..., impute=False)`) or `"failed"` (the draws were
+  attempted after the fit and failed) while they are `NaN`. A trace sampled with PyMC
+  directly cannot be marked: it has no such attribute and is read like
+  `"not_imputed"`.
+- If the draws cannot be made after a fit, because the trace lacks what they need
+  (`var_names` left `mu` or `cov` out, or `vals` came back without its `point` and
+  `feature` dimensions) or because of a numerical failure, the fit is returned with a
+  warning, with `NaN` for those entries, instead of being lost. Any other error in the
+  imputation is raised.
+- `method="pathfinder"` with integrated-out entries has not yet run in CI, whose
+  environment lacked `pymc-extras` when this was written; its tests are skipped there.
 - `describe()` reports how many missing values are integrated out and no longer counts
   them as latent values; `CorrelationData.n_latent` is documented as the number of
   entries without a fixed true value, of which the integrated-out ones are not sampled.
@@ -87,18 +113,29 @@ All notable changes to pybaycor are documented here. The format follows
   entries in `vals` and the parameters), so it works for a trace of a copied, pickled
   or `pymc.do`/`pymc.observe`-transformed model and for a trace read from a file. A
   trace in which the missing values were sampled, such as one of pybaycor 0.3, is left
-  unchanged.
+  unchanged. The mask also records whether the model was robust, so a robust trace
+  from which `nu` was dropped raises an error and is not filled in as if it were
+  Normal; and the mask is matched to `vals` by the `point` and `feature` labels, so a
+  posterior that was reordered on its own is still filled in at the right entries (or
+  refused, if the labels cannot be matched).
+  A trace that is already filled is left unchanged, with a message, so that a second
+  call does not silently replace the draws (nor replace them by means with
+  `draw=False`); `impute_missing(idata, force=True)` fills it again. A trace in which
+  some integrated-out entries are still `NaN` is not treated as filled.
 - `fit_model(..., impute=False)` skips the draws of the integrated-out values and
   leaves them `NaN`.
+- `BayesianCorrelation.marginalise_missing`, a read-only property that says which
+  formulation the model uses (it reads `info.marginalise_missing`). Assigning to it
+  raises `AttributeError`: the formulation is fixed when the object is created.
 
 ### Known issues
 
 - `fit(method="smc")` fails for the Normal model (`robust=False`) on data that mix
   exact and uncertain entries, with an error from PyMC's SMC kernel about a matrix
   that is not positive definite
-  ([#40](https://github.com/pscicluna/pybaycor/issues/40)). It does not depend on how
-  missing entries are handled and almost certainly affects 0.3 too. Use `robust=True`
-  or NUTS for such data.
+  ([#40](https://github.com/pscicluna/pybaycor/issues/40)). It fails in the same way
+  whether missing entries are integrated out or sampled; whether 0.3 is affected has
+  not been checked. Use `robust=True` or NUTS for such data.
 
 ## [0.3.2] - 2026-12-20
 

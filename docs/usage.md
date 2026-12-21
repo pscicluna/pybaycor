@@ -63,8 +63,12 @@ given the observed entries of the row (the conditional mean for `method="map"`).
 With more patterns the model would take long to compile, so the missing entries are
 sampled as latent values, as in pybaycor 0.3, and a message says so;
 `marginalise_missing=True` or `False` chooses either way without regard to the number
-of patterns, and `bc.info.marginalise_missing` says which was used. The posterior is
-the same.
+of patterns, and `bc.marginalise_missing` (read-only) says which was used. The
+posterior is the same, so NUTS and SMC give the same results either way; the MAP
+estimate and the variational approximations (`"advi"`, `"fullrank_advi"`,
+`"pathfinder"`) are not the same in the two formulations, so pass `True` or `False`
+if those numbers must not depend on the number of patterns (see
+[the model page](model.md#missing-data-and-non-detections)).
 
 The functional interface fills the values in too: `pybaycor.fit_model(model)` draws
 them for any model from `pybaycor.build_model`, including a copy of it. If you sample
@@ -72,8 +76,12 @@ such a model with PyMC directly, the integrated-out entries of `vals` are `NaN`;
 `pybaycor.impute_missing(idata)` afterwards. It needs only the trace, which carries the
 mask of those entries as `idata["constant_data"]["integrated_out"]`, so it also works
 on a trace read from a file. The attribute
-`idata["posterior"]["vals"].attrs["integrated_out_values"]` says what was filled in
-(`"conditional_draw"` or `"conditional_mean"`). See
+`idata["posterior"]["vals"].attrs["integrated_out_values"]` says what those entries
+hold: `"conditional_draw"`, `"conditional_mean"`, or, while they are still `NaN`,
+`"not_imputed"` (after `impute=False`) or `"failed"` (the draws were attempted after
+the fit and failed; a warning said why). A trace sampled with PyMC directly has no
+such attribute and is treated as `"not_imputed"`. `impute_missing` leaves a trace that
+is already filled as it is unless called with `force=True`. See
 [the model page](model.md#missing-data-and-non-detections).
 
 Other algorithms: `method="smc"`, `"fullrank_advi"`, `"advi"` (mean-field; it

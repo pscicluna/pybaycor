@@ -107,7 +107,9 @@ pybaycor then samples no parameter for these missing entries. The rows are
 grouped by their pattern of missing entries, and each group is one observed variable
 `obs_marginal_<pattern>` of the PyMC model (`1` for an observed variable, `0` for a
 missing one; with three variables, `obs_marginal_101` holds the rows in which only the
-second is missing). A row in which every variable is missing contributes nothing.
+second is missing). In data without uncertain or censored entries the complete rows
+are one more such variable, `obs_marginal_11...1`. A row in which every variable is
+missing contributes nothing.
 Each of these variables has its own dimensions, `point_<pattern>` and
 `feature_<pattern>`, whose coordinates are the indices of its rows in the data and the
 names of its observed variables, so the observed data in the trace (and a pointwise
@@ -139,9 +141,22 @@ more patterns it samples the missing values as latent parameters, as described u
 "Other rows" below, and says so in a message. `marginalise_missing=True` integrates
 out whatever the number of patterns, with a warning above 10, and `False` never does.
 The choice changes the variables of the trace (`obs_marginal_*` or `theta_free`) but
-not the posterior, nor `vals` and the other reported quantities. A formulation with a
+not the posterior: methods that sample it exactly (NUTS, SMC) report the same `vals`
+and other quantities either way, up to Monte Carlo error. A formulation with a
 single term for all patterns, whose cost does not grow with their number, is planned
 ([#41](https://github.com/pscicluna/pybaycor/issues/41)).
+
+Point estimates and variational approximations do depend on the choice.
+`method="map"` maximises the posterior density over the parameters it is given: with
+the missing values sampled, that is the joint density of
+$(\boldsymbol\mu, \boldsymbol\Sigma, \nu)$ and the missing values, whose maximum
+favours a smaller covariance (each row with missing entries contributes an extra
+factor $|\mathbf C|^{-1/2}$, with $\mathbf C$ as below); with them integrated out, it
+is the marginal density of the parameters alone. `"advi"`, `"fullrank_advi"` and
+`"pathfinder"` likewise approximate posteriors over different sets of parameters.
+With `"auto"`, a data set that gains an eleventh pattern therefore changes the numbers
+these methods report, and the statistics of `null_pvalue(method="map")` with them;
+pass `True` or `False` if they must not depend on the number of patterns.
 
 The missing values are still reported in `vals` and by `inferred_values()`. After the
 fit, each posterior draw of $(\boldsymbol\mu, \boldsymbol\Sigma, \nu)$ is completed
@@ -162,29 +177,55 @@ $\delta = (\boldsymbol x_{i,O} - \boldsymbol\mu_O)^{\mathsf T} \boldsymbol\Sigma
 observed entries: the missing part of an outlying row is more uncertain. These draws
 have exactly the posterior distribution that sampling the missing values as
 parameters gives, so the mean and standard deviation of `vals` keep their meaning.
+The computation is done on the correlation matrix, in units of each draw's population
+standard deviations, so that it does not lose precision when the variables are on
+very different scales.
 
 The integrated-out entries are not part of the PyMC model. The model records which
-they are in the constant data `integrated_out` (dimensions `point` and `feature`, 1 for
-an integrated-out entry), which every sampler stores in the `constant_data` group of
+they are in the constant data `integrated_out` (dimensions `point` and `feature`; for
+an integrated-out entry 1 in a Normal model and 2 in a robust one, 0 elsewhere), which
+every sampler stores in the `constant_data` group of
 the trace, and the variable `vals` of the model is `NaN` for them: a number there could
 be mistaken for an inferred value. `pybaycor.impute_missing(idata)` fills them with the
 draws above. It reads the mask, the observed entries (from `vals`) and the parameters
 from the trace and needs nothing else, so it works for a copy of the model, for a model
-changed with `pymc.do` or `pymc.observe`, and for a trace read from a file.
+changed with `pymc.do` or `pymc.observe`, and for a trace read from a file. The mask
+is matched to `vals` by the labels of `point` and `feature`, so select or reorder the
+whole trace, not one group of it; if the labels of the two cannot be matched,
+`impute_missing` raises an error. Because the mask records the kind of model, a robust
+trace from which `nu` was dropped is refused too, not filled in as if it were Normal.
+The mask is a record: the model does not read it, and it should not be replaced with
+`pymc.set_data`.
 `pybaycor.fit_model` (which `BayesianCorrelation.fit` uses) calls it after every fit of
 a model that has the mask, whichever algorithm ran; a point estimate (`method="map"`)
-gets the conditional mean $\boldsymbol m$. What was filled in is recorded in the
-attribute `integrated_out_values` of `vals` (`"conditional_draw"` or
-`"conditional_mean"`), which survives writing the trace to a NetCDF file.
+gets the conditional mean $\boldsymbol m$. What the entries hold is recorded in the
+attribute `integrated_out_values` of `vals`, which survives writing the trace to a
+NetCDF file:
+
+| Value | The integrated-out entries of `vals` |
+| --- | --- |
+| `"conditional_draw"` | one draw per posterior sample |
+| `"conditional_mean"` | the conditional mean (point estimates) |
+| `"not_imputed"` | `NaN`: the fit was made with `impute=False` |
+| `"failed"` | `NaN`: the draws were attempted after the fit and failed (a warning said why) |
+| no attribute | `NaN` if the trace has the mask (it was sampled with PyMC directly, which cannot mark it; read like `"not_imputed"`); sampled values otherwise |
+
+`impute_missing` fills a trace in any of the last three states. One that already
+holds draws or means for every integrated-out entry it leaves unchanged, with a
+message, unless it is called with `force=True`; so a second call does not silently
+replace the draws.
 
 Only a model that is sampled by calling PyMC directly (`pymc.sample`), or fitted with
 `fit_model(..., impute=False)`, is left with the `NaN`: `plot_data`,
-`inferred_values()` and `data_summary()` then draw the values themselves and warn, and
-`pybaycor.impute_missing(idata)` stores them. If the draws fail for a numerical reason
-after a fit (for example because `var_names` left `cov` out of the trace), the fit is
+`inferred_values()` and `data_summary()` then draw the values themselves and warn (the
+same draws in all three, whatever the seed of the plot), and
+`pybaycor.impute_missing(idata)` stores them. If the draws cannot be made after a fit,
+because the trace lacks what they need (`var_names` left `cov` out, say, or `vals` has
+other dimensions than expected) or because of a numerical failure, the fit is
 returned with a warning and the entries stay `NaN`. A trace in which the missing values
 were sampled, such as one made with pybaycor 0.3, has neither the mask nor `NaN` and is
-read as it is.
+read as it is. `method="pathfinder"` with integrated-out entries has not yet run in
+the project's CI, which lacked `pymc-extras` when this was written.
 
 **Other rows.** If a row also contains an uncertain or censored entry, its true values
 are latent parameters anyway, and its missing entries are sampled with them. The same
