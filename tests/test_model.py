@@ -811,8 +811,8 @@ class TestMarginalisedMissing:
         mask = model[INTEGRATED_OUT_MASK]
         assert model.named_vars_to_dims[INTEGRATED_OUT_MASK] == ("point", "feature")
         assert mask in model.data_vars
-        np.testing.assert_array_equal(mask.get_value(), ~present)
-        assert int(mask.get_value().sum()) == info.n_marginalised == 8
+        np.testing.assert_array_equal(mask.get_value() != 0, ~present)
+        assert int((mask.get_value() != 0).sum()) == info.n_marginalised == 8
 
     def test_mask_marks_only_the_integrated_out_entries(self):
         # In mixed data the missing entries of rows with a latent value are sampled,
@@ -913,7 +913,9 @@ class TestImputeMissing:
         np.testing.assert_array_equal(with_mask["posterior"]["vals"].to_numpy(), expected)
         assert with_mask["posterior"]["vals"].attrs[IMPUTATION_ATTR] == "conditional_draw"
         bare = _fake_posterior(mu, cov, vals, 50, nu)
-        impute_missing(bare, random_seed=6)
+        family = "Student-t" if robust else "Normal"
+        with pytest.warns(UserWarning, match=f"no constant_data.*of the {family} model"):
+            impute_missing(bare, random_seed=6)
         np.testing.assert_array_equal(bare["posterior"]["vals"].to_numpy(), expected)
         # The mask of the trace is what counts, also when its dimensions are swapped
         # and the entries were filled with something else before.
@@ -935,6 +937,185 @@ class TestImputeMissing:
             impute_missing(tree)
         with pytest.raises(TypeError, match="both data and info"):
             impute_missing(tree, cd)
+
+    @pytest.mark.parametrize("nu", [None, 8.0])
+    @pytest.mark.parametrize(
+        "sd",
+        [[1.0, 1.0, 1e8, 1.0], [1.0, 1.0, 1e10, 1.0], [1.0, 1e8, 1e-8, 1.0], [1e-9, 1.0, 1e3, 1e9]],
+    )
+    def test_draws_do_not_depend_on_the_units_of_the_variables(self, nu, sd):
+        # Variables on very different scales: a square root of the conditional
+        # covariance taken in data units loses the small variances to rounding (the
+        # drawn sd of one entry was 0.5 to 0.6 of the exact one). No model is built.
+        corr = np.array(
+            [[1.0, 0.5, 0.3, 0.2], [0.5, 1.0, 0.4, 0.1], [0.3, 0.4, 1.0, 0.6], [0.2, 0.1, 0.6, 1.0]]
+        )
+        sd = np.array(sd)
+        mu = 3.0 * sd
+        cov = corr * np.outer(sd, sd)
+        z0 = 0.3  # the observed entry of the first row, in units of its sd
+        values = np.full((2, 4), np.nan)  # three missing entries; nothing observed
+        values[0, 0] = mu[0] + z0 * sd[0]
+        idata = _with_mask(_fake_posterior(mu, cov, values, self.N_DRAWS, nu), np.isnan(values))
+        impute_missing(idata, random_seed=1)
+        draws = idata["posterior"]["vals"].to_numpy().reshape(-1, 2, 4)
+        assert np.isfinite(draws).all()
+        np.testing.assert_array_equal(draws[:, 0, 0], values[0, 0])
+        # Exact conditional moments of the first row, from the correlation matrix.
+        cond = corr[1:, 1:] - np.outer(corr[1:, 0], corr[0, 1:])
+        cond_mean = mu[1:] + sd[1:] * corr[1:, 0] * z0
+        if nu is None:
+            widen = [1.0, 1.0]
+        else:  # scale (nu + delta)/(nu + 1) with nu + 1 degrees of freedom; nu for row 2
+            widen = [(nu + z0**2) / (nu + 1) * (nu + 1) / (nu - 1), nu / (nu - 2)]
+        exact_sd = sd[1:] * np.sqrt(np.diag(cond) * widen[0])
+        z = (draws[:, 0, 1:] - cond_mean) / exact_sd
+        np.testing.assert_allclose(z.std(axis=0), 1.0, rtol=0.05)
+        assert np.all(np.abs(z.mean(axis=0)) < 0.03)
+        expected_corr = cond / np.sqrt(np.outer(np.diag(cond), np.diag(cond)))
+        np.testing.assert_allclose(np.corrcoef(z.T), expected_corr, atol=0.04)
+        z = (draws[:, 1] - mu) / (sd * np.sqrt(widen[1]))
+        np.testing.assert_allclose(z.std(axis=0), 1.0, rtol=0.05)
+        assert np.all(np.abs(z.mean(axis=0)) < 0.03)
+        np.testing.assert_allclose(np.corrcoef(z.T), corr, atol=0.04)
+
+    def test_mask_records_the_likelihood_family(self):
+        # A robust trace that lost every trace of nu (var_names) is not filled in as
+        # if the model were Normal: the mask says which model it was.
+        values, _, _, mu, cov, vals, _ = self._setup(robust=True)
+        miss = np.isnan(values)
+        for robust, code in ((False, 1), (True, 2)):
+            model, _ = build_model(CorrelationData(values), robust=robust)
+            stored = model[INTEGRATED_OUT_MASK].get_value()
+            assert np.issubdtype(stored.dtype, np.integer)
+            np.testing.assert_array_equal(stored, miss * code)
+        tree = _with_mask(_fake_posterior(mu, cov, vals, 2), miss * 2)
+        with pytest.raises(ValueError, match=r"the trace lacks \['nu'\]"):
+            impute_missing(tree)
+        assert np.isnan(tree["posterior"]["vals"].to_numpy()[..., miss]).all()
+        normal = _with_mask(_fake_posterior(mu, cov, vals, 2), miss * 1)
+        impute_missing(normal, random_seed=1)
+        assert np.isfinite(normal["posterior"]["vals"].to_numpy()).all()
+
+    def test_mask_is_not_read_by_the_model(self):
+        # The stored mask is a record: replacing it does not turn the NaN of ``vals``
+        # into numbers, and new values (null_pvalue) are followed.
+        values = _missing_3d()
+        miss = np.isnan(values)
+        cd = CorrelationData(values)
+        model, info = build_model(cd, mutable_values=True)
+        with model:
+            pm.set_data({INTEGRATED_OUT_MASK: np.zeros(values.shape, dtype="int8")})
+        _, _, vals = _population(model, _perturbed_point(model))
+        assert np.isnan(vals[miss]).all()
+        moved = np.where(miss, np.nan, values + 100.0)
+        set_model_values(model, info, CorrelationData(moved))
+        _, _, vals = _population(model, _perturbed_point(model))
+        np.testing.assert_allclose(vals[~miss], moved[~miss], rtol=1e-10)
+        assert np.isnan(vals[miss]).all()
+
+    def test_mask_is_aligned_on_the_coordinates(self):
+        # A posterior group that was reordered or subset on its own: the mask is
+        # matched by the labels of the points, not by position.
+        values, _, _, mu, cov, vals, _ = self._setup(robust=False)
+        n = len(values)
+        names = ["a", "b", "c"]
+        coords = {"point": np.arange(n), "feature": names}
+        post = _fake_posterior(mu, cov, vals, 3)["posterior"].to_dataset().assign_coords(coords)
+        constant = xr.Dataset(
+            {"integrated_out": (("point", "feature"), np.isnan(values).astype("int8"))},
+            coords=coords,
+        )
+        expected = _expected_means(values, mu, cov)
+        order = np.array([4, 2, 0, 3, 9, 1])
+        tree = xr.DataTree.from_dict(
+            {"posterior": post.isel(point=order), "constant_data": constant}
+        )
+        impute_missing(tree, draw=False)
+        got = tree["posterior"]["vals"]
+        np.testing.assert_array_equal(got["point"].to_numpy(), order)
+        np.testing.assert_allclose(
+            got.to_numpy(), np.broadcast_to(expected[order], got.shape), rtol=1e-8
+        )
+        # Labels that cannot be matched are refused, not paired by position.
+        for bad in (
+            post.assign_coords(point=np.arange(n) + 100),
+            post.assign_coords(feature=["a", "b", "x"]),
+            post.isel(point=[0, 0, 1]),
+        ):
+            tree = xr.DataTree.from_dict({"posterior": bad, "constant_data": constant})
+            with pytest.raises(ValueError, match="cannot be matched one to one"):
+                impute_missing(tree)
+        # A mask with other dimensions is refused as well.
+        odd = constant.rename({"point": "row"})
+        tree = xr.DataTree.from_dict({"posterior": post, "constant_data": odd})
+        with pytest.raises(ValueError, match=r"needs \['point', 'feature'\]"):
+            impute_missing(tree)
+
+    def test_trace_without_mask_is_filled_only_when_it_is_recognisable(self):
+        _, _, _, mu, cov, vals, _ = self._setup(robust=False)
+        bare = _fake_posterior(mu, cov, vals, 4)
+        with pytest.warns(UserWarning, match="8 entries of 'vals' that are NaN in every"):
+            impute_missing(bare, random_seed=1)
+        assert np.isfinite(bare["posterior"]["vals"].to_numpy()).all()
+        # NaN in a row whose other entries vary between samples are something else (a
+        # latent value on which the sampler failed): nothing is filled in.
+        post = _fake_posterior(mu, cov, vals, 4)["posterior"].to_dataset()
+        varying = post["vals"].to_numpy().copy()
+        varying[..., 3, 0] += np.arange(4)
+        post["vals"] = post["vals"].copy(data=varying)
+        tree = xr.DataTree.from_dict({"posterior": post})
+        with pytest.raises(ValueError, match="vary between samples"):
+            impute_missing(tree)
+        assert np.isnan(tree["posterior"]["vals"].to_numpy()[..., 3, 2]).all()
+
+    def test_filled_trace_is_left_alone_without_force(self):
+        from pybaycor.model import _needs_imputation
+
+        values, cd, info, mu, cov, vals, _ = self._setup(robust=False)
+        miss = np.isnan(values)
+        idata = _with_mask(_fake_posterior(mu, cov, vals, 3), miss)
+        impute_missing(idata, random_seed=1)
+        first = idata["posterior"]["vals"].to_numpy().copy()
+        for kwargs in ({"random_seed": 2}, {"draw": False}):
+            with pytest.warns(UserWarning, match="already holds draws.*force=True"):
+                assert impute_missing(idata, **kwargs) is idata
+            np.testing.assert_array_equal(idata["posterior"]["vals"].to_numpy(), first)
+            assert idata["posterior"]["vals"].attrs[IMPUTATION_ATTR] == "conditional_draw"
+        impute_missing(idata, random_seed=2, force=True)
+        second = idata["posterior"]["vals"].to_numpy().copy()
+        assert not np.array_equal(second, first)
+        np.testing.assert_array_equal(second[..., ~miss], first[..., ~miss])
+        impute_missing(idata, draw=False, force=True)
+        assert idata["posterior"]["vals"].attrs[IMPUTATION_ATTR] == "conditional_mean"
+        with pytest.warns(UserWarning, match="already holds the means of"):
+            impute_missing(idata, random_seed=3)
+        assert idata["posterior"]["vals"].attrs[IMPUTATION_ATTR] == "conditional_mean"
+        # A filled and an unfilled trace put together: the result carries the mark of
+        # the first but is not filled, and every integrated-out entry is drawn.
+        filled = _fake_posterior(mu, cov, vals, 3)
+        impute_missing(filled, cd, info, random_seed=1)
+        unfilled = _fake_posterior(mu, cov, vals, 3)
+        both = xr.concat(
+            [filled["posterior"].to_dataset(), unfilled["posterior"].to_dataset()], dim="chain"
+        )
+        both["vals"].attrs[IMPUTATION_ATTR] = "conditional_draw"
+        assert _needs_imputation(both, cd, info)
+        tree = _with_mask(xr.DataTree.from_dict({"posterior": both}), miss)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            impute_missing(tree, random_seed=5)
+        got = tree["posterior"]["vals"]
+        assert np.isfinite(got.to_numpy()).all()
+        assert not _needs_imputation(tree["posterior"], cd, info)
+        # The marks of a trace that was not filled do not stand in the way either.
+        for mark in ("not_imputed", "failed"):
+            post = _fake_posterior(mu, cov, vals, 3)["posterior"].to_dataset()
+            post["vals"].attrs[IMPUTATION_ATTR] = mark
+            tree = _with_mask(xr.DataTree.from_dict({"posterior": post}), miss)
+            assert _needs_imputation(tree["posterior"], cd, info)
+            impute_missing(tree, random_seed=5)
+            assert tree["posterior"]["vals"].attrs[IMPUTATION_ATTR] == "conditional_draw"
 
     def test_trace_of_sampled_missing_values_is_left_alone(self):
         # A trace of pybaycor 0.3, or of marginalise_missing=False: the missing values
@@ -1045,7 +1226,7 @@ class TestImputeMissing:
         post["cov"] = (("chain", "draw", "feature", "feature2"), stack)
         post["vals"] = post["vals"].copy(data=np.broadcast_to(np.nan_to_num(values), (2, 4, 14, 3)))
         mixed = xr.DataTree.from_dict({"posterior": post})
-        impute_missing(mixed, cd, info, random_seed=2)
+        impute_missing(mixed, cd, info, random_seed=2, force=True)
         got = mixed["posterior"]["vals"].to_numpy()
         assert np.isfinite(got).all()
         assert got[0, 0, 2, 0] != got[0, 1, 2, 0]
@@ -1141,7 +1322,7 @@ class TestImputeMissing:
         impute_missing(idata, cd, info, draw=False)
         assert idata["posterior"]["vals"].attrs[IMPUTATION_ATTR] == "conditional_mean"
         assert _needs_imputation(idata["posterior"], cd, info)  # means of several draws
-        impute_missing(idata, cd, info, random_seed=1)
+        impute_missing(idata, cd, info, random_seed=1, force=True)
         vals_da = idata["posterior"]["vals"]
         assert vals_da.attrs[IMPUTATION_ATTR] == "conditional_draw"
         assert not _needs_imputation(idata["posterior"], cd, info)

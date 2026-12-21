@@ -89,8 +89,11 @@ class BayesianCorrelation:
         formulation of pybaycor 0.3. ``"auto"`` integrates out when those rows have at
         most :data:`~pybaycor.model.MAX_AUTO_PATTERNS` distinct missingness patterns,
         because the time to compile the model grows with their number, and uses the
-        latent formulation, with a message, otherwise; ``info.marginalise_missing``
-        says which was chosen. Data without any exact entry are not affected.
+        latent formulation, with a message, otherwise; the read-only attribute
+        ``marginalise_missing`` of the object (``info.marginalise_missing``) says which
+        was chosen. "The same posterior" means the same results from NUTS and SMC; the
+        MAP estimate and the variational approximations differ between the two
+        formulations. Data without any exact entry are not affected.
     ndim : int, optional
         Deprecated; the number of variables is taken from the data.
     mu_prior, sigma_prior : optional
@@ -262,7 +265,6 @@ class BayesianCorrelation:
         # and settles marginalise_missing="auto"; later models of the same data (in
         # null_pvalue) follow that choice.
         self.error_scale = self.info.error_scale
-        self.marginalise_missing: bool = self.info.marginalise_missing
         self.trace: xr.DataTree | None = None
         self.summary: pd.DataFrame | None = None
         self.approx: Any = None
@@ -294,6 +296,24 @@ class BayesianCorrelation:
     def transform(self) -> Standardisation:
         """The standardisation applied before fitting."""
         return self.info.transform
+
+    @property
+    def marginalise_missing(self) -> bool:
+        """Whether the model integrates the missing entries of exact rows out.
+
+        This is the formulation the model was built with (``info.marginalise_missing``):
+        with ``marginalise_missing="auto"`` it is the choice that was made for the data.
+        It cannot be assigned.
+        """
+        return bool(self.info.marginalise_missing)
+
+    @marginalise_missing.setter
+    def marginalise_missing(self, value: Any) -> None:
+        raise AttributeError(
+            "marginalise_missing is read-only: it describes the model this object was "
+            "built with. Create a new BayesianCorrelation(..., marginalise_missing=...) "
+            "to use the other formulation"
+        )
 
     def __repr__(self) -> str:
         kind = "robust Student-t" if self.robust else "Gaussian"
@@ -376,7 +396,7 @@ class BayesianCorrelation:
             warnings.warn("steps= is deprecated, use draws=", DeprecationWarning, stacklevel=2)
             draws = int(steps)
         # fit_model also draws the missing values that were integrated out (the
-        # conditional mean for a point estimate). If that fails numerically it warns
+        # conditional mean for a point estimate). If that fails in a handled way it warns
         # and returns the fit, so a sampling run is not lost to the imputation.
         trace, approx = fit_model(
             self.model,
@@ -589,7 +609,7 @@ class BayesianCorrelation:
                 standardize=self.standardize,
                 transform=self.info.transform,
                 independent=True,
-                marginalise_missing=self.marginalise_missing,
+                marginalise_missing=self.info.marginalise_missing,
             )
         null_idata, _ = fit_model(
             null_model,
@@ -660,7 +680,7 @@ class BayesianCorrelation:
                         standardize=self.standardize,
                         transform=self.info.transform,
                         mutable_values=True,
-                        marginalise_missing=self.marginalise_missing,
+                        marginalise_missing=self.info.marginalise_missing,
                     )
                 else:
                     set_model_values(sim_model, sim_info, sim_data)

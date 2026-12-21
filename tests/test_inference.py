@@ -189,7 +189,7 @@ def test_functional_path_draws_the_missing_values(missing_smoke_fit, missing_val
     # The sampler stored the mask of the integrated-out entries with the trace.
     stored = idata["constant_data"][INTEGRATED_OUT_MASK]
     assert stored.dims == ("point", "feature")
-    np.testing.assert_array_equal(stored.to_numpy(), miss)
+    np.testing.assert_array_equal(stored.to_numpy() != 0, miss)
 
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
@@ -200,7 +200,7 @@ def test_functional_path_draws_the_missing_values(missing_smoke_fit, missing_val
     # The same fit without the draws, which is how pymc.sample leaves the trace: the
     # entries are NaN, and the plot draws the values itself and says so.
     bare, _ = fit_model(model, random_seed=3, impute=False, **SMOKE_FIT_KWARGS)
-    assert IMPUTATION_ATTR not in bare["posterior"]["vals"].attrs
+    assert bare["posterior"]["vals"].attrs[IMPUTATION_ATTR] == "not_imputed"
     unfilled = bare["posterior"]["vals"].to_numpy().reshape(-1, *missing_values.shape)
     assert np.isnan(unfilled[:, miss]).all() and np.isfinite(unfilled[:, ~miss]).all()
     with pytest.warns(UserWarning, match="has no posterior draws of the 9 missing values"):
@@ -220,7 +220,7 @@ def _check_self_describing(idata, values, tmp_path, seed):
     """A trace sampled by PyMC itself has all that impute_missing needs, also from disk."""
     miss = np.isnan(values)
     stored = idata["constant_data"][INTEGRATED_OUT_MASK]
-    np.testing.assert_array_equal(stored.transpose("point", "feature").to_numpy(), miss)
+    np.testing.assert_array_equal(stored.transpose("point", "feature").to_numpy() != 0, miss)
     vals = idata["posterior"]["vals"]
     assert IMPUTATION_ATTR not in vals.attrs
     flat = vals.transpose("chain", "draw", "point", "feature").to_numpy()

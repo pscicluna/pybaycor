@@ -34,7 +34,10 @@ conditional distribution, so that ``vals`` in the returned posterior holds poste
 draws of every true value whichever method ran (see
 :func:`~pybaycor.model.impute_missing`). It recognises such a model by its constant
 data ``integrated_out``, so a copy of the model, or one transformed with
-``pymc.observe`` or ``pymc.do``, is treated in the same way.
+``pymc.observe`` or ``pymc.do``, is treated in the same way. ``"pathfinder"`` with such
+a model has not yet run in the project's CI (its environment lacked ``pymc-extras``
+when this was written): if the posterior it returns lacks what the draws need, the
+fit is returned with a warning and ``NaN`` in those entries.
 """
 
 from __future__ import annotations
@@ -50,10 +53,13 @@ import pymc as pm
 import xarray as xr
 
 from .model import (
+    _FAILED,
     _IMPUTATION_ERRORS,
+    _NOT_IMPUTED,
     _PACKAGE_DIR,
     INTEGRATED_OUT_MASK,
     _impute,
+    _mark_vals,
     _model_mask,
     _store_mask,
 )
@@ -174,10 +180,12 @@ def _impute_after_fit(
     """Draw the integrated-out missing values of a model built by ``build_model``.
 
     The model says by itself whether it has any (its constant data ``integrated_out``),
-    and the trace is given their mask if the algorithm did not store it. A numerical
-    failure of the draws must not cost the user the fit: it is reported as a warning,
-    and the entries stay ``NaN``. Any other exception is a programming error and
-    propagates.
+    and the trace is given their mask if the algorithm did not store it. A failure that
+    the trace or its numbers can cause must not cost the user the fit: a posterior
+    without ``mu`` or ``cov`` (``var_names``), a ``vals`` or a stored mask without the
+    expected dimensions, labels that do not match, a singular matrix. It is reported as
+    a warning, and the entries stay as they are in the trace (``NaN``). Any other
+    exception is a programming error and propagates.
     """
     if INTEGRATED_OUT_MASK not in model.named_vars:
         return
@@ -187,10 +195,12 @@ def _impute_after_fit(
         has_vals = False
     if not has_vals:
         return
-    _store_mask(idata, model)
-    if not impute:
-        return
     try:
+        _store_mask(idata, model)
+        if not impute:
+            if (_model_mask(model) != 0).any():
+                _mark_vals(idata, _NOT_IMPUTED)
+            return
         _impute(
             idata,
             rng=_imputation_rng(random_seed),
@@ -198,7 +208,7 @@ def _impute_after_fit(
             robust="nu" in model.named_vars,
         )
     except _IMPUTATION_ERRORS as err:
-        n_out = int(_model_mask(model).sum())
+        n_out = int((_model_mask(model) != 0).sum())
         warnings.warn(
             f"The fit succeeded, but the {n_out} missing values that were integrated out "
             f"could not be drawn afterwards ({type(err).__name__}: {err}). They are NaN in "
@@ -207,6 +217,10 @@ def _impute_after_fit(
             UserWarning,
             skip_file_prefixes=(_PACKAGE_DIR,),
         )
+        # Marking is what tells this trace from one that was never meant to be filled;
+        # it must not turn the reported failure into an exception.
+        with contextlib.suppress(*_IMPUTATION_ERRORS, KeyError, TypeError):
+            _mark_vals(idata, _FAILED)
 
 
 def fit_model(
@@ -233,10 +247,13 @@ def fit_model(
     Everything needed for this is in the model and the trace (see
     :func:`~pybaycor.model.impute_missing`); nothing has to be passed here, and the
     trace always gets the mask of those entries, ``constant_data["integrated_out"]``.
-    A point estimate (``method="map"``) gets the conditional mean. If the draws fail
-    numerically, for example because ``var_names`` excluded ``mu`` or ``cov`` from the
-    trace, the fit is still returned, with a warning, and those entries of ``vals`` are
-    ``NaN``.
+    A point estimate (``method="map"``) gets the conditional mean. If the draws cannot
+    be made, because the trace lacks what they need (``var_names`` left ``mu`` or
+    ``cov`` out, or ``vals`` does not have the dimensions ``point`` and ``feature``) or
+    because of a numerical failure, the fit is still returned, with a warning, and
+    those entries of ``vals`` are ``NaN``. The attribute ``integrated_out_values`` of
+    ``vals`` says which of these happened: ``"conditional_draw"``,
+    ``"conditional_mean"``, ``"failed"``, or ``"not_imputed"`` after ``impute=False``.
 
     Parameters
     ----------

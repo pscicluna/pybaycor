@@ -506,7 +506,8 @@ def plot_data(
     ``idata`` lacks posterior draws of missing values that were integrated out (a
     model that was sampled without :func:`pybaycor.fit_model`, in whose trace they are
     ``NaN``), they are drawn from their conditional distribution for the plot, with a
-    warning. The
+    warning; the draws are the ones that ``inferred_values()`` and ``data_summary()``
+    report for the same trace, whatever ``random_seed`` is. The
     ellipse containing probability ``prob`` of the fitted Gaussian with the posterior
     mean ``mu`` and ``cov`` is shaded; for robust (Student-t) models this is the
     corresponding region of a Gaussian with the fitted scale matrix.
@@ -539,10 +540,9 @@ def plot_data(
         Colours of the input data and of the inferred values/ellipse. A ``color=`` entry
         in ``kwargs`` overrides ``color_input`` for the input points.
     random_seed : int, optional
-        Seed for the choice of posterior draws when ``n_ellipses > 0``, and for the
-        values drawn for the plot when ``idata`` lacks them (see above);
-        the latter use a separate random stream derived from this seed. With the
-        default, repeated calls draw the same plot.
+        Seed for the choice of posterior draws when ``n_ellipses > 0``. With the
+        default, repeated calls draw the same plot. The values drawn for the plot when
+        ``idata`` lacks them (see above) do not depend on it.
     **kwargs
         Passed to :meth:`matplotlib.axes.Axes.scatter` for the input data.
 
@@ -558,10 +558,11 @@ def plot_data(
     rng = np.random.default_rng(random_seed)
     if plot_fitted and info.has_latent and "vals" in post:
         # Draws for missing values that were integrated out, if the trace lacks them.
-        # They use a child stream of ``rng``: spawning does not advance ``rng``, so the
-        # choice of the ellipses below is the same with and without these draws, and
-        # the two do not consume the same random numbers.
-        post = post.assign(vals=_reported_vals(post, data, info, random_seed=rng.spawn(1)[0]))
+        # They use the fixed stream of _reported_vals, not ``rng``: the plot then shows
+        # the values that inferred_values() reports, repeated calls agree also when
+        # ``random_seed`` is a Generator, and the choice of the ellipses below is the
+        # same with and without these draws.
+        post = post.assign(vals=_reported_vals(post, data, info))
     summ = _PosteriorSummary.from_posterior(
         post, with_vals=plot_fitted and info.has_latent, n_ellipses=n_ellipses, rng=rng
     )

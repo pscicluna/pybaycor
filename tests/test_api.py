@@ -334,6 +334,41 @@ class TestMapFit:
         assert len(simulated_masks) == 1
         np.testing.assert_array_equal(simulated_masks[0], bc.data.is_missing)
 
+    def test_marginalise_missing_is_read_only_and_survives_old_pickles(self, monkeypatch):
+        import cloudpickle as pickle
+
+        rng = np.random.default_rng(17)
+        data = rng.normal(size=(12, 2))
+        data[[1, 4, 8], 1] = np.nan
+        bc = BayesianCorrelation(data)
+        assert bc.marginalise_missing is True and bc.info.marginalise_missing
+        assert BayesianCorrelation(data, marginalise_missing=False).marginalise_missing is False
+        with pytest.raises(AttributeError, match="marginalise_missing is read-only"):
+            bc.marginalise_missing = False
+        assert bc.marginalise_missing is True
+        assert "marginalise_missing" not in vars(bc)
+        bc.fit(method="map", progressbar=False)
+        # An object pickled before the attribute existed, and one pickled when it was
+        # an ordinary attribute: both follow the model description.
+        old = pickle.loads(pickle.dumps(bc))
+        assert "marginalise_missing" not in vars(old)
+        stale = pickle.loads(pickle.dumps(bc))
+        vars(stale)["marginalise_missing"] = False  # as an earlier version stored it
+        stale = pickle.loads(pickle.dumps(stale))
+        built = []
+        original_build_model = correlation_module.build_model
+
+        def recording_build_model(input_data, **kwargs):
+            built.append(kwargs["marginalise_missing"])
+            return original_build_model(input_data, **kwargs)
+
+        monkeypatch.setattr(correlation_module, "build_model", recording_build_model)
+        for restored in (old, stale):
+            assert restored.marginalise_missing is True
+            pvalue = restored.null_pvalue(n_sim=1, method="map", progressbar=False, random_seed=3)
+            assert 0.0 < pvalue <= 1.0
+        assert built == [True] * 4
+
     @pytest.mark.parametrize("marginalise", [True, False])
     def test_null_pvalue_keeps_the_missing_data_formulation(self, monkeypatch, marginalise):
         rng = np.random.default_rng(17)
@@ -563,8 +598,11 @@ class TestImputationAfterFit:
         # impute=False leaves the entries empty; the trace alone is enough to fill them.
         idata, _ = pbc.fit_model(model, random_seed=4, impute=False)
         vals = idata["posterior"]["vals"]
-        assert "integrated_out_values" not in vals.attrs
+        assert vals.attrs["integrated_out_values"] == "not_imputed"
         assert np.isnan(vals.to_numpy()[..., miss]).all()
+        with pytest.warns(UserWarning, match=r"no posterior draws.*fitted with impute=False"):
+            reported = pbc.model._reported_vals(idata["posterior"], data, info)
+        assert np.isfinite(reported.to_numpy()).all()
         np.testing.assert_array_equal(idata["constant_data"]["integrated_out"].to_numpy(), miss)
         pbc.impute_missing(idata, random_seed=pbc.inference._imputation_rng(4))
         np.testing.assert_array_equal(idata["posterior"]["vals"].to_numpy(), results["a"])
@@ -629,7 +667,7 @@ class TestImputationAfterFit:
         assert calls[0]["var_names"] == ["mu", "vals"]
         assert out is bc.trace and bc.fitted and bc._require_fit() is out
         miss = np.isnan(values)
-        assert "integrated_out_values" not in out["posterior"]["vals"].attrs
+        assert out["posterior"]["vals"].attrs["integrated_out_values"] == "failed"
         assert np.isnan(out["posterior"]["vals"].to_numpy()[..., miss]).all()
         assert bc.fit_kwargs["draws"] == 1000
         with pytest.warns(UserWarning, match="could not be drawn here"):
@@ -657,10 +695,13 @@ class TestImputationAfterFit:
         assert out is bc.trace and bc.fitted
         assert "fitted" in repr(bc) and "not fitted" not in repr(bc)
         vals = out["posterior"]["vals"]
-        assert "integrated_out_values" not in vals.attrs
+        assert vals.attrs["integrated_out_values"] == "failed"
         assert np.isnan(vals.to_numpy()[..., miss]).all()
         # The readers of "vals" draw the values on the fly, and say so.
-        with pytest.warns(UserWarning, match="has no posterior draws of the 4 missing values"):
+        with pytest.warns(
+            UserWarning,
+            match="has no posterior draws of the 4 missing values.*drawing them failed",
+        ):
             mean, sd = bc.inferred_values()
         assert np.all(sd[miss] > 0.3) and np.all(sd[~miss] < 1e-12)
         np.testing.assert_allclose(mean[~miss], values[~miss])
@@ -677,10 +718,43 @@ class TestImputationAfterFit:
         # The trace has what impute_missing needs once the cause is removed.
         monkeypatch.undo()
         pbc.impute_missing(out, random_seed=3)
+        assert out["posterior"]["vals"].attrs["integrated_out_values"] == "conditional_draw"
         with warnings.catch_warnings():
             warnings.simplefilter("error", UserWarning)
             _, sd = bc.inferred_values()
         assert np.all(sd[miss] > 0.3)
+
+    def test_fit_survives_a_trace_of_another_shape(self, monkeypatch):
+        # A back-end that returns "vals" without the dimensions of the model, or a
+        # trace to which the mask cannot be added: a warning, never a lost fit.
+        values = _missing_xy()
+        miss = np.isnan(values)
+        bc = BayesianCorrelation(values, names=self.NAMES)
+
+        def fake_run(model, **options):
+            tree = _fake_trace(values, self.NAMES)
+            post = tree["posterior"].to_dataset()
+            post = post.rename({"point": "vals_dim_0"})
+            return xr.DataTree.from_dict({"posterior": post}), None
+
+        monkeypatch.setattr(pbc.inference, "_run", fake_run)
+        with pytest.warns(UserWarning, match=r"could not be drawn afterwards.*needs \['point'"):
+            out = bc.fit(random_seed=1)
+        assert bc.fitted and out is bc.trace
+        vals = out["posterior"]["vals"]
+        assert vals.attrs["integrated_out_values"] == "failed"
+        assert np.isnan(vals.to_numpy()[..., miss]).all()
+
+        self._patch_run(monkeypatch, values)
+
+        def failing_store(*args, **kwargs):
+            raise ValueError("cannot add the mask")
+
+        monkeypatch.setattr(pbc.inference, "_store_mask", failing_store)
+        with pytest.warns(UserWarning, match="could not be drawn afterwards.*cannot add the mask"):
+            out = bc.fit(random_seed=1)
+        assert bc.fitted
+        assert out["posterior"]["vals"].attrs["integrated_out_values"] == "failed"
 
     @pytest.mark.parametrize("error", [KeyError, IndexError, TypeError, AttributeError])
     def test_programming_errors_in_the_imputation_are_not_swallowed(self, monkeypatch, error):
@@ -777,7 +851,7 @@ class TestImputationAfterFit:
     def test_plot_data_draws_values_and_ellipses_from_separate_streams(self, monkeypatch):
         # The values drawn for the plot must not consume the random numbers that choose
         # the extra ellipses: the ellipses are those of the seed alone, and the values
-        # come from a child stream.
+        # are the ones that inferred_values() reports, whatever the seed.
         import matplotlib.pyplot as plt
 
         import pybaycor.plotting as plotting
@@ -807,20 +881,23 @@ class TestImputationAfterFit:
         mu = post["mu"].stack(sample=("chain", "draw")).transpose("sample", ...).to_numpy()
         picks = np.sort(np.random.default_rng(0).choice(len(mu), size=5, replace=False))
         np.testing.assert_array_equal(summaries[0].mu_draws, mu[picks])
-        child = np.random.default_rng(0).spawn(1)[0]
-        mask = _integrated_out(data, info)
-        expected = _conditional_values(post, mask, robust=False, rng=child, draw=True)
+        with pytest.warns(UserWarning, match="has no posterior draws"):
+            expected = original_reported(post, data, info)
         np.testing.assert_array_equal(drawn[0].to_numpy(), expected.to_numpy())
+        mask = _integrated_out(data, info)
         same_stream = _conditional_values(
             post, mask, robust=False, rng=np.random.default_rng(0), draw=True
         )
         assert not np.array_equal(drawn[0].to_numpy(), same_stream.to_numpy())
-        # A generator passed in is not advanced by the draws of the values.
+        # A generator passed in is not advanced by the draws of the values, and two
+        # calls with one generator show the same values.
         generator = np.random.default_rng(123)
         state = generator.bit_generator.state
-        with pytest.warns(UserWarning, match="has no posterior draws"):
-            fig = plotting.plot_data(data, idata, info, random_seed=generator)
-        plt.close(fig)
+        for _ in range(2):
+            with pytest.warns(UserWarning, match="has no posterior draws"):
+                fig = plotting.plot_data(data, idata, info, random_seed=generator)
+            plt.close(fig)
+            np.testing.assert_array_equal(drawn[-1].to_numpy(), expected.to_numpy())
         assert generator.bit_generator.state == state
 
 
