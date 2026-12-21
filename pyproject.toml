@@ -166,6 +166,11 @@ numpyro = ">=0.15"
 [tool.pixi.feature.nutpie.dependencies]
 nutpie = ">=0.16.10"
 
+# Pathfinder (method="pathfinder"); only the full environment has it, so that the
+# ImportError path stays tested in the others.
+[tool.pixi.feature.extras.dependencies]
+pymc-extras = ">=0.2"
+
 [tool.pixi.feature.docs.dependencies]
 sphinx = ">=7"
 myst-parser = "*"
@@ -193,7 +198,7 @@ python = "3.13.*"
 default = { solve-group = "default" }
 dev = { features = ["dev"], solve-group = "default" }
 jax = { features = ["jax", "dev"] }
-full = { features = ["jax", "nutpie", "dev"] }
+full = { features = ["jax", "nutpie", "extras", "dev"] }
 docs = { features = ["docs"] }
 examples = { features = ["examples", "nutpie"] }
 py312 = { features = ["py312", "dev"] }

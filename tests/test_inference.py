@@ -447,3 +447,58 @@ def test_numpyro_sampler(exact_fit):
     )
     assert "vals" in latent.trace["posterior"].data_vars
     assert np.isfinite(latent.correlation()).all()
+
+
+# ------------------------------------------------------------------ Pathfinder
+# Pathfinder needs pymc-extras, which only the ``full`` environment installs; the
+# slow-tests workflow runs in that environment, so these run there and are skipped
+# elsewhere. The tolerances: for n = 100 and rho = 0.8 the posterior sd of the
+# correlation is about (1 - rho^2) / sqrt(n) = 0.036. The posterior mean is compared
+# with the sample correlation of the same data (not with 0.8, which would add the
+# sampling error of the data), and 0.15 is about four posterior sd: wide enough for
+# a variational approximation and its Monte Carlo error with 500 draws, narrow enough
+# that a fit which ignored the data (prior mean 0) or returned the wrong sign fails.
+PATHFINDER_TOL = 0.15
+
+
+def pearson(x, y):
+    return float(np.corrcoef(x, y)[0, 1])
+
+
+@slow
+def test_pathfinder_exact():
+    pytest.importorskip("pymc_extras")
+    data = make_gaussian_data(100, 0.8, seed=21)
+    bc = BayesianCorrelation(data, names=["a", "b"])
+    bc.fit(method="pathfinder", draws=500, random_seed=21, progressbar=False)
+    rho = np.asarray(bc.correlation())
+    assert rho.size == 500
+    assert np.isfinite(rho).all()
+    assert abs(rho.mean() - pearson(data[:, 0], data[:, 1])) < PATHFINDER_TOL
+    assert 0.005 < rho.std() < PATHFINDER_TOL
+    # Exact data are reported back unchanged.
+    est, est_sd = bc.inferred_values()
+    np.testing.assert_allclose(est, data, rtol=1e-10)
+    np.testing.assert_array_equal(est_sd, 0.0)
+
+
+@slow
+def test_pathfinder_missing_entry():
+    pytest.importorskip("pymc_extras")
+    truth = make_gaussian_data(100, 0.8, seed=22)
+    data = truth.copy()
+    data[3, 1] = np.nan
+    bc = BayesianCorrelation(data, names=["a", "b"])
+    bc.fit(method="pathfinder", draws=500, random_seed=22, progressbar=False)
+    rho = np.asarray(bc.correlation())
+    assert np.isfinite(rho).all()
+    complete = np.delete(truth, 3, axis=0)
+    assert abs(rho.mean() - pearson(complete[:, 0], complete[:, 1])) < PATHFINDER_TOL
+    # The missing value is inferred: finite, uncertain, and consistent with the
+    # regression of b on a (conditional sd sqrt(1 - 0.8^2) = 0.6; 3.0 is five of those).
+    est, est_sd = bc.inferred_values()
+    assert np.isfinite(est).all()
+    assert est_sd[3, 1] > 0.05
+    assert abs(est[3, 1] - 0.8 * truth[3, 0]) < 3.0
+    observed = np.isfinite(data)
+    np.testing.assert_allclose(est[observed], data[observed], rtol=1e-10)
