@@ -4,6 +4,37 @@ All notable changes to pybaycor are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - unreleased
+
+### Changed
+
+- **The Bayes factor is estimated differently, so reported `bf10` values change**
+  ([#25](https://github.com/pscicluna/pybaycor/issues/25)). The quantity is the same
+  Savage-Dickey ratio; what changes is the estimate of the posterior density at the
+  null value. It is now made on the Fisher scale `z = atanh(rho)`: a kernel density
+  estimate where draws surround the null value, blended into a Normal tail (fitted to
+  two quantiles of `z` on the side of the null value) where few draws are near it.
+  - Where zero is in the bulk of the posterior, values change by up to about ten
+    per cent.
+  - Where zero is in the tail, values were dominated by noise and are now stable to
+    within a factor of a few; they can differ from the old ones by orders of
+    magnitude, and fewer are `inf`. Such values are extrapolations: read them as
+    orders of magnitude.
+  - `bayes_factor(..., method="kde")`, `BayesianCorrelation.bayes_factor(method="kde")`
+    and `correlation_summary(bf_method="kde")` give the previous estimator.
+- `bayes_factor` raises `ValueError` for a `ref_val` outside `(-1, 1)`; it used to
+  return 0, `nan` or `inf` depending on the samples.
+
+### Added
+
+- `prob_outside_rope`, the posterior probability `P(|rho - ref_val| > rope)` that a
+  correlation is larger in size than a threshold: as a function, as
+  `BayesianCorrelation.prob_outside_rope(i, j, rope=...)`, and as the column
+  `prob_outside_rope` of `correlation_summary(rope=...)`. There is no default
+  threshold, and the column is absent unless `rope` is given.
+- The model page describes the four measures of significance side by side, and what
+  each depends on.
+
 ## [0.3.2] - 2026-12-20
 
 ### Fixed

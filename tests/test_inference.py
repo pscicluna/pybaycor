@@ -447,3 +447,80 @@ def test_numpyro_sampler(exact_fit):
     )
     assert "vals" in latent.trace["posterior"].data_vars
     assert np.isfinite(latent.correlation()).all()
+
+
+# ------------------------------------------------------- significance measures
+@slow
+def test_significance_measures_on_a_strong_correlation(exact_fit):
+    # rho = 0.7 with 60 points: zero is more than six standard deviations into the tail
+    # of the posterior, where no draws fall.
+    s = exact_fit.correlation()
+    assert np.abs(s).min() > 0.1
+    fisher = exact_fit.bayes_factor()
+    assert np.isfinite(fisher) and fisher > 1e4
+    assert fisher == exact_fit.bayes_factor(method="fisher")
+    old = exact_fit.bayes_factor(method="kde")
+    assert old > 1e4 or np.isinf(old)
+    assert exact_fit.prob_outside_rope(rope=0.3) > 0.98
+    assert exact_fit.prob_outside_rope(rope=0.3) == np.mean(np.abs(s) > 0.3)
+    assert exact_fit.prob_outside_rope(rope=0.3, ref_val=0.7) < 0.5
+    df = exact_fit.correlation_summary(rope=0.3)
+    assert df.loc["a~b", "prob_outside_rope"] == exact_fit.prob_outside_rope(rope=0.3)
+    assert df.loc["a~b", "bf10"] == pytest.approx(fisher)
+    assert exact_fit.correlation_summary(bf_method="kde").loc["a~b", "bf10"] == pytest.approx(old)
+
+
+@slow
+def test_bayes_factor_estimators_agree_on_a_weak_correlation():
+    # rho = 0.25 with 40 points: zero is inside the bulk of the posterior, where the
+    # estimator of pybaycor 0.3 is reliable. The new default must agree with it.
+    data = make_gaussian_data(40, 0.25, seed=3)
+    bc = fit_nuts(BayesianCorrelation(data, names=["a", "b"]), seed=3, draws=1500, tune=600)
+    s = bc.correlation()
+    assert 0.005 < min(np.mean(s < 0), np.mean(s > 0))  # zero is not in the far tail
+    fisher, old = bc.bayes_factor(), bc.bayes_factor(method="kde")
+    assert 0.02 < old < 200
+    assert fisher == pytest.approx(old, rel=0.25)
+
+
+@slow
+@pytest.mark.parametrize(("n_dim", "eta"), [(3, 2.0), (4, 1.0)])
+def test_lkj_prior_marginal_is_the_one_the_bayes_factor_uses(n_dim, eta):
+    # The Bayes factor divides by the prior density of one coefficient, taken to be
+    # (r + 1) / 2 ~ Beta(a, a) with a = eta - 1 + n_dim / 2. Sample the prior that the
+    # model declares (through its log-density, as a fit does) and compare every pair.
+    import pymc as pm
+    from scipy import stats as sps
+
+    from pybaycor.stats import lkj_marginal_density
+
+    with pm.Model():
+        pm.LKJCholeskyCov(
+            "chol",
+            n=n_dim,
+            eta=eta,
+            sd_dist=pm.HalfNormal.dist(sigma=1.0, shape=(n_dim,)),
+            compute_corr=True,
+        )
+        idata = pm.sample(
+            draws=3000,
+            tune=1000,
+            chains=2,
+            cores=1,
+            random_seed=17,
+            nuts_sampler="pymc",
+            progressbar=False,
+            compute_convergence_checks=False,
+        )
+    corr = idata["posterior"]["chol_corr"].to_numpy().reshape(-1, n_dim, n_dim)
+    a = eta - 1.0 + n_dim / 2.0
+    dist = sps.beta(a, a)
+    central = dist.cdf(0.6) - dist.cdf(0.4)  # P(|r| < 0.2)
+    for i in range(n_dim):
+        for j in range(i + 1, n_dim):
+            r = corr[:, i, j]
+            assert r.std() == pytest.approx(np.sqrt(1.0 / (2.0 * a + 1.0)), abs=0.03)
+            assert np.mean(np.abs(r) < 0.2) == pytest.approx(central, abs=0.04)
+            # The density at zero, as a Bayes factor estimates it from draws.
+            dens0 = sps.gaussian_kde(r).evaluate([0.0])[0]
+            assert dens0 == pytest.approx(float(lkj_marginal_density(0.0, eta, n_dim)), rel=0.12)

@@ -133,14 +133,54 @@ $\eta$. This matters for the Bayes factor below.
 
 ## Is a correlation significant?
 
-pybaycor offers three measures. They answer different questions.
+pybaycor offers four measures. They answer different questions:
+
+| Measure | Question | Cost | Depends on |
+| --- | --- | --- | --- |
+| `prob_positive` | Is the sign of the correlation established? | none | the posterior only |
+| `prob_outside_rope` | Is the correlation large enough to matter? | none | the posterior and a threshold you choose |
+| `bf10` | Do the data favour a correlation over exactly none? | none | the posterior, and directly on the prior |
+| `null_pvalue()` | How often would uncorrelated data look like this? | `n_sim` fits | the fitted null model |
+
+The first two are read directly from the posterior draws and are stable. They are the
+ones to quote when the question is whether a correlation exists and how large it is.
+The Bayes factor answers a sharper question, at the price of a direct dependence on
+the prior.
 
 ### Posterior probability of the sign
 
 `prob_positive` in `correlation_summary()` is $P(\rho > 0 \mid \text{data})$. A value
 near 0 or 1 means that the sign of the correlation is well established. It does not
 compare against the hypothesis of *no* correlation: a point value $\rho = 0$ has zero
-posterior probability under a continuous prior.
+posterior probability under a continuous prior. The larger of the value and its
+complement is sometimes called the probability of direction.
+
+### Posterior probability of a correlation that matters
+
+A correlation of exactly zero is rarely a physical possibility; the practical question
+is usually whether the correlation is large enough to matter. Choose the smallest
+size $\delta$ that would, and ask for the posterior probability that the correlation
+exceeds it in either direction,
+
+$$P(|\rho| > \delta \mid \text{data}),$$
+
+with `correlation_summary(rope=delta)` (column `prob_outside_rope`) or
+`prob_outside_rope(i, j, rope=delta)`. The interval $(-\delta, \delta)$ is known as a
+region of practical equivalence, or ROPE (Kruschke 2018). The probability is the
+fraction of posterior draws outside it: there is no density to estimate and no second
+model to fit, and it is as well determined as any other posterior probability.
+
+* **The threshold is yours to choose and to state.** There is no default. What counts
+  as a negligible correlation depends on the field and on the use the result is put
+  to; a value such as 0.05 or 0.1 that is conventional in one field carries no
+  authority in another. A result reads "P(|ρ| > 0.1) = 0.97".
+* **It can support the absence of a correlation.** A value near zero says that the
+  correlation is very probably smaller than $\delta$, which a wide posterior cannot
+  give.
+* **It depends on the prior only as the posterior does.** With informative data the
+  choice of `eta` hardly changes it, in contrast to the Bayes factor below.
+* **It is not a comparison of models.** It measures the size of the correlation under
+  the one model that was fitted.
 
 ### Bayes factor
 
@@ -186,16 +226,33 @@ In practice:
   one coefficient is zero and every other parameter, including the other correlations,
   keeps the prior it has under $H_1$ given $\rho = 0$.
 * **Numerical noise.** The prior density is exact (the Beta marginal above). The
-  posterior density at zero is a Gaussian kernel density estimate from the posterior
-  samples. It is accurate when zero lies in the bulk of the posterior and becomes
-  noisy when zero is far in the tail, where few samples fall; this is exactly where
-  $\mathrm{BF}_{10}$ is large. Report large values to one significant figure, and
-  treat anything beyond about 100 simply as decisive. More draws help. A value of
-  `inf` means that the estimated posterior density at zero is numerically zero.
+  posterior density at zero has to be estimated from the posterior draws, and few of
+  them fall near zero when it is far in the tail, which is exactly where
+  $\mathrm{BF}_{10}$ is large. pybaycor estimates the density on the Fisher scale
+  $z = \operatorname{atanh}\rho$, on which the posterior is unbounded and close to
+  Normal, and converts it back with the Jacobian $1/(1-\rho^2)$, so the quantity is
+  unchanged:
+  * where draws surround zero, a Gaussian kernel density estimate of $z$ is used;
+  * where zero lies in a tail with few draws near it, a Normal tail is blended in
+    and takes over when no draws are near. It is fitted to two quantiles of $z$ on
+    the side facing zero, so that skewness or structure on the far side does not
+    affect it.
+
+  The second case is an extrapolation. In tests on distributions with a known
+  density (4000 draws) it stays within a factor of about three of the truth out to
+  six standard deviations for near-Normal $z$, where a kernel estimate is wrong by
+  many orders of magnitude. But it is only as good as the Normal shape of that tail:
+  for a distribution pressed against $+1$ it underestimated a Bayes factor of about
+  $10^7$ by two orders of magnitude. Report large values to one significant figure, and treat anything beyond
+  about 100 simply as decisive. A value of `inf` means that the estimated posterior
+  density at zero is numerically zero. `bayes_factor(method="kde")` and
+  `correlation_summary(bf_method="kde")` give the estimator of pybaycor 0.3, a kernel
+  density estimate on $\rho$ itself; the two agree when zero is in the bulk.
 * **Dependence on the prior.** A Bayes factor compares the *priors'* predictions, so
   it changes with `eta` and with the number of variables, through the prior density
   at zero. A wider prior on $\rho$ gives more support to $\rho = 0$. State the prior
-  when quoting a Bayes factor.
+  when quoting a Bayes factor. No estimator removes this dependence; if it is
+  unwelcome, quote the probabilities above.
 
 ### Parametric-bootstrap p-value
 
@@ -220,6 +277,7 @@ Two points to keep in mind when comparing it with the Bayes factor:
 ## References
 
 * Dickey J. M. 1971, Ann. Math. Statist., 42, 204
+* Kruschke J. K. 2018, Adv. Methods Pract. Psychol. Sci., 1, 270
 * Lewandowski D., Kurowicka D. & Joe H. 2009, J. Multivariate Anal., 100, 1989
 * Matzke D. et al. 2017, Collabra: Psychology, 3, 25
 * Wagenmakers E.-J. et al. 2010, Cognitive Psychology, 60, 158

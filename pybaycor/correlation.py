@@ -17,7 +17,7 @@ from numpy.typing import ArrayLike
 from .data import CorrelationData, Standardisation
 from .inference import Method, NutsSampler, fit_model
 from .model import ModelInfo, build_model, set_model_values
-from .stats import bayes_factor, correlation_samples, correlation_summary
+from .stats import bayes_factor, correlation_samples, correlation_summary, prob_outside_rope
 
 __all__ = [
     "BayesianCorrelation",
@@ -441,7 +441,9 @@ class BayesianCorrelation:
 
         See :func:`pybaycor.stats.correlation_summary`; includes the posterior
         probability of a positive correlation and the Savage-Dickey Bayes factor
-        against zero correlation.
+        against zero correlation. ``rope=0.1`` adds the posterior probability that
+        the correlation is larger in size than 0.1, and ``bf_method="kde"`` selects
+        the density estimator of pybaycor 0.3 for the Bayes factor.
         """
         idata = self._require_fit()
         kwargs.setdefault("eta", float(self.info.priors["eta"]))
@@ -452,14 +454,32 @@ class BayesianCorrelation:
         """Posterior samples of the correlation between variables ``i`` and ``j``."""
         return correlation_samples(self._require_fit(), i, j)
 
-    def bayes_factor(self, i: int = 0, j: int = 1, ref_val: float = 0.0) -> float:
-        """Savage-Dickey Bayes factor ``BF10`` for ``corr[i, j] != ref_val``."""
+    def bayes_factor(
+        self, i: int = 0, j: int = 1, ref_val: float = 0.0, *, method: str = "fisher"
+    ) -> float:
+        """Savage-Dickey Bayes factor ``BF10`` for ``corr[i, j] != ref_val``.
+
+        ``method`` selects the estimator of the posterior density, see
+        :func:`pybaycor.stats.bayes_factor`.
+        """
         return bayes_factor(
             self.correlation(i, j),
             eta=float(self.info.priors["eta"]),
             n_dim=self.ndim,
             ref_val=ref_val,
+            method=method,
         )
+
+    def prob_outside_rope(
+        self, i: int = 0, j: int = 1, *, rope: float, ref_val: float = 0.0
+    ) -> float:
+        """Posterior probability ``P(|corr[i, j] - ref_val| > rope)``.
+
+        The probability that the correlation is larger in size than ``rope``, the
+        smallest correlation that matters in the application; see
+        :func:`pybaycor.stats.prob_outside_rope`.
+        """
+        return prob_outside_rope(self.correlation(i, j), rope, ref_val=ref_val)
 
     def inferred_values(self) -> tuple[np.ndarray, np.ndarray]:
         """Posterior mean and standard deviation of the true values (latent models).

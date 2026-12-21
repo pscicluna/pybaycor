@@ -252,6 +252,7 @@ class TestRequireFit:
             lambda bc: bc.correlation_summary(),
             lambda bc: bc.correlation(),
             lambda bc: bc.bayes_factor(),
+            lambda bc: bc.prob_outside_rope(rope=0.1),
             lambda bc: bc.inferred_values(),
             lambda bc: bc.null_pvalue(n_sim=1),
         ],
@@ -373,6 +374,22 @@ class TestMapFit:
         assert s.shape == (1,)
         np.testing.assert_allclose(map_observed.correlation(1, 0), s)
         assert np.isnan(map_observed.bayes_factor())
+        assert np.isnan(map_observed.bayes_factor(method="kde"))
+        with pytest.raises(ValueError, match="method must be"):
+            map_observed.bayes_factor(method="bogus")
+
+    def test_prob_outside_rope(self, map_observed):
+        r = float(map_observed.correlation()[0])
+        assert map_observed.prob_outside_rope(rope=abs(r) / 2) == 1.0
+        assert map_observed.prob_outside_rope(rope=abs(r) * 2) == 0.0
+        assert map_observed.prob_outside_rope(0, 1, rope=0.01, ref_val=r) == 0.0
+        with pytest.raises(ValueError, match="rope must be a positive number"):
+            map_observed.prob_outside_rope(rope=-0.1)
+        with pytest.raises(TypeError):
+            map_observed.prob_outside_rope()  # no default threshold
+        df = map_observed.correlation_summary(rope=abs(r) / 2, bf_method="kde")
+        assert df.loc["a~b", "prob_outside_rope"] == 1.0
+        assert "prob_outside_rope" not in map_observed.correlation_summary().columns
 
     def test_inferred_values_observed(self, map_observed, xy):
         mean, sd = map_observed.inferred_values()

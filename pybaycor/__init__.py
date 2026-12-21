@@ -16,7 +16,7 @@ from .correlation import (
 from .data import CorrelationData, Standardisation
 from .inference import available_nuts_samplers, fit_model
 from .model import DEFAULT_PRIORS, build_model
-from .stats import bayes_factor, correlation_summary
+from .stats import bayes_factor, correlation_summary, prob_outside_rope
 
 try:  # written by the build from the git tags (hatch-vcs)
     from ._version import __version__
@@ -52,4 +52,5 @@ __all__ = [
     "build_model",
     "correlation_summary",
     "fit_model",
+    "prob_outside_rope",
 ]

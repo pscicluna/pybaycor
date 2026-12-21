@@ -68,13 +68,23 @@ error pointing to `numpyro` and `nutpie`.
 bc.summarise()  # ArviZ summary of the population parameters
 bc.correlation_summary()  # per pair: mean, median, sd, interval, P(rho>0), BF10
 bc.correlation(0, 1)  # posterior samples of one coefficient
+bc.correlation_summary(rope=0.1)  # adds P(|rho| > 0.1), the threshold being your choice
+bc.prob_outside_rope(0, 1, rope=0.1)  # the same probability for one pair
 bc.bayes_factor(0, 1)  # Savage-Dickey BF10 against rho = 0
 bc.inferred_values()  # posterior mean and sd of the true values
 bc.null_pvalue(0, 1, n_sim=100)  # parametric-bootstrap p-value (slow)
 ```
 
-How the Bayes factor and the p-value are defined, and how to read them, is explained in
-[the model page](model.md).
+How these measures of significance are defined, and how to read them, is explained in
+[the model page](model.md). In short: `prob_positive` says whether the sign is
+established; `prob_outside_rope` says whether the correlation is larger than a size
+you consider negligible, and has no default threshold; `bf10` compares the model with
+one in which the correlation is exactly zero, and depends directly on the prior
+(`eta` and the number of variables).
+
+The Bayes factor is estimated on the Fisher z scale since 0.4.0, which makes large
+values far less noisy; `bc.bayes_factor(0, 1, method="kde")` and
+`bc.correlation_summary(bf_method="kde")` give the estimator of earlier versions.
 
 `correlation_summary()` has one row per pair, indexed by `"name_i~name_j"`. Its
 interval follows ArviZ's defaults (`rcParams["stats.ci_prob"]` and
