@@ -1124,8 +1124,11 @@ class BayesianCorrelation:
         chains: int = 2,
         method: Method = "nuts",
         nuts_sampler: NutsSampler | None = None,
+        target_accept: float = 0.9,
+        vi_iterations: int = 30_000,
         progressbar: bool = False,
         return_null_distribution: bool = False,
+        **fit_kwargs: Any,
     ) -> float | tuple[float, np.ndarray]:
         """Parametric-bootstrap p-value for the correlation between ``i`` and ``j``.
 
@@ -1164,16 +1167,38 @@ class BayesianCorrelation:
             Posterior statistic of ``|rho|`` to compare.
         random_seed : int or numpy.random.Generator, optional
             Seed, or a generator to draw from.
-        draws, tune, chains, method, nuts_sampler, progressbar
-            Settings for the fits of the simulated data sets.
+        draws, tune, chains, method, nuts_sampler, target_accept, vi_iterations, progressbar
+            Settings for the fit of the null model and the fits of the simulated data
+            sets, as in :func:`~pybaycor.inference.fit_model`.
         return_null_distribution : bool
             Also return the simulated statistics.
+        **fit_kwargs
+            Passed to every one of those fits, and from there to the underlying PyMC
+            function, as with :meth:`fit`: for example ``parallel=False`` for
+            ``method="pathfinder"``, or ``cores=1`` for NUTS.
 
         Returns
         -------
         float, or (float, ndarray)
         """
         self._require_fit()
+        if "impute" in fit_kwargs:
+            raise TypeError(
+                "null_pvalue() does not take impute=: its fits use only the population "
+                "parameters, so they never draw the integrated-out missing values."
+            )
+        fit_settings = dict(
+            method=method,
+            draws=draws,
+            tune=tune,
+            chains=chains,
+            nuts_sampler=nuts_sampler,
+            target_accept=target_accept,
+            vi_iterations=vi_iterations,
+            progressbar=progressbar,
+            impute=False,  # only the population parameters are used
+            **fit_kwargs,
+        )
         rng = np.random.default_rng(random_seed)
         stat_fn = {"mean": np.mean, "median": np.median}[statistic]
         observed = float(stat_fn(np.abs(self.correlation(i, j))))
@@ -1191,17 +1216,7 @@ class BayesianCorrelation:
                 independent=True,
                 marginalise_missing=self.info.marginalise_missing,
             )
-        null_idata, _ = fit_model(
-            null_model,
-            method=method,
-            draws=draws,
-            tune=tune,
-            chains=chains,
-            nuts_sampler=nuts_sampler,
-            random_seed=int(rng.integers(2**31)),
-            progressbar=progressbar,
-            impute=False,  # only the population parameters are used
-        )
+        null_idata, _ = fit_model(null_model, random_seed=int(rng.integers(2**31)), **fit_settings)
         post = null_idata["posterior"]
         sample_dims = [dd for dd in ("chain", "draw") if dd in post["mu"].dims]
         mu_s = post["mu"].stack(sample=sample_dims).transpose("sample", ...).to_numpy()
@@ -1253,15 +1268,7 @@ class BayesianCorrelation:
             else:
                 set_model_values(sim_model, sim_info, sim_data)
             sim_idata, _ = fit_model(
-                sim_model,
-                method=method,
-                draws=draws,
-                tune=tune,
-                chains=chains,
-                nuts_sampler=nuts_sampler,
-                random_seed=int(rng.integers(2**31)),
-                progressbar=progressbar,
-                impute=False,
+                sim_model, random_seed=int(rng.integers(2**31)), **fit_settings
             )
             stats[s] = stat_fn(np.abs(correlation_samples(sim_idata, i, j)))
         pvalue = float((np.sum(stats >= observed) + 1) / (n_sim + 1))
