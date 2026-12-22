@@ -119,7 +119,9 @@ and no draw near zero). **Quote `bf10`, or `bf10_lower` as "at least"; use
 or where there is none the lower bound, with a `pybaycor.BayesFactorWarning` that
 says so. A threshold that the bound passes is passed by the Bayes factor, so
 `bc.bayes_factor(0, 1) > 10` can be relied on; the bound itself depends on the number
-of draws and must be quoted as "at least".
+of draws and must be quoted as "at least". Only "greater than" decisions are safe in
+this way: with few effective draws the bound can be below 1, so a small value that
+comes with the warning is not evidence for the null.
 `bc.bayes_factor(0, 1, method="kde")` and `bc.correlation_summary(bf_method="kde")`
 give the estimator of earlier versions.
 

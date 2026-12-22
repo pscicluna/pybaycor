@@ -409,11 +409,13 @@ def bayes_factor(
         and a :class:`BayesFactorWarning` says so. The Bayes factor is then at least
         the value returned (at a confidence level of 97.5%, see Notes), so a
         comparison such as ``bayes_factor(...) > 10`` that holds for the bound holds
-        for the Bayes factor. The bound is not an estimate: it depends on the number
-        of draws, and must not be used to rank correlations or be quoted without "at
-        least". The value is ``nan`` with fewer than 10 samples or samples that are
-        all equal. ``"kde"`` returns ``inf`` if its estimate of the posterior density
-        is numerically zero; ``"fisher"`` does not return ``inf``.
+        for the Bayes factor. Only such "greater than" decisions are safe: with few
+        effective draws the bound can be below 1, so a small value returned with the
+        warning is not evidence for the null. The bound is not an estimate: it depends
+        on the number of draws, and must not be used to rank correlations or be quoted
+        without "at least". The value is ``nan`` with fewer than 10 samples or samples
+        that are all equal. ``"kde"`` returns ``inf`` if its estimate of the posterior
+        density is numerically zero; ``"fisher"`` does not return ``inf``.
 
         With ``details=True``, a :class:`BayesFactorDetails` in which the estimate
         (``bf10``) and the bound (``bf10_lower``) are separate fields, one of them

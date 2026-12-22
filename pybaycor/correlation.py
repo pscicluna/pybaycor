@@ -490,7 +490,9 @@ class BayesianCorrelation:
         :class:`~pybaycor.BayesFactorWarning` that says so: the Bayes factor is at
         least that large (at a confidence level of 97.5%), so a threshold that the
         value passes is passed, but the value depends on the number of draws and does
-        not rank correlations. ``details=True`` returns a
+        not rank correlations. Only such "greater than" decisions are safe: with few
+        effective draws the bound can be below 1, so a small value returned with the
+        warning is not evidence for the null. ``details=True`` returns a
         :class:`~pybaycor.stats.BayesFactorDetails` with the estimate (``bf10``), the
         lower bound (``bf10_lower``; one of the two is ``nan``) and the logarithm of an
         extrapolated point value, an order of magnitude at best. The number of draws

@@ -623,29 +623,40 @@ class TestBoundLevel:
     """
 
     def test_violation_rate_on_a_level_shelf(self):
-        # 2000 samples of 400 draws, 10% of them on a shelf that starts at the null
+        # 4000 samples of 400 draws, 10% of them on a shelf that starts at the null
         # value. The bound from the stretch is its mass to the tenth draw at the upper
-        # limit of a one-sided 97.5% interval, so it lies below the true density in
-        # 2.5% of samples: no more (the level is not lower than stated) and not far
-        # fewer (it is not much higher either, which would waste evidence). The
-        # windows are three binomial standard deviations wide and shut out a level of
-        # 0.95 (5.1% for the stretch, 3.9% in all) as well as one of 0.99 (1.4% and
-        # 0.6%); with a level of 0.5 the rate is 49%.
+        # limit of a one-sided 97.5% interval; the bound reported is also held up by
+        # the draws around the null value, which are half of what a level density
+        # would put there, so it is wrong less often. Measured on 100,000 samples:
+        #
+        #   level   below the truth: stretch   reported bound   median bound / truth
+        #   0.95                       4.62%            3.40%          1.63
+        #   0.975 (the one used)       2.31%            1.30%          1.77
+        #   0.99                       0.89%            0.32%          1.95
+        #
+        # The windows hold the counts at the level used with a probability of 1 - 2.5e-4
+        # on each side, so the test fails for a random seed with a probability below
+        # 1e-3 in all. Either window on its own rejects a level of 0.95 and one of 0.99
+        # with a probability above 0.9999 (the binomial tails of the rates above).
+        n_samples = 4000
         sampler, truth = _shelf_z(400, 0.1)
         rng = np.random.default_rng(11)
-        bounds, stretch = np.empty(2000), np.empty(2000)
-        for k in range(bounds.size):
+        bounds, stretch = np.full(n_samples, np.nan), np.empty(n_samples)
+        for k in range(n_samples):
             z = sampler(rng)
-            bounds[k], is_bound, _, _ = _density(np.tanh(z), 0.0)
-            assert is_bound
+            dens, is_bound, _, _ = _density(np.tanh(z), 0.0)
+            if is_bound:
+                bounds[k] = dens
             stretch[k] = _density_bound(z, 0.0, 10.0, 1.0)
-        assert 0.016 < float(np.mean(stretch < truth)) < 0.034
-        # The bound reported is also held up by the draws around the null value, which
-        # are half of what a level density would put there: it is wrong less often.
-        assert np.all(bounds >= stretch * (1.0 - 1e-9))
-        assert 0.010 < float(np.mean(bounds < truth)) < 0.026
+        # Now and then enough draws fall next to the null value for an estimate (in
+        # 0.05% of samples, two expected here); those rows hold no bound to check.
+        reported = ~np.isnan(bounds)
+        assert n_samples - reported.sum() < 20
+        assert 0.015 < float(np.mean(stretch < truth)) < 0.032
+        assert np.all(bounds[reported] >= stretch[reported] * (1.0 - 1e-9))
+        assert 0.007 < float(np.mean(bounds[reported] < truth)) < 0.020
         # Nor is the bound loose: a factor of 1.8 above the truth in the median.
-        assert 1.5 * truth < np.median(bounds) < 2.1 * truth
+        assert 1.5 * truth < np.median(bounds[reported]) < 2.1 * truth
 
     @pytest.mark.parametrize(
         ("share", "sd", "max_wrong"),
