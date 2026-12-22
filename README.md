@@ -26,7 +26,10 @@ handles:
   but currently blocked by an upstream PyMC incompatibility), as well as variational
   inference, sequential Monte Carlo, Pathfinder and MAP;
 * posterior summaries per pair of variables, including the probability that a
-  correlation is positive and a Savage-Dickey Bayes factor against zero correlation.
+  correlation is positive and a Savage-Dickey Bayes factor against zero correlation;
+* posterior predictive checks: replicated data sets simulated through the same
+  measurement and censoring model as the input, and plots comparing them with the
+  data.
 
 The full documentation, including the API reference, is at
 <https://pybaycor.readthedocs.io/>.
@@ -137,8 +140,18 @@ bc = pbc.BayesianCorrelation(data, lower=lower, upper=upper)
 A censored entry with `sigma > 0` is modelled through the probability that a noisy
 measurement would fall below (above, between) the limit(s); a censored entry with
 `sigma == 0` is treated as an unknown true value constrained to the allowed range.
+A limit that was set on a noisy measurement therefore needs its uncertainty. If a
+variable has uncertainties for some entries and limits without one, pybaycor warns;
+give those limits their uncertainty, or pass `limits_apply_to_true_value=True` to
+state that they are limits on the true values.
 The inferred true values of all latent entries are available as `bc.inferred_values()`
 and as the trace variable `vals`.
+
+If the limit that applied to the measured entries is known as well (the value below
+which a measurement would have been reported as an upper limit), it can be given with
+`detection_limit=` (and `saturation_limit=` for lower limits). This does not change
+the fit; it makes the posterior predictive checks of censored variables valid, because
+replicated data sets can then be censored like the real one.
 
 ### Missing data
 
@@ -173,7 +186,13 @@ reported quantities are transformed back to data units.
 
 `correlation_summary()` reports `prob_positive`, the posterior probability that the
 correlation exceeds zero, and `bf10`, the Savage-Dickey Bayes factor for a non-zero
-correlation. Its interval is ArviZ's default, an 89% equal-tailed interval; pass e.g.
+correlation. Where the posterior draws do not reach zero there is no estimate: `bf10`
+is `nan` and `bf10_lower` gives a lower bound instead; `log10_bf10_extrapolated` is an
+order-of-magnitude point value for ranking such pairs. `bc.bayes_factor()` returns one
+number: the estimate, or the lower bound with a warning that says so.
+`correlation_summary(rope=0.1)` adds `prob_outside_rope`, the posterior
+probability that the correlation is larger in size than a threshold of your choice.
+Its interval is ArviZ's default, an 89% equal-tailed interval; pass e.g.
 `correlation_summary(ci_prob=0.95, ci_kind="hdi")` for another. A parametric-bootstrap
 p-value (refit under the null of no correlation, simulate, refit) is available through
 `bc.null_pvalue()`; it is expensive. The

@@ -10,6 +10,19 @@ import xarray as xr
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 
+#: Lines that the statistical tests of the PIT check (tests/test_pit_calibration.py)
+#: add for the summary at the end of the run: the rates they measured.
+PIT_REPORT: list[str] = []
+
+
+def pytest_terminal_summary(terminalreporter):
+    """Print the rates measured by the statistical tests of the PIT check."""
+    if PIT_REPORT:
+        terminalreporter.section("PIT calibration")
+        for line in PIT_REPORT:
+            terminalreporter.write_line(line)
+
+
 # Cheap NUTS settings allowed in the fast suite (one or two smoke fits only).
 SMOKE_FIT_KWARGS = {
     "draws": 100,

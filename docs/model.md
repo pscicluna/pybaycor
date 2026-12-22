@@ -59,6 +59,25 @@ point-dependent (heteroscedastic) uncertainties, missing entries, and arbitrary
 censoring: upper limits, lower limits or intervals, with different limits for every
 point and every variable.
 
+The optional inputs `detection_limit` and `saturation_limit` (the thresholds beyond
+which a measurement of an entry would have been reported as a limit) are not part of
+the model. With a known limit for every censored entry, the likelihood of censored
+data is the product of the densities of the measurements and of the probabilities
+that the censored entries lie beyond their limits, which is the table above; the
+thresholds of the measured entries do not enter it. They are used only to simulate
+replicated data sets for
+[posterior predictive checks](usage.md#detection-limits).
+
+The last row of the table means that a limit without an uncertainty constrains the
+true value itself. That is the right model for a limit on the true value, and the
+wrong one for a limit that was set on a noisy measurement, whose true value may lie
+on either side of the limit; such an entry needs its uncertainty (the row above).
+The data do not say which case applies, so pybaycor warns when a variable has
+uncertainties for some entries and limits without one, until the limits are given
+their uncertainty or declared with `limits_apply_to_true_value=True`
+([#42](https://github.com/pscicluna/pybaycor/issues/42)). The argument is a
+statement about the data and does not change the model.
+
 Asymmetric uncertainties are read as a quoted value is. For $x^{+\sigma^+}_{-\sigma^-}$,
 for example $10^{+3}_{-1}$, the true value plausibly lies between about $x - \sigma^-$
 and $x + \sigma^+$: as a function of $\theta$ the likelihood is a Normal with scale
@@ -76,6 +95,27 @@ As a function of $\theta$ the piecewise form is continuous and so is its first
 derivative, but the second derivative of its logarithm jumps at $\theta = x$, from
 $-1/(\sigma^-)^2$ to $-1/(\sigma^+)^2$. The same distribution gives the probabilities
 of censored entries with asymmetric uncertainties.
+
+This reading is a convention: pybaycor takes the quoted value $x$ as the mode of the
+likelihood in $\theta$, with $\sigma^-$ and $\sigma^+$ its widths below and above $x$.
+Asymmetric uncertainties can also be meant the other way round, as the scatter of the
+measurement about the true value ($\sigma^-$ for measurements that fall below
+$\theta$, $\sigma^+$ for those above). If yours are of that kind, pass them swapped:
+`sigma_lower=` the scatter above the true value and `sigma_upper=` the scatter below it.
+
+Simulated data, in posterior predictive checks and in `null_pvalue()`, are drawn from
+$p(x \mid \theta)$ as written above, so they are consistent with the model that was
+fitted. In that distribution, as in any model that adds the noise to the true value,
+the measurements are skewed the opposite way to the likelihood in $\theta$: for
+$\sigma^+ > \sigma^-$ they scatter further below the true value than above it. Real
+measurements whose errors are multiplicative (roughly lognormal), quoted in linear
+units with the longer error bar upwards, are skewed towards high values instead, the
+same way as their likelihood. For a measured entry the inference does not depend on this, because it uses the
+likelihood only as a function of $\theta$. For a censored entry with asymmetric
+uncertainties it does: the probability that the measurement falls beyond the limit
+is computed from $p(x \mid \theta)$, so the direction of its skew enters the fit. A posterior predictive check of such a
+variable can, however, show a difference in skewness between the input and the
+replicated data that says nothing against the population model.
 
 Exact and uncensored entries are compiled into the model as constants. The classical
 case without uncertainties therefore has no per-point parameters, and the case where
@@ -340,14 +380,60 @@ $\eta$. This matters for the Bayes factor below.
 
 ## Is a correlation significant?
 
-pybaycor offers three measures. They answer different questions.
+pybaycor offers four measures. They answer different questions:
+
+| Measure | Question | Cost | Depends on |
+| --- | --- | --- | --- |
+| `prob_positive` | Is the sign of the correlation established? | none | the posterior only |
+| `prob_outside_rope` | Is the correlation large enough to matter? | none | the posterior and a threshold you choose |
+| `bf10` | Do the data favour a correlation over exactly none? | none | the posterior, and directly on the prior; only a lower bound (`bf10_lower`) when zero is far in the tail |
+| `null_pvalue()` | How often would uncorrelated data look like this? | `n_sim` fits | the fitted null model |
+
+The first two are read directly from the posterior draws and are stable. They are the
+ones to quote when the question is whether a correlation exists and how large it is.
+The Bayes factor answers a sharper question, at the price of a direct dependence on
+the prior.
 
 ### Posterior probability of the sign
 
 `prob_positive` in `correlation_summary()` is $P(\rho > 0 \mid \text{data})$. A value
 near 0 or 1 means that the sign of the correlation is well established. It does not
 compare against the hypothesis of *no* correlation: a point value $\rho = 0$ has zero
-posterior probability under a continuous prior.
+posterior probability under a continuous prior. The larger of the value and its
+complement is known as the probability of direction (Makowski et al. 2019).
+
+### Posterior probability of a correlation that matters
+
+A correlation of exactly zero is rarely a physical possibility; the practical question
+is usually whether the correlation is large enough to matter. Choose the smallest
+size $\delta$ that would, and ask for the posterior probability that the correlation
+exceeds it in either direction,
+
+$$P(|\rho| > \delta \mid \text{data}),$$
+
+with `correlation_summary(rope=delta)` (column `prob_outside_rope`) or
+`prob_outside_rope(i, j, rope=delta)`. The interval $[-\delta, \delta]$ is known as a
+region of practical equivalence, or ROPE (Kruschke 2018). The probability is the
+fraction of posterior draws outside it, a draw exactly at $\pm\delta$ counting as
+inside: there is no density to estimate and no second model to fit, and it is as well
+determined as any other posterior probability. Kruschke's own decision rule compares
+the ROPE with a 95 per cent highest-density interval; the fraction of the whole
+posterior, used here, is the form described by Makowski et al. (2019), who report
+its complement (the share *inside* the region). `rope` is the half-width $\delta$ of
+a region centred on `ref_val`; ArviZ's plotting functions take their `rope` argument
+as a pair `(low, high)` instead.
+
+* **The threshold is yours to choose and to state.** There is no default. What counts
+  as a negligible correlation depends on the field and on the use the result is put
+  to; a value such as 0.05 or 0.1 that is conventional in one field carries no
+  authority in another. A result reads "P(|ρ| > 0.1) = 0.97".
+* **It can support the absence of a correlation.** A value near zero says that the
+  correlation is very probably smaller than $\delta$, which a wide posterior cannot
+  give.
+* **It depends on the prior only as the posterior does.** With informative data the
+  choice of `eta` hardly changes it, in contrast to the Bayes factor below.
+* **It is not a comparison of models.** It measures the size of the correlation under
+  the one model that was fitted.
 
 ### Bayes factor
 
@@ -392,17 +478,170 @@ In practice:
 * **The null model.** The $H_0$ being tested is defined by the conditioning above:
   one coefficient is zero and every other parameter, including the other correlations,
   keeps the prior it has under $H_1$ given $\rho = 0$.
-* **Numerical noise.** The prior density is exact (the Beta marginal above). The
-  posterior density at zero is a Gaussian kernel density estimate from the posterior
-  samples. It is accurate when zero lies in the bulk of the posterior and becomes
-  noisy when zero is far in the tail, where few samples fall; this is exactly where
-  $\mathrm{BF}_{10}$ is large. Report large values to one significant figure, and
-  treat anything beyond about 100 simply as decisive. More draws help. A value of
-  `inf` means that the estimated posterior density at zero is numerically zero.
+* **Numerical noise, and lower bounds.** The prior density is exact (the Beta marginal
+  above). The posterior density at zero has to be estimated from the posterior draws,
+  and few of them fall near zero when it is far in the tail, which is exactly where
+  $\mathrm{BF}_{10}$ is large. pybaycor works on the Fisher scale
+  $z = \operatorname{atanh}\rho$, on which the posterior is unbounded and closer to
+  Normal, and converts the density back with the Jacobian $1/(1-\rho^2)$, so the
+  quantity is unchanged. What it reports depends on how many draws lie around zero:
+  * **An estimate**, in the column `bf10`, where the equivalent of ten independent
+    draws lie within a kernel width of zero (five to ten for chains of fewer than 400
+    effective draws). It is a Gaussian kernel density estimate of $z$. With 4000
+    independent draws this covers a null value out to just short of three standard
+    deviations. With zero in the body of the posterior it is good to a few per cent.
+    Towards the limit it is biased towards a *smaller* Bayes factor, because the
+    samples that still give an estimate there are the ones that happen to hold more
+    draws near zero. The bias has no fixed size: it grows as the share of samples
+    that still give an estimate falls. For a Normal posterior of $z$ and 4000 draws
+    it was 0.04 dex with zero 2.8 standard deviations out (where 99 per cent of
+    samples give an estimate), 0.07 dex at 2.9 (82 per cent), 0.14 dex at 3.0 (44 per
+    cent) and 0.24 dex at 3.1 (10 per cent). For 400 draws it was 0.05 dex at 2.0
+    standard deviations (98 per cent), 0.15 dex at 2.3 (48 per cent) and 0.29 dex at
+    2.5 (6 per cent), and for 20 draws 0.19 dex at 1.5 (25 per cent).
+  * **A lower bound**, in the column `bf10_lower`, where fewer do. The draws then
+    cannot say what the density at zero is, only that it is small, and `bf10` is
+    `nan`. `bf10_lower` is the largest value the draws support: the density is taken
+    to be no higher at zero than its average over the stretch from zero to the tenth
+    nearest (effective) draw on one side, and that average is bounded by the share of
+    draws in the stretch, at the upper 97.5 per cent confidence limit. Read it as "at
+    least this".
+
+  The two columns are never both filled in: a row has an estimate or a bound, and the
+  other is `nan`. They are separate because they are different quantities. Just
+  beyond the limit the bound is about half the estimate just before it, so in a
+  single column a Bayes factor would appear to fall as the evidence grows.
+  `bayes_factor(details=True)` returns both, as `bf10` and `bf10_lower`. Without
+  `details` it returns a single number: the estimate, or the bound where there is no
+  estimate, with a `BayesFactorWarning` that says it is a bound. A single number is
+  mostly compared with a threshold, and a threshold that the bound passes is passed
+  by the Bayes factor. It is still not an estimate: do not rank correlations by it
+  or quote it without "at least".
+
+  The bound makes one assumption: that the density at zero is no higher than its
+  average over that stretch. That holds where the density rises or stays level from
+  zero towards the draws: in a tail, and in the gap between two modes. On a density
+  that is level next to zero, the worst case that satisfies the assumption, the true
+  Bayes factor was below the bound in 0.3 to 1.7 per cent of 2000 samples (2.5 per
+  cent for the stretch alone, as its confidence level says; the second limit
+  described below lowers the rate). In tests on distributions with a known density (Normal,
+  Student-t, skewed and two-mode shapes, exact posteriors of a correlation, and
+  autocorrelated chains given their effective sample size) the true Bayes factor was
+  never below it. A second mode does not break it, whichever side of zero it is on,
+  but makes it less informative: a null value in the gap between two modes gets a
+  bound that only says the gap is empty.
+
+  The assumption fails where zero sits on a peak of its own that is narrower than
+  the stretch: a small second mode at zero. To guard against that, when draws lie
+  within reach of the kernel at zero the bound on the density is never smaller than
+  those draws allow: the kernel estimate there, raised to the upper 97.5 per cent
+  limit for the number of draws $n$ it rests on (the Gamma quantile of shape $n+1$,
+  the exact limit for a count in a fixed window). What this covers depends on the
+  width of the peak compared with the kernel, whose bandwidth is the spread of the
+  draws times $N^{-1/5}$ (0.019 in $z$ for 4000 draws of a posterior with a standard
+  deviation of 0.1):
+  * **a peak at least as wide as the kernel that holds draws is covered.** With 0.1
+    to 0.2 per cent of 4000 draws (4 to 8 of them) in a mode at zero as wide as the
+    kernel, the bound was wrong in 3 to 5 per cent of samples, and in 0.5 per cent
+    for a mode two and a half times as wide (without the guard: in 94 to 100 per
+    cent). The rate rises again, to 10 per cent at 0.3 per cent of the draws, as the
+    mode comes to hold nearly enough draws for an estimate, and to 16 per cent at
+    0.05 per cent of the draws, where one sample in seven holds no draw of the mode;
+  * **a peak narrower than the kernel is not**, even when it holds draws, because the
+    kernel smooths it down: with a mode half as wide as the kernel the bound was
+    wrong in 70 per cent of samples, and for a quarter of the width in all of them,
+    by 0.3 dex in the median. Posteriors of a correlation do not have such features,
+    but the bound cannot rule them out;
+  * **a peak that holds no draws cannot be seen at all.**
+
+  The same guard covers a sample with so few effective draws (below 30 or so) that
+  no estimate is possible even at the mode of the posterior; `bayes_factor()` and
+  `correlation_summary()` warn in that case.
+
+  The bound is only as good as the count of draws. `correlation_summary()` and
+  `BayesianCorrelation.bayes_factor()` use the effective sample size (the smaller of
+  ArviZ's bulk and tail values), so autocorrelated chains give a weaker bound. The
+  function `bayes_factor()` takes it as `ess=`. **Without it the draws are counted
+  as independent, and for autocorrelated draws the bound is then not guaranteed**:
+  for a single chain with autocorrelation 0.95 the values given as bounds two
+  standard deviations out were wrong in most samples.
+
+  The price is that a bound is limited by the number of draws, not by the data. It
+  is about the prior density times $N d / 17$, where $N$ is the number of effective
+  draws and $d$ the distance in $z$ from zero to the tenth nearest of them. For
+  4000 independent draws, two variables and the default prior, the median bound was
+  9 with zero three standard deviations out, 31 at four, 58 at five, 84 at six and
+  137 at eight, however strong the evidence. A posterior six standard deviations
+  from zero, for which the Bayes factor is of order $10^7$, is reported as "at least
+  80" or so.
+  More draws raise it roughly in proportion.
+
+  **The extrapolated value.** The column `log10_bf10_extrapolated` of
+  `correlation_summary()`, and
+  `bayes_factor(details=True).log10_bf10_extrapolated`, give a point value for every
+  pair, as a base-10 logarithm: the value itself overflows a floating-point number
+  once zero is some 38 standard deviations from the draws, and the logarithm is what
+  one ranks by. Where `bf10` is an estimate it is $\log_{10}$ of the same number.
+  Where there is only a bound it continues the distribution of $z$ beyond its draws
+  with a Normal tail, fitted to two quantiles on the side facing zero and blended
+  with the kernel estimate where a few draws exist. The estimate or the bound is the
+  number to quote; the extrapolated value is for putting strong correlations in
+  order. It is an order of magnitude at best:
+  * for $z$ that really is Normal it is unbiased, with a scatter at 4000 draws of
+    0.2 dex at four standard deviations and 0.5 dex at six. With fewer draws the
+    scatter is much larger: 0.6 dex at four and 1.4 dex at six standard deviations
+    with 400 draws, and 0.7 to 1.2 dex for exact posteriors of a correlation with
+    400 to 1000 draws;
+  * **for posteriors of a correlation it overstates the evidence**, because their
+    tail towards zero is heavier than Normal. Against the exact posterior for
+    bivariate Normal data, with 4000 draws, it was too high by 0.1 to 0.3 dex with
+    zero about four standard deviations out, 0.5 to 1 dex at five to six and a half,
+    2 dex at seven and a half, 4.7 dex at nine and 9 dex at sixteen, and the error
+    grows without limit beyond. The distance here is the mean of the posterior of
+    $z$ over its standard deviation. In standard deviations of $\rho$ itself the same
+    posteriors are 5 to 40 from zero, because the posterior of $\rho$ narrows as it
+    approaches 1;
+  * for Student-t tails and mixtures of scales with a few draws near zero it was
+    too high by a factor of up to five, with a scatter of up to 0.9 dex. With few
+    draws it is worse: for a Student-t with three degrees of freedom and zero at
+    eight scales it was too high by 3 dex with 400 draws, 1 dex with 1000 and 0.2
+    dex with 4000. Far beyond the draws of such a tail (zero at 12 to 15 scales) it
+    was too high by ten orders of magnitude;
+  * for a posterior pressed against $\pm 1$, with a long tail towards zero, it errs
+    the other way, and was too *low* by two orders of magnitude in one test;
+  * it never claims less than the bound and needs 400 draws: the column has a step
+    between 399 and 400 draws. It is not fitted when more than a small share of draws
+    lie beyond zero (as with a second mode there). It is `nan` when nothing can be
+    fitted and no draw is near zero, which for a heavy tail happened in one sample in
+    seven.
+
+  Comparing chains does not reveal these errors. Chains that agree on an
+  extrapolated value share the assumed shape of the tail, so their agreement measures
+  its noise and not its bias.
+
+  With the default method, no column holds `inf`: `bf10` is a finite estimate or
+  `nan`, `bf10_lower` is finite, and the extrapolated value is a logarithm.
+
+  **Selecting and sorting.** Because `bf10` is `nan` for every strongly detected
+  correlation, `tab[tab.bf10 > 10]` leaves those pairs out and sorting on `bf10` puts
+  them last. Select with `(tab.bf10 > 10) | (tab.bf10_lower > 10)` and sort on
+  `log10_bf10_extrapolated`.
+
+  **Warnings.** Both functions raise `pybaycor.BayesFactorWarning`, a `UserWarning`,
+  so it can be filtered by class.
+  `bayes_factor(method="kde")` and `correlation_summary(bf_method="kde")` give the
+  estimator of pybaycor 0.3, a kernel density estimate on $\rho$ itself, which
+  never gives a bound (`bf10_lower` is `nan`) and returns `inf` when its estimate of
+  the density at zero is numerically zero. The two methods agree to a few
+  per cent when zero is in the bulk of a posterior of moderate width. They differ by
+  a factor of two or more for a wide posterior with the null value close to $\pm 1$,
+  where the old estimate is biased by the boundary, and by orders of magnitude in the
+  tail, where the old estimate is noise.
 * **Dependence on the prior.** A Bayes factor compares the *priors'* predictions, so
   it changes with `eta` and with the number of variables, through the prior density
   at zero. A wider prior on $\rho$ gives more support to $\rho = 0$. State the prior
-  when quoting a Bayes factor.
+  when quoting a Bayes factor. No estimator removes this dependence; if it is
+  unwelcome, quote the probabilities above.
 
 ### Parametric-bootstrap p-value
 
@@ -413,6 +652,16 @@ censoring and missing pattern are drawn from that fit, and each is refitted with
 full model. With $k$ of the $n_\mathrm{sim}$ simulated data sets giving a posterior
 mean (or median) of $|\rho|$ at least as large as the observed one, the p-value is
 $(k + 1)/(n_\mathrm{sim} + 1)$. It costs `n_sim` complete fits.
+
+Each synthetic data set is drawn from one draw of the null posterior, with the
+measurement noise of that draw: the quoted uncertainties, multiplied by the
+error-scale factors where the model infers them. The test is conditional on the
+censoring pattern. Every synthetic data set keeps the censored entries of the input
+with their limits, and its measured entries stay measurements whatever their simulated
+values; `detection_limit=` and `saturation_limit=` are not used. This keeps the model
+structure fixed, so that one compiled model serves all the fits. The p-value thus
+says how unusual the observed correlation is among data sets that are censored in the
+same entries. The effect of this on heavily censored data has not been measured.
 
 Two points to keep in mind when comparing it with the Bayes factor:
 
@@ -427,6 +676,8 @@ Two points to keep in mind when comparing it with the Bayes factor:
 ## References
 
 * Dickey J. M. 1971, Ann. Math. Statist., 42, 204
+* Kruschke J. K. 2018, Adv. Methods Pract. Psychol. Sci., 1, 270
 * Lewandowski D., Kurowicka D. & Joe H. 2009, J. Multivariate Anal., 100, 1989
+* Makowski D., Ben-Shachar M. S., Chen S. H. A. & Lüdecke D. 2019, Front. Psychol., 10, 2767
 * Matzke D. et al. 2017, Collabra: Psychology, 3, 25
 * Wagenmakers E.-J. et al. 2010, Cognitive Psychology, 60, 158

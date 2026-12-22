@@ -9,7 +9,11 @@ a data set into a single canonical form that the model builder consumes:
   below and above the value, as in a quoted ``x (+sigma_upper, -sigma_lower)`` (equal
   for symmetric errors; ``0`` means *exact*),
 * ``lower`` / ``upper``: ``(n_points, n_dim)`` censoring bounds (``-inf``/``+inf`` when
-  unbounded).
+  unbounded),
+* ``detection_limit`` / ``saturation_limit``: ``(n_points, n_dim)`` optional thresholds
+  beyond which a measurement of the entry would have been reported as a limit (``NaN``
+  when unknown). They describe how the data were taken, are used when replicated data
+  sets are simulated, and do not enter the likelihood.
 
 Each entry is classified as exact, uncertain or missing, and non-missing entries
 may be observed or censored (upper limit, lower limit or interval).
@@ -85,6 +89,78 @@ def _as_2d(name: str, arr: ArrayLike, shape: tuple[int, int] | None = None) -> N
     elif out.ndim != 2:
         raise ValueError(f"{name} must be a 2-D (n_points, n_dim) array; got ndim={out.ndim}")
     return np.array(out, dtype=float, copy=True)
+
+
+#: Relative difference up to which a value equals its threshold, or a threshold the
+#: limit of a censored entry (more for data given in single precision).
+_THRESHOLD_RTOL = 1e-9
+
+
+def _coarse_eps(n_dim: int, *arrays: Any) -> NDArray[np.float64]:
+    """Return, per variable, the machine epsilon of the coarsest type it was given in.
+
+    That of double precision unless an input is an array of a coarser floating-point
+    type (``float32``, ``float16``) with a finite entry for the variable, or a pandas
+    ``DataFrame`` with such a column; inputs that are not such arrays do not count,
+    and an array does not count for the variables in which it holds no number. A
+    scalar or a one-dimensional array that is not one number per variable counts for
+    every variable. Half precision is taken as single precision: its rounding (a
+    relative 1e-3) is too coarse to tell a value from a threshold.
+    """
+    double = float(np.finfo(np.float64).eps)
+    single = float(np.finfo(np.float32).eps)
+    eps = np.full(n_dim, double)
+    for arr in arrays:
+        if arr is None:
+            continue
+        if hasattr(arr, "dtypes") and not hasattr(arr, "dtype"):  # a pandas DataFrame
+            try:
+                columns = [np.dtype(dtype) for dtype in arr.dtypes]
+            except (TypeError, ValueError):
+                continue
+            if len(columns) == n_dim:
+                for j, dtype in enumerate(columns):
+                    if dtype.kind == "f":
+                        eps[j] = max(eps[j], min(float(np.finfo(dtype).eps), single))
+            continue
+        dtype = getattr(arr, "dtype", None)
+        if not isinstance(dtype, np.dtype) or dtype.kind != "f":
+            continue
+        coarse = min(float(np.finfo(dtype).eps), single)
+        if coarse <= double:
+            continue
+        finite = np.isfinite(np.asarray(arr, dtype=float))
+        if finite.ndim == 2 and finite.shape[1] == n_dim:
+            columns_with = finite.any(axis=0)
+        elif finite.ndim == 1 and finite.size == n_dim:
+            columns_with = finite
+        else:
+            columns_with = np.full(n_dim, bool(finite.any()))
+        eps[columns_with] = np.maximum(eps[columns_with], coarse)
+    return eps
+
+
+def _single_precision(values: NDArray[np.float64]) -> NDArray[np.bool_]:
+    """Say, per variable, whether all its numbers are single-precision numbers.
+
+    Data that were measured or stored in single precision are often converted to
+    double precision before they arrive here (``np.column_stack`` of a ``float32``
+    and a ``float64`` array, ``np.asarray(x, float)``, a ``DataFrame`` read from a
+    file), and their type then no longer says so. Their values do: every one of
+    them is exactly a ``float32`` number, which for numbers that were computed in
+    double precision does not happen by chance. Numbers with a short binary
+    expansion (integers, halves) are single-precision numbers too, so a variable of
+    such numbers counts as single precision as well. What follows from the answer
+    is narrow: a value of such a variable equals a threshold if the two round to the
+    same ``float32`` number, that is, if the threshold is within about one unit of
+    single-precision rounding of the value (a relative ``6e-8``). For integers and
+    halves that is a threshold such as ``100.000003`` for ``100``; anything further
+    away is a different number.
+    """
+    finite = np.isfinite(values)
+    with np.errstate(over="ignore", invalid="ignore"):
+        same = values.astype(np.float32).astype(np.float64) == values
+    return np.asarray((same | ~finite).all(axis=0) & finite.any(axis=0))
 
 
 def _censoring_code(text: str) -> int | None:
@@ -268,6 +344,24 @@ class CorrelationData:
         the most general way of specifying arbitrary per-point, per-variable censoring.
     names : sequence of str, optional
         Variable names, used for labelling. Defaults to ``x0, x1, ...``.
+    detection_limit : array_like, optional
+        For each entry, the value below which a measurement would have been reported
+        as an upper limit (at that value) instead of as a measurement. Same shape rules
+        as ``sigma``: a scalar, one value per variable, or an ``(n_points, n_dim)``
+        array; ``NaN`` means unknown. See the Notes.
+    saturation_limit : array_like, optional
+        The counterpart for lower limits: the value above which a measurement would
+        have been reported as a lower limit (at that value). Same rules.
+    limits_apply_to_true_value : bool or sequence of bool, optional
+        State that the limits given without a measurement uncertainty are limits on
+        the true values, not on noisy measurements: one flag per variable, or one
+        for all variables. This is how the model reads such limits in any case; the
+        statement says that it is meant, so no warning is raised for these variables
+        and their posterior predictive checks are not flagged. With several
+        variables, give one flag each, so that ``True`` is said only of the
+        variables it holds for. Default ``False``. The attribute of this name can
+        also be set on data that were made without the argument
+        (:meth:`from_xy`). See the Notes.
 
     Attributes
     ----------
@@ -275,6 +369,93 @@ class CorrelationData:
         Canonical arrays described in the module docstring.
     censoring : ndarray of int, shape (n_points, n_dim)
         ``0`` observed, ``-1`` upper limit, ``1`` lower limit, ``2`` interval.
+    detection_limit, saturation_limit : ndarray of shape (n_points, n_dim)
+        The thresholds after the rules in the Notes were applied; ``NaN`` where
+        unknown.
+    limits_apply_to_true_value : ndarray of bool, shape (n_dim,)
+        Per variable, whether limits without an uncertainty were declared to be
+        limits on the true values.
+
+    Notes
+    -----
+    ``detection_limit`` and ``saturation_limit`` do not change the model or the fit:
+    ``values``, the uncertainties, the bounds and the flags are the same with and
+    without them, and with a known limit for every censored entry the likelihood of
+    censored data is the one the model already uses (the density of a measurement, and
+    the probability of lying beyond its limit for a censored entry). They say how the
+    data were taken, which is what a simulation of replicated data sets needs to know
+    in order to censor entries that happen to be measurements in the input; see
+    :meth:`pybaycor.BayesianCorrelation.sample_posterior_predictive`.
+
+    The thresholds are completed and checked as follows:
+
+    * an upper limit is its own detection limit and a lower limit its own saturation
+      limit, whatever was given for them. If a finite threshold was given for such an
+      entry and differs from its limit, a ``UserWarning`` says so and the entry's own
+      limit is used; pass ``NaN`` for the censored entries to say nothing about them;
+    * a measured value below its detection limit, or above its saturation limit,
+      contradicts the threshold and raises a ``ValueError``. A value that equals its
+      threshold up to rounding is accepted, so that a threshold computed as, say,
+      ``3 * sigma`` does not reject a value typed as the same number. ``values`` keeps
+      the number that was given, which is what the model is fitted to; a posterior
+      predictive check records the entry at its threshold, so that it is tied with
+      the replicates that are censored there instead of lying a rounding error
+      beyond them;
+    * where both thresholds of an entry are known, the detection limit must be below
+      the saturation limit (``ValueError`` otherwise);
+    * the thresholds of interval-censored entries are not used and are set to ``NaN``.
+
+    "Up to rounding" means, here and for the limit of a censored entry: the two
+    numbers differ by at most a relative ``1e-9``, or neither is further from 0 than
+    a few units of rounding at the typical magnitude of the variable (``2e-15`` times
+    the median of the absolute measured values, in double precision). The second
+    allowance is what applies at and next to 0, where a relative one is void: a
+    logarithm computed as ``9.6e-17`` equals a limit of 0 in a variable whose values
+    are of order one. In a variable whose values are all tiny, or mostly 0, give the
+    value and its threshold as the same number. Both allowances are those of single
+    precision (a relative ``1e-6``, and ``1e-6`` times the typical magnitude) for a
+    variable whose data, limits or thresholds were given as a ``float32`` array or
+    column (``float16`` counts as ``float32``). A threshold given as a single
+    ``float32`` number applies to every variable, and so does its precision.
+    Single-precision data that were converted to double precision on the
+    way (``np.column_stack`` with another array, the ``x=`` and ``y=`` of
+    :class:`~pybaycor.BayesianCorrelation`) are recognised by their values, which
+    are all exactly ``float32`` numbers: a value of such a variable also equals a
+    threshold if the two are the same number in single precision, so ``0.7`` read
+    from a ``float32`` file equals a threshold typed as ``0.7``. The precision is
+    that of the variable: single-precision numbers in one variable do not widen the
+    allowance of another. A large number in a variable, such as a placeholder for
+    "no limit", does not widen it either.
+
+    A known limitation: the threshold at which an entry is censored and the limit that
+    is then quoted for it are taken to be the same number. A survey that detects above
+    5 sigma and quotes 3 sigma upper limits for the rest cannot be expressed. Its
+    upper limits (at 3 sigma) are used as their own detection limits, with the warning
+    above if 5 sigma is given for them, while its measured entries use what is given
+    (`issue #44 <https://github.com/pscicluna/pybaycor/issues/44>`_).
+
+    A limit given without a measurement uncertainty is applied to the true value of
+    its entry, in the model and in replicated data sets alike: the true value is taken
+    to lie beyond the limit. Where the limit was set on a noisy measurement, that is
+    not what happened: the measurement fell beyond the limit, and the true value may
+    lie on either side of it. For such data, give each censored entry the uncertainty
+    that applied to its measurement. Because the two cases cannot be told apart from
+    the data, a variable in which some entries have an uncertainty and some censored
+    entries (upper limits, lower limits or intervals) have none raises a
+    ``UserWarning``, is reported by :attr:`limits_without_uncertainty`, and has
+    :attr:`thresholds_known` ``False``, so that its posterior predictive checks are
+    flagged. If the limits are indeed limits on the true values (a physical bound,
+    or a limit whose own error is negligible), say so with
+    ``limits_apply_to_true_value=True``: nothing changes in the model, there is no
+    warning, and the checks of the variable are treated like those of any other
+    (`issue #42 <https://github.com/pscicluna/pybaycor/issues/42>`_).
+
+    A threshold is a fixed number that belongs to its entry, like the entry's
+    uncertainty, and is taken to be independent of the entry's true value. A replicated
+    data set draws a new true value for the entry and compares the new measurement
+    with the same threshold. A threshold that depends on the value itself (a limit set
+    by a signal-to-noise ratio whose noise grows with the signal, for example) is not
+    described by this.
 
     Examples
     --------
@@ -293,6 +474,9 @@ class CorrelationData:
     lower: NDArray[np.float64] = field(repr=False)
     upper: NDArray[np.float64] = field(repr=False)
     censoring: NDArray[np.int_] = field(repr=False)
+    detection_limit: NDArray[np.float64] = field(repr=False)
+    saturation_limit: NDArray[np.float64] = field(repr=False)
+    limits_apply_to_true_value: NDArray[np.bool_] = field(repr=False)
     names: list[str] = field(default_factory=list)
 
     # ------------------------------------------------------------------ construction
@@ -307,7 +491,14 @@ class CorrelationData:
         *,
         sigma_lower: ArrayLike | None = None,
         sigma_upper: ArrayLike | None = None,
+        detection_limit: ArrayLike | None = None,
+        saturation_limit: ArrayLike | None = None,
+        limits_apply_to_true_value: bool | ArrayLike = False,
     ) -> None:
+        # The inputs as they were given, for the precision of each variable: a value
+        # or a limit given in single precision equals a threshold given as a Python
+        # float only to seven digits.
+        as_given = (data, lower, upper, detection_limit, saturation_limit)
         values = np.asarray(data, dtype=float)
         if values.ndim == 1:
             raise ValueError(
@@ -431,6 +622,42 @@ class CorrelationData:
             self.names = [str(v) for v in names]
             if len(self.names) != d:
                 raise ValueError(f"names has {len(self.names)} entries but data has {d} variables")
+        self.detection_limit, self.saturation_limit, self._at_threshold = self._thresholds(
+            detection_limit, saturation_limit, _coarse_eps(d, *as_given)
+        )
+        stated = np.asarray(limits_apply_to_true_value)
+        if stated.dtype != bool or stated.ndim > 1 or (stated.ndim == 1 and stated.size != d):
+            raise ValueError(
+                "limits_apply_to_true_value must be True or False, or one such flag per "
+                f"variable ({d}); got {limits_apply_to_true_value!r}"
+            )
+        self.limits_apply_to_true_value = np.broadcast_to(stated, (d,)).copy()
+        bare = self.limits_without_uncertainty
+        if bare.any():
+            listed = ", ".join(
+                f"{name} ({int((self.is_censored & ~self.is_uncertain)[:, j].sum())})"
+                for j, name in enumerate(self.names)
+                if bare[j]
+            )
+            warnings.warn(
+                f"Limits without a measurement uncertainty in variable(s) {listed}, whose "
+                "other entries have one. The limit of such an entry is applied to its "
+                "true value rather than to its measurement: the true value is taken to "
+                "lie beyond the limit, whereas a limit set on a noisy measurement leaves "
+                "room for true values on either side of it. If the limits were set on "
+                "measurements, give those entries the uncertainty that applied to them. "
+                "If they are limits on the true values, say so for these variables "
+                "with limits_apply_to_true_value: one flag per variable, or True for "
+                "all of them if it holds for all. It is an argument of CorrelationData "
+                "and BayesianCorrelation; data made in another way, such as "
+                "CorrelationData.from_xy(), take it as the attribute of that name, set "
+                "before they are passed on. It leaves the model as it is and removes "
+                "this warning. Until then the posterior predictive checks of these "
+                "variables are flagged "
+                "(https://github.com/pscicluna/pybaycor/issues/42)",
+                UserWarning,
+                skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
+            )
         present = ~missing
         for j, name in enumerate(self.names):
             if not present[:, j].any():
@@ -457,6 +684,165 @@ class CorrelationData:
                 UserWarning,
                 skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
             )
+
+    def _thresholds(
+        self,
+        detection_limit: ArrayLike | None,
+        saturation_limit: ArrayLike | None,
+        eps: NDArray[np.float64] | None = None,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.int8]]:
+        """Complete and check the thresholds; see the Notes of the class.
+
+        ``eps`` is, per variable, the machine epsilon of the coarsest type in which
+        its numbers were given (:func:`_coarse_eps`; double precision if ``None``).
+        Returns the two thresholds and, per entry, whether it is a measurement that
+        equals a threshold up to rounding: -1 for its detection limit, 1 for its
+        saturation limit and 0 otherwise.
+        """
+        shape = self.values.shape
+        eps = np.full(shape[1], float(np.finfo(np.float64).eps)) if eps is None else eps
+        # A variable whose values are all single-precision numbers, whatever the type
+        # of the array: its numbers are also equal to a threshold if the two are the
+        # same number in single precision.
+        single = _single_precision(self.values)
+        # Two numbers are equal up to rounding if they differ by a relative rtol, or
+        # if both are 0 up to rounding: no larger than a few units of rounding at the
+        # typical magnitude of the measured values of the variable (the median of
+        # their absolute values). The second allowance is the one that applies at
+        # and next to 0, where a relative one is void. The typical magnitude is not
+        # the largest: one large number in a variable (an outlier, a placeholder for
+        # "no limit") would otherwise make values equal that are plainly different.
+        # The thresholds do not count towards it for the same reason.
+        rtol = np.maximum(_THRESHOLD_RTOL, 8 * eps)
+        measured_values = np.where(self.is_observed, np.abs(self.values), np.nan)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # a variable without any
+            typical = np.nanmedian(measured_values, axis=0)
+        zero = 8 * eps * np.where(np.isfinite(typical), typical, 0.0)
+        parsed = {
+            name: np.full(shape, np.nan) if threshold is None else _as_2d(name, threshold, shape)
+            for name, threshold in (
+                ("detection_limit", detection_limit),
+                ("saturation_limit", saturation_limit),
+            )
+        }
+
+        def close(a: NDArray[np.float64], b: NDArray[np.float64]) -> NDArray[np.bool_]:
+            with np.errstate(invalid="ignore"):
+                relative = np.abs(a - b) <= rtol * np.maximum(np.abs(a), np.abs(b))
+                both_zero = (np.abs(a) <= zero) & (np.abs(b) <= zero)
+            with np.errstate(over="ignore", invalid="ignore"):
+                same_single = single & (a.astype(np.float32) == b.astype(np.float32))
+            return np.asarray(relative | both_zero | same_single)
+
+        given = {
+            "detection_limit": (self.censoring == UPPER_LIMIT, self.upper),
+            "saturation_limit": (self.censoring == LOWER_LIMIT, self.lower),
+        }
+        out = {}
+        for name, (own, limit) in given.items():
+            arr = parsed[name]
+            if np.isinf(arr).any():
+                raise ValueError(f"{name} must be finite; use NaN where it is unknown")
+            differs = own & np.isfinite(arr) & ~close(arr, limit)
+            if differs.any():
+                kind = "upper" if name == "detection_limit" else "lower"
+                idx = tuple(int(i) for i in np.argwhere(differs)[0])
+                warnings.warn(
+                    f"{name} differs from the limit of {int(differs.sum())} {kind} "
+                    f"limit(s) (first at {idx}: {arr[idx]:g} against a limit of "
+                    f"{limit[idx]:g}); a censored entry is censored at its own limit, which "
+                    f"is used instead. Pass NaN in {name} for the censored entries to "
+                    "avoid this warning",
+                    UserWarning,
+                    skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
+                )
+            arr = np.where(own, limit, arr)
+            arr[self.censoring == INTERVAL] = np.nan
+            out[name] = arr
+        detection, saturation = out["detection_limit"], out["saturation_limit"]
+        conflict = detection >= saturation
+        if conflict.any():
+            idx = tuple(int(i) for i in np.argwhere(conflict)[0])
+            count = int(conflict.sum())
+            where = f"entry {idx}" + (f" and {count - 1} more" if count > 1 else "")
+            low, high = detection[idx], saturation[idx]
+            if self.censoring[idx] == LOWER_LIMIT:
+                raise ValueError(
+                    f"detection_limit ({low:g}) is not below the lower limit of {where} "
+                    f"({high:g}): a lower limit is its own saturation limit, and the "
+                    "detection limit of an entry must be below its saturation limit. Pass "
+                    "NaN in detection_limit for such entries, or correct it"
+                )
+            if self.censoring[idx] == UPPER_LIMIT:
+                raise ValueError(
+                    f"saturation_limit ({high:g}) is not above the upper limit of {where} "
+                    f"({low:g}): an upper limit is its own detection limit, and the "
+                    "saturation limit of an entry must be above its detection limit. Pass "
+                    "NaN in saturation_limit for such entries, or correct it"
+                )
+            raise ValueError(
+                f"detection_limit must be below saturation_limit; at {where} they are "
+                f"{low:g} and {high:g}"
+            )
+        measured = self.is_observed
+        at_threshold = np.zeros(shape, dtype=np.int8)
+        for name, beyond, word, code in (
+            ("detection_limit", measured & (self.values < detection), "below", -1),
+            ("saturation_limit", measured & (self.values > saturation), "above", 1),
+        ):
+            # A value at its threshold is a measurement, and so is one that lies
+            # beyond it by no more than rounding, since a threshold computed as
+            # k * sigma need not be the float that was typed for the value
+            # (3 * 0.1 > 0.3).
+            equal = measured & close(self.values, out[name])
+            beyond &= ~equal
+            if beyond.any():
+                idx = tuple(int(i) for i in np.argwhere(beyond)[0])
+                # repr, so that a near miss shows the digits in which the two differ.
+                raise ValueError(
+                    f"{int(beyond.sum())} measured value(s) lie {word} their {name} (first "
+                    f"at {idx}: {float(self.values[idx])!r} against "
+                    f"{float(out[name][idx])!r}); such a measurement would have been "
+                    f"reported as a limit, so mark the entry as censored or correct its "
+                    f"{name}. A value is taken to lie at its threshold if the two differ "
+                    f"by no more than a relative {float(rtol[idx[1]]):g}, or if neither is "
+                    f"further from 0 than {float(zero[idx[1]]):.3g} (rounding at the "
+                    f"typical magnitude of the measured values of {self.names[idx[1]]}, "
+                    "the only allowance for a threshold at or next to 0)"
+                    + (
+                        ", or if they are the same number in single precision (the values "
+                        f"of {self.names[idx[1]]} are all single-precision numbers)"
+                        if single[idx[1]]
+                        else ""
+                    )
+                    + "; give the two as the same number if they are meant to be equal"
+                )
+            # Accepted as a measurement at its threshold. The value is left as it was
+            # given, for the model; a predictive check records the entry at the
+            # threshold (recorded_values), where it is tied with the replicates that
+            # are censored at the threshold instead of lying a rounding error beyond
+            # them.
+            at_threshold[equal] = code
+        return detection, saturation, at_threshold
+
+    def __getattr__(self, name: str) -> Any:
+        # Reached only when the normal lookup fails. An object made by pybaycor < 0.4
+        # (unpickled, for example) has no thresholds: treat them as unknown, which for
+        # the censored entries means their own limits.
+        if "values" in self.__dict__:
+            if name in ("detection_limit", "saturation_limit"):
+                detection, saturation, _ = self._thresholds(None, None)
+                self.__dict__.setdefault("detection_limit", detection)
+                self.__dict__.setdefault("saturation_limit", saturation)
+                return self.__dict__[name]
+            if name == "_at_threshold":
+                # Also for an object made before the values were left as given, whose
+                # values at a threshold hold the threshold itself.
+                return self._thresholds(self.detection_limit, self.saturation_limit)[2]
+            if name == "limits_apply_to_true_value":
+                return np.zeros(self.values.shape[1], dtype=bool)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     # ------------------------------------------------------------------ properties
     @property
@@ -573,6 +959,89 @@ class CorrelationData:
         """Whether any entry is censored."""
         return bool(self.is_censored.any())
 
+    @property
+    def limits_without_uncertainty(self) -> NDArray[np.bool_]:
+        """Per variable: limits lack an uncertainty that other entries have, unexplained.
+
+        ``True`` for a variable with at least one entry that has a measurement
+        uncertainty, measured or censored, and at least one censored entry (upper
+        limit, lower limit or interval) that has none, unless
+        ``limits_apply_to_true_value`` was set for the variable. So a variable whose
+        entries are all censored counts if only some of its limits come with an
+        uncertainty. The limit of a censored entry without an uncertainty is applied
+        to its true value; if the entry was censored on a noisy measurement, give it
+        that uncertainty, and if the limit is one on the true value, state it with
+        ``limits_apply_to_true_value``; see the Notes of the class.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from pybaycor import CorrelationData
+        >>> x = np.array([[1.0, 2.0], [2.0, 3.5], [0.5, 1.0], [1.5, 1.0]])
+        >>> censoring = [[0, 0], [0, 0], [0, "upper"], [0, "upper"]]
+        >>> sigma = np.array([[0.1, 0.2], [0.1, 0.2], [0.1, 0.2], [0.1, 0.2]])
+        >>> CorrelationData(x, sigma=sigma, censoring=censoring).limits_without_uncertainty
+        array([False, False])
+        >>> sigma[2:, 1] = 0.0  # the two limits come without an uncertainty
+        >>> import warnings
+        >>> with warnings.catch_warnings():
+        ...     warnings.simplefilter("ignore")
+        ...     cd = CorrelationData(x, sigma=sigma, censoring=censoring)
+        >>> cd.limits_without_uncertainty
+        array([False,  True])
+
+        Stated to be limits on the true values, they are not reported:
+
+        >>> cd = CorrelationData(
+        ...     x, sigma=sigma, censoring=censoring, limits_apply_to_true_value=True
+        ... )
+        >>> cd.limits_without_uncertainty
+        array([False, False])
+        """
+        uncertain = self.is_uncertain
+        any_uncertain = (~self.is_missing & uncertain).any(axis=0)
+        censored_exact = (self.is_censored & ~uncertain).any(axis=0)
+        return any_uncertain & censored_exact & ~self.limits_apply_to_true_value
+
+    @property
+    def thresholds_known(self) -> NDArray[np.bool_]:
+        """Per variable: whether a replicated data set can reproduce its censoring.
+
+        ``True`` for a variable without censored entries. For a variable with upper
+        limits, every measured entry needs a known ``detection_limit``; with lower
+        limits, a known ``saturation_limit``. A variable with interval-censored
+        entries is ``False``: nothing says when a measurement becomes an interval.
+        So is a variable with :attr:`limits_without_uncertainty`: its limits are
+        applied to the true values, and nothing says that this is how its entries
+        were censored (``limits_apply_to_true_value`` does).
+        Where this is ``True``, the censored entries of a replicated data set are
+        drawn from the model like everything else, and the distribution of the
+        variable in the input can be compared with its distribution in replicated
+        data sets.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from pybaycor import CorrelationData
+        >>> x = np.array([[1.0, 2.0], [2.0, 3.5], [0.5, 1.0], [1.5, 1.0]])
+        >>> censoring = [[0, 0], [0, 0], [0, "upper"], [0, "upper"]]
+        >>> CorrelationData(x, censoring=censoring).thresholds_known
+        array([ True, False])
+        >>> cd = CorrelationData(x, censoring=censoring, detection_limit=[np.nan, 1.0])
+        >>> cd.thresholds_known
+        array([ True,  True])
+        """
+        measured = self.is_observed
+        no_detection = measured & ~np.isfinite(self.detection_limit)
+        no_saturation = measured & ~np.isfinite(self.saturation_limit)
+        unknown = (
+            (self.is_upper_limit.any(axis=0) & no_detection.any(axis=0))
+            | (self.is_lower_limit.any(axis=0) & no_saturation.any(axis=0))
+            | self.is_interval.any(axis=0)
+            | self.limits_without_uncertainty
+        )
+        return ~unknown
+
     # ------------------------------------------------------------------ helpers
     def describe(self) -> str:
         """Return a short human-readable description of the data set.
@@ -585,10 +1054,17 @@ class CorrelationData:
         >>> cd = CorrelationData(x, sigma=[0.1, 0.0], censoring=[[0, 0], [0, 0], ["upper", 0]])
         >>> print(cd.describe())
         CorrelationData: 3 points x 2 variables
-          x0: 3 uncertain, 1 upper limits
+          x0: 3 uncertain, 1 upper limits, censoring not reproducible in replicated data
           x1: 0 uncertain
+
+        The last remark is :attr:`thresholds_known`: here the measured entries of
+        ``x0`` have no ``detection_limit``. Limits that lack the uncertainty of the
+        other entries are counted as well: as "limits without uncertainty" where
+        :attr:`limits_without_uncertainty` reports them, and as "limits on the true
+        value" where ``limits_apply_to_true_value`` was set.
         """
         lines = [f"CorrelationData: {self.n_points} points x {self.n_dim} variables"]
+        bare, reproducible = self.limits_without_uncertainty, self.thresholds_known
         for j, name in enumerate(self.names):
             unc = int(self.is_uncertain[:, j].sum())
             asym = int(self.is_asymmetric[:, j].sum())
@@ -607,6 +1083,33 @@ class CorrelationData:
                 bits.append(f"{lo} lower limits")
             if iv:
                 bits.append(f"{iv} interval-censored")
+            measured = self.is_observed[:, j]
+            for label, threshold in (
+                ("detection", self.detection_limit),
+                ("saturation", self.saturation_limit),
+            ):
+                known = int((measured & np.isfinite(threshold[:, j])).sum())
+                if known:
+                    bits.append(
+                        f"{label} limit known for {known} of {int(measured.sum())} measured"
+                    )
+            exact_limits = int((self.is_censored & ~self.is_uncertain)[:, j].sum())
+            if bare[j]:
+                bits.append(f"{exact_limits} limits without uncertainty")
+            elif (
+                self.limits_apply_to_true_value[j]
+                and exact_limits
+                and (~self.is_missing & self.is_uncertain)[:, j].any()
+            ):
+                bits.append(f"{exact_limits} limits on the true value")
+            if self.is_censored[:, j].any():
+                # What the thresholds amount to, so that the counts above are not read
+                # as "the censoring can be reproduced" where thresholds_known is False.
+                bits.append(
+                    "censoring reproducible in replicated data"
+                    if reproducible[j]
+                    else "censoring not reproducible in replicated data"
+                )
             lines.append(f"  {name}: " + ", ".join(bits))
         return "\n".join(lines)
 
@@ -620,6 +1123,10 @@ class CorrelationData:
         new.upper = transform.forward(self.upper)
         new.censoring = self.censoring.copy()
         new.names = list(self.names)
+        new.detection_limit = transform.forward(self.detection_limit)
+        new.saturation_limit = transform.forward(self.saturation_limit)
+        new._at_threshold = self._at_threshold.copy()
+        new.limits_apply_to_true_value = self.limits_apply_to_true_value.copy()
         return new
 
     @classmethod
