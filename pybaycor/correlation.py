@@ -29,7 +29,15 @@ from ._simulate import (
 from .data import CorrelationData, Standardisation
 from .inference import Method, NutsSampler, fit_model
 from .model import ModelInfo, build_model, set_model_values
-from .stats import bayes_factor, correlation_samples, correlation_summary
+from .stats import (
+    BayesFactorDetails,
+    _effective_draws,
+    _posterior,
+    bayes_factor,
+    correlation_samples,
+    correlation_summary,
+    prob_outside_rope,
+)
 
 __all__ = [
     "BayesianCorrelation",
@@ -737,7 +745,16 @@ class BayesianCorrelation:
 
         See :func:`pybaycor.stats.correlation_summary`; includes the posterior
         probability of a positive correlation and the Savage-Dickey Bayes factor
-        against zero correlation.
+        against zero correlation. ``rope=0.1`` adds the posterior probability that
+        the correlation is larger in size than 0.1, and ``bf_method="kde"`` selects
+        the density estimator of pybaycor 0.3 for the Bayes factor. The column
+        ``bf10`` is an estimate of the Bayes factor, and ``nan`` where the draws do not
+        reach the null value. In those rows ``bf10_lower`` is a lower bound instead:
+        the draws show that the Bayes factor is at least that large, not how large it
+        is. ``log10_bf10_extrapolated`` is a point value for ranking pairs, as a
+        base-10 logarithm: of ``bf10`` where that is an estimate, and of an
+        order-of-magnitude extrapolation that overstates the evidence elsewhere.
+        Quote ``bf10``, or ``bf10_lower`` as "at least".
         """
         idata = self._require_fit()
         kwargs.setdefault("eta", float(self.info.priors["eta"]))
@@ -748,14 +765,55 @@ class BayesianCorrelation:
         """Posterior samples of the correlation between variables ``i`` and ``j``."""
         return correlation_samples(self._require_fit(), i, j)
 
-    def bayes_factor(self, i: int = 0, j: int = 1, ref_val: float = 0.0) -> float:
-        """Savage-Dickey Bayes factor ``BF10`` for ``corr[i, j] != ref_val``."""
+    def bayes_factor(
+        self,
+        i: int = 0,
+        j: int = 1,
+        ref_val: float = 0.0,
+        *,
+        method: str = "fisher",
+        details: bool = False,
+    ) -> float | BayesFactorDetails:
+        """Savage-Dickey Bayes factor ``BF10`` for ``corr[i, j] != ref_val``.
+
+        ``method`` selects the estimator of the posterior density, see
+        :func:`pybaycor.stats.bayes_factor`. With the default, ``"fisher"``, too few
+        draws lie around ``ref_val`` to estimate the posterior density there for every
+        clearly detected correlation. The draws then support only a **lower bound**
+        on the Bayes factor, and that bound is the value returned, with a
+        :class:`~pybaycor.BayesFactorWarning` that says so: the Bayes factor is at
+        least that large (at a confidence level of 97.5%), so a threshold that the
+        value passes is passed, but the value depends on the number of draws and does
+        not rank correlations. Only such "greater than" decisions are safe: with few
+        effective draws the bound can be below 1, so a small value returned with the
+        warning is not evidence for the null. ``details=True`` returns a
+        :class:`~pybaycor.stats.BayesFactorDetails` with the estimate (``bf10``), the
+        lower bound (``bf10_lower``; one of the two is ``nan``) and the logarithm of an
+        extrapolated point value, an order of magnitude at best. The number of draws
+        is the effective sample size of the coefficient, as in
+        :meth:`correlation_summary`.
+        """
+        idata = self._require_fit()
         return bayes_factor(
-            self.correlation(i, j),
+            correlation_samples(idata, i, j),
             eta=float(self.info.priors["eta"]),
             n_dim=self.ndim,
             ref_val=ref_val,
+            method=method,
+            ess=_effective_draws(_posterior(idata), i, j) if method == "fisher" else None,
+            details=details,
         )
+
+    def prob_outside_rope(
+        self, i: int = 0, j: int = 1, *, rope: float, ref_val: float = 0.0
+    ) -> float:
+        """Posterior probability ``P(|corr[i, j] - ref_val| > rope)``.
+
+        The probability that the correlation is larger in size than ``rope``, the
+        smallest correlation that matters in the application; see
+        :func:`pybaycor.stats.prob_outside_rope`.
+        """
+        return prob_outside_rope(self.correlation(i, j), rope, ref_val=ref_val)
 
     def inferred_values(self) -> tuple[np.ndarray, np.ndarray]:
         """Posterior mean and standard deviation of the true values (latent models).

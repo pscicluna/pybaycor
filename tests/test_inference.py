@@ -19,7 +19,7 @@ from conftest import (
     make_gaussian_data,
     make_gaussian_data_3d,
 )
-from pybaycor import BayesianCorrelation
+from pybaycor import BayesFactorWarning, BayesianCorrelation
 
 slow = pytest.mark.slow
 
@@ -58,7 +58,12 @@ def test_smoke_nuts_fit(smoke_fit):
     assert 0 < sd < 0.3
     assert lo < mean < hi
     assert smoke_fit.correlation().shape == (100,)
-    assert smoke_fit.bayes_factor() > 1
+    # 100 draws do not reach zero: no estimate, and a lower bound that is a weak one.
+    bf = smoke_fit.bayes_factor(details=True)
+    assert np.isnan(bf.bf10) and 0.1 < bf.bf10_lower < 100
+    with pytest.warns(BayesFactorWarning, match="lower bound"):
+        assert smoke_fit.bayes_factor() == bf.bf10_lower
+    assert smoke_fit.bayes_factor(method="kde") > 1
     summary = smoke_fit.summarise(printout=False)
     assert "chol_corr[a, b]" in summary.index
     assert np.isfinite(summary["mean"]).all()
@@ -103,7 +108,10 @@ def test_exact_recovery(exact_fit):
     assert 0.02 < sd < 0.15
     df = exact_fit.correlation_summary()
     assert df.loc["a~b", "prob_positive"] == 1.0
-    assert df.loc["a~b", "bf10"] > 10
+    # No draw is near zero: there is no estimate of the Bayes factor, only a lower
+    # bound, limited by the number of draws.
+    assert np.isnan(df.loc["a~b", "bf10"])
+    assert 2 < df.loc["a~b", "bf10_lower"] < 300
     # mu and chol_stds come back in data units.
     post = exact_fit.trace["posterior"]
     mu = post["mu"].mean(("chain", "draw")).values
@@ -575,3 +583,222 @@ def test_pathfinder_missing_entry():
     assert est_sd[row, 1] < 0.85 * np.std(complete[:, 1], ddof=1)
     observed = np.isfinite(data)
     np.testing.assert_allclose(est[observed], data[observed], rtol=1e-10)
+
+
+# ------------------------------------------------------- significance measures
+@slow
+def test_significance_measures_on_a_strong_correlation(exact_fit):
+    # rho = 0.7 with 60 points: zero is more than six standard deviations into the tail
+    # of the posterior, where no draws fall.
+    s = exact_fit.correlation()
+    assert np.abs(s).min() > 0.1
+    # The draws show that the Bayes factor is at least a few tens: a lower bound, which
+    # the true value (about 1e7 for this posterior) exceeds by orders of magnitude.
+    res = exact_fit.bayes_factor(details=True)
+    assert np.isnan(res.bf10) and res.n_local < 1.0
+    fisher = res.bf10_lower
+    assert 2 < fisher < 300
+    # There is no estimate: the plain value is that bound, and a warning says so. It
+    # is attributed to this file, not to a line of pybaycor.
+    for kwargs in ({}, {"method": "fisher"}):
+        with pytest.warns(BayesFactorWarning, match="lower bound") as record:
+            assert exact_fit.bayes_factor(**kwargs) == fisher
+        assert record[0].filename == __file__
+    # The extrapolation is the order of magnitude, and errs upwards for real posteriors.
+    assert np.isfinite(res.log10_bf10_extrapolated) and res.log10_bf10_extrapolated > 4
+    old = exact_fit.bayes_factor(method="kde")
+    assert old > 1e4 or np.isinf(old)
+    assert np.isnan(exact_fit.bayes_factor(method="kde", details=True).bf10_lower)
+    assert exact_fit.prob_outside_rope(rope=0.3) > 0.98
+    assert exact_fit.prob_outside_rope(rope=0.3) == np.mean(np.abs(s) > 0.3)
+    assert exact_fit.prob_outside_rope(rope=0.3, ref_val=0.7) < 0.5
+    df = exact_fit.correlation_summary(rope=0.3)
+    assert df.loc["a~b", "prob_outside_rope"] == exact_fit.prob_outside_rope(rope=0.3)
+    assert np.isnan(df.loc["a~b", "bf10"])
+    assert df.loc["a~b", "bf10_lower"] == pytest.approx(fisher)
+    assert df.loc["a~b", "log10_bf10_extrapolated"] == pytest.approx(res.log10_bf10_extrapolated)
+    old_df = exact_fit.correlation_summary(bf_method="kde")
+    assert old_df.loc["a~b", "bf10"] == pytest.approx(old)
+    assert np.isnan(old_df.loc["a~b", "bf10_lower"])
+    assert old_df.loc["a~b", "log10_bf10_extrapolated"] == pytest.approx(np.log10(old))
+
+
+@slow
+def test_bayes_factor_estimators_agree_on_a_weak_correlation():
+    # rho = 0.25 with 40 points: zero is inside the bulk of the posterior, where the
+    # estimator of pybaycor 0.3 is reliable. The new default must agree with it.
+    data = make_gaussian_data(40, 0.25, seed=3)
+    bc = fit_nuts(BayesianCorrelation(data, names=["a", "b"]), seed=3, draws=1500, tune=600)
+    res, old = bc.bayes_factor(details=True), bc.bayes_factor(method="kde")
+    assert old > 0
+    if np.isnan(res.bf10):
+        # Zero ended up beyond the draws of this fit after all. Then only the bound can
+        # be compared: it must not claim more than the kernel estimate, within its noise.
+        assert res.bf10_lower < 2.0 * old
+    else:
+        assert res.bf10 == pytest.approx(old, rel=0.25)
+        assert np.isnan(res.bf10_lower)
+        assert res.log10_bf10_extrapolated == pytest.approx(np.log10(res.bf10))
+
+
+# The Bayes factor divides by the prior density of one coefficient, taken to be
+# (r + 1) / 2 ~ Beta(a, a) with a = eta - 1 + n_dim / 2. Three tests tie that to the
+# prior that build_model declares, pm.LKJCholeskyCov(eta) with half-Cauchy scales:
+#   1. PyMC's log-density is the LKJ(eta) density, to rounding error (below, not slow);
+#   2. weighted by PyMC's log-density, without any sampler, each coefficient has the
+#      second moment of Beta(a, a);
+#   3. so do the draws of NUTS.
+# That LKJ(eta) itself has Beta(a, a) marginals is checked in test_stats.py, from the
+# definition of the density. E[r^2] = 1 / (2a + 1) is what tells a from its neighbours:
+# every tolerance is four standard errors of the estimate, and at most half the gap
+# to a +- 1/2.
+def _lkj_moments(n_dim, eta):
+    a = eta - 1.0 + n_dim / 2.0
+    second = 1.0 / (2.0 * a + 1.0)
+    gap = min(1.0 / (2.0 * a) - second, second - 1.0 / (2.0 * a + 2.0))
+    return second, gap
+
+
+def _lkj_cholesky_logp(n_dim, eta):
+    """Log-density of the packed Cholesky factor of the covariance, as build_model has it."""
+    import pymc as pm
+    import pytensor
+    import pytensor.tensor as pt
+
+    from pybaycor.model import DEFAULT_PRIORS
+
+    sd_dist = pm.HalfCauchy.dist(beta=DEFAULT_PRIORS["sigma"], shape=(n_dim,))
+    packed = pm.LKJCholeskyCov.dist(eta=eta, n=n_dim, sd_dist=sd_dist, compute_corr=False)
+    value = pt.vector("value")
+    return pytensor.function([value], pm.logp(packed, value))
+
+
+def _random_cholesky_factors(rng, n_dim, size):
+    """Cholesky factors of correlation matrices, each row uniform on its half-sphere."""
+    chol = np.zeros((size, n_dim, n_dim))
+    for i in range(n_dim):
+        row = rng.normal(size=(size, i + 1))
+        row /= np.linalg.norm(row, axis=1, keepdims=True)
+        row[:, -1] = np.abs(row[:, -1])
+        chol[:, i, : i + 1] = row
+    return chol
+
+
+@pytest.mark.parametrize(
+    ("n_dim", "eta"), [(2, 1.0), (3, 2.0), (4, 1.0), (4, 2.0), (5, 1.0), (8, 2.0)]
+)
+def test_pymc_lkj_density_is_the_lkj_density(n_dim, eta):
+    # For a covariance with Cholesky factor diag(sd) L, where L L^T = R:
+    #   det(R)^(eta - 1) = prod_i l_ii^(2 eta - 2)                 the LKJ density of R,
+    #   prod_i l_ii^(n - 1 - i)                                     from R to the entries of L
+    #                                                               below its diagonal,
+    #   prod_i l_ii / sd_i^i                                        from those and sd to the
+    #                                                               entries of diag(sd) L,
+    # with i = 0 .. n - 1, times the half-Cauchy density of each scale. PyMC's value
+    # differs from the sum of these by a constant, to rounding error, at random points.
+    from scipy import stats as sps
+
+    from pybaycor.model import DEFAULT_PRIORS
+
+    logp = _lkj_cholesky_logp(n_dim, eta)
+    rng = np.random.default_rng(5)
+    size = 300
+    chol = _random_cholesky_factors(rng, n_dim, size)
+    sd = np.exp(rng.normal(0.0, 0.5, size=(size, n_dim)))
+    log_diag = np.log(np.einsum("sii->si", chol))
+    idx = np.arange(n_dim)
+    expected = (
+        ((2.0 * eta - 2.0 + n_dim - 1.0 - idx) * log_diag).sum(axis=1)
+        + (log_diag - idx * np.log(sd)).sum(axis=1)
+        + sps.halfcauchy(scale=DEFAULT_PRIORS["sigma"]).logpdf(sd).sum(axis=1)
+    )
+    tril = np.tril_indices(n_dim)
+    got = np.array([float(logp((sd[k][:, None] * chol[k])[tril])) for k in range(size)])
+    assert np.all(np.isfinite(got))
+    assert np.ptp(got - expected) < 1e-8
+
+
+@slow
+@pytest.mark.parametrize(("n_dim", "eta"), [(2, 1.0), (3, 2.0), (4, 1.0)])
+def test_pymc_lkj_density_has_the_marginal_the_bayes_factor_uses(n_dim, eta):
+    # Importance sampling, so that no sampler and none of the algebra above is
+    # involved. Proposal: rows of L uniform on their half-spheres, whose density in the
+    # entries of L below the diagonal is proportional to prod_i 1 / l_ii, and scales
+    # from the central 96% of their half-Cauchy prior (PyMC recovers the scales from
+    # differences of sums of squares, which lose precision when they differ by many
+    # orders of magnitude). The weight is PyMC's density of diag(sd) L, times the
+    # Jacobian prod_i sd_i^i / l_ii, over the proposal density.
+    from scipy import stats as sps
+
+    from pybaycor.model import DEFAULT_PRIORS
+
+    logp = _lkj_cholesky_logp(n_dim, eta)
+    rng = np.random.default_rng(7)
+    size = 40000
+    chol = _random_cholesky_factors(rng, n_dim, size)
+    scales = sps.halfcauchy(scale=DEFAULT_PRIORS["sigma"])
+    sd = scales.ppf(rng.uniform(0.02, 0.98, size=(size, n_dim)))
+    tril = np.tril_indices(n_dim)
+    log_w = np.array([float(logp((sd[k][:, None] * chol[k])[tril])) for k in range(size)])
+    log_w += (np.arange(n_dim) * np.log(sd)).sum(axis=1) - scales.logpdf(sd).sum(axis=1)
+    assert np.all(np.isfinite(log_w))
+    weight = np.exp(log_w - log_w.max())
+    weight /= weight.sum()
+    corr = chol @ chol.transpose(0, 2, 1)
+    second, gap = _lkj_moments(n_dim, eta)
+    for i in range(n_dim):
+        for j in range(i + 1, n_dim):
+            r = corr[:, i, j]
+            moment = float(weight @ r**2)
+            se = float(np.sqrt(weight**2 @ (r**2 - moment) ** 2))
+            assert 4.0 * se < 0.5 * gap, (i, j, se)  # enough effective points
+            assert abs(moment - second) < 4.0 * se, (i, j, moment, second, se)
+            assert abs(float(weight @ r)) < 4.0 * float(np.sqrt(weight**2 @ r**2)), (i, j)
+
+
+@slow
+@pytest.mark.parametrize(("n_dim", "eta"), [(2, 1.0), (3, 2.0), (4, 1.0)])
+def test_lkj_prior_marginal_is_the_one_the_bayes_factor_uses(n_dim, eta):
+    # The same through the sampler, as a fit uses the prior. The scales are
+    # half-Normal here, not the half-Cauchy of build_model. The two tests above cover
+    # the half-Cauchy, and the prior of the correlations does not depend on that of
+    # the scales. NUTS does: with half-Cauchy scales and no data, a chain now and then
+    # sticks where the scales differ by orders of magnitude (in one of four seeds
+    # tried, one pair had an effective sample size of 39 of 12000 and R-hat 1.06),
+    # and E[r^2] is then off by 0.01 to 0.02, which is what failed an earlier version
+    # of this test. With half-Normal scales the effective sample size of r^2 was
+    # above 2000 for 12000 draws in every pair of four runs; this test takes 32000.
+    import arviz as az
+    import pymc as pm
+
+    with pm.Model():
+        pm.LKJCholeskyCov(
+            "chol",
+            n=n_dim,
+            eta=eta,
+            sd_dist=pm.HalfNormal.dist(sigma=1.0, shape=(n_dim,)),
+            compute_corr=True,
+        )
+        idata = pm.sample(
+            draws=8000,
+            tune=1000,
+            chains=4,
+            cores=1,
+            random_seed=17,
+            nuts_sampler="pymc",
+            progressbar=False,
+            compute_convergence_checks=False,
+            target_accept=0.95,
+        )
+    corr = idata["posterior"]["chol_corr"].to_numpy()  # chain, draw, n_dim, n_dim
+    second, gap = _lkj_moments(n_dim, eta)
+    for i in range(n_dim):
+        for j in range(i + 1, n_dim):
+            r = corr[:, :, i, j]
+            # Standard errors from the effective sample sizes, not from the draw count.
+            se_first = float(r.std() / np.sqrt(float(az.ess(r))))
+            se_second = float((r**2).std() / np.sqrt(float(az.ess(r**2))))
+            assert float(az.rhat(r)) < 1.01, (i, j)
+            assert 4.0 * se_second < 0.5 * gap, (i, j, se_second)  # the test has power
+            assert abs(np.mean(r**2) - second) < 4.0 * se_second, (i, j, np.mean(r**2), se_second)
+            assert abs(r.mean()) < 4.0 * se_first, (i, j, r.mean(), se_first)
