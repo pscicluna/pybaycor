@@ -25,10 +25,59 @@ All notable changes to pybaycor are documented here. The format follows
   posterior draw each replicated data set was simulated from, which with `draws=`
   cannot be read from its labels. It is not meant to be passed to the
   `arviz.plot_ppc_*` functions as it is, because they would pool the variables into
-  one distribution.
+  one distribution; `plot_ppc()` does the splitting.
+- `BayesianCorrelation.plot_ppc()` (and `pybaycor.plotting.plot_ppc`) draws posterior
+  predictive checks, one panel per variable: the distribution of each variable in the
+  replicated data sets and in the input (ArviZ `plot_ppc_dist`), or, with
+  `kind="pit"`, the probability integral transform
+  ([#10](https://github.com/pscicluna/pybaycor/issues/10)). The distribution panels
+  are not a valid check for variables with censored entries, because entries that
+  were measured in the input are replicated freely beyond the limits; `plot_ppc()`
+  warns in that case. The PIT check is not affected by this: pybaycor computes the
+  PIT values itself, as the rank of each observed value among its replicated values
+  with ties broken at random (`random_seed=`), so that a censored entry, which is
+  tied with the replicates that are censored again, gets a random position among
+  them. ArviZ draws the values (`plot_ecdf_pit`); its own `plot_ppc_pit` is not used,
+  because it smooths the PIT values in the tails and then rejects a correct model
+  when a few per cent of a variable's entries are censored. The PIT values are
+  exactly uniform only for replicated data sets that are exchangeable with the data;
+  those of a fitted posterior are not, so `calibration=` says how the p-value in
+  each panel is obtained, and the panel says which was used. `"none"` (the default)
+  shows ArviZ's p-value uncalibrated, as the median over tie-breaking draws; with a
+  fitted posterior it is too large and has no stated level. `"single_draw"`
+  simulates all replicated data sets from one draw of the posterior, with which the
+  data are exchangeable if the model is correct and its parameters come from the
+  prior (approximately so for priors that are weak next to the data), ranks the
+  test statistic of the input among those of the replicated data sets, and combines
+  9 posterior draws by 1.8 times the median of their p-values (`n / k` for the
+  `k`-th smallest of `n`): a p-value with a stated level under that condition,
+  without a further fit, with somewhat less power than `"none"` in the simulations
+  of the usage guide, which is why it is not the default. It warns for a fit by a
+  variational approximation, whose draws are not draws from the posterior, and
+  either calibration warns when it has too few reference data sets to reject at
+  0.05. `"refit"` ranks the statistic among those of data sets
+  replicated from the posterior and fitted anew (49 fits by default), which accounts
+  for the fit and is the only option with much power against mildly heavy tails. A
+  failed refit raises `pybaycor.PitRefitError`, which says how many refits were
+  completed and carries their statistics for `refit_reference=`, with a record
+  of the data, model, number of replicated data sets, methods and seed they were
+  computed for (`pybaycor.RefitReference`), so that they are refused in a call that
+  differs in any of these (the error can be pickled, for instance to be passed back
+  from a worker process); refits with
+  divergent transitions or an R-hat above 1.05 are reported in a warning. The usage
+  guide gives the measured level and power of each option, and the slow test suite
+  repeats the measurement. Each panel has a p-value of its own, without a correction
+  for the number of variables.
 
 ### Changed
 
+- The model page says that the reading of asymmetric uncertainties (0.3.2) is a
+  convention: the quoted value is the mode of the likelihood of the true value, and
+  `sigma_lower` and `sigma_upper` are its widths below and above the quoted value.
+  Uncertainties that describe the scatter of the measurement about the true value
+  should be passed swapped. It also notes that simulated data are consistent with the
+  fitted model but, like any additive-noise model, need not have the skewness of real
+  measurements with multiplicative errors. No result changes.
 - The simulation of synthetic data sets in `null_pvalue()` moved to an internal module
   that `sample_posterior_predictive()` shares. The results of `null_pvalue()` are
   the same as in 0.3.2, including for a given `random_seed`. The simulator now raises

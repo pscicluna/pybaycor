@@ -23,7 +23,13 @@ from numpy.typing import ArrayLike, NDArray
 
 from .data import CorrelationData
 
-__all__ = ["apply_pattern", "recorded_values", "simulate_data", "simulate_values"]
+__all__ = [
+    "apply_pattern",
+    "recorded_values",
+    "replicated_data",
+    "simulate_data",
+    "simulate_values",
+]
 
 
 def _cholesky(cov: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -299,6 +305,53 @@ def apply_pattern(
     if return_kind:
         return values, censored, np.where(censored, data.censoring, 0).astype(np.int8)
     return values, censored
+
+
+def replicated_data(data: CorrelationData, values: ArrayLike, kind: ArrayLike) -> CorrelationData:
+    """Return a replicated data set from :func:`apply_pattern` as a data set to fit.
+
+    ``values`` and ``kind`` are a replicated data set and the kind of censoring of its
+    entries, as :func:`apply_pattern` returns them with ``recensor=True``. An entry
+    that is censored in the replicated data set has the limits of that entry in
+    ``data``; an entry of ``data`` that is censored there but not in the replicated
+    data set is a measurement, with the quoted uncertainties of the entry. Missing
+    entries stay missing. Unlike :func:`simulate_data`, the result need not have the
+    censoring pattern of ``data``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from pybaycor import CorrelationData
+    >>> from pybaycor._simulate import apply_pattern, replicated_data
+    >>> cd = CorrelationData(
+    ...     [[0.0, 1.0], [2.0, 1.0], [3.0, 0.5]], censoring=[[0, -1], [0, -1], [0, 0]]
+    ... )
+    >>> sim = np.array([[0.1, 0.4], [2.1, 1.7], [2.9, 0.6]])
+    >>> rep = replicated_data(cd, *apply_pattern(cd, sim, return_kind=True)[::2])
+    >>> rep.censoring[:, 1]
+    array([-1,  0,  0])
+    >>> rep.values[:, 1]
+    array([1. , 1.7, 0.6])
+    """
+    values = np.asarray(values, dtype=float)
+    censored = np.asarray(kind) != 0
+    if values.shape != data.shape or censored.shape != data.shape:
+        raise ValueError(f"values and kind must have shape {data.shape}")
+    with warnings.catch_warnings():
+        for pattern in (
+            ".*weakly identified",
+            ".*every variable missing",
+            ".*outside its bounds",
+        ):
+            warnings.filterwarnings("ignore", message=pattern, category=UserWarning)
+        return CorrelationData(
+            np.where(censored, np.nan, values),
+            sigma_lower=data.sigma_lower,
+            sigma_upper=data.sigma_upper,
+            lower=np.where(censored & np.isfinite(data.lower), data.lower, np.nan),
+            upper=np.where(censored & np.isfinite(data.upper), data.upper, np.nan),
+            names=data.names,
+        )
 
 
 def simulate_data(

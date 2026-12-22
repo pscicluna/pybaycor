@@ -26,7 +26,10 @@ handles:
   but currently blocked by an upstream PyMC incompatibility), as well as variational
   inference, sequential Monte Carlo, Pathfinder and MAP;
 * posterior summaries per pair of variables, including the probability that a
-  correlation is positive and a Savage-Dickey Bayes factor against zero correlation.
+  correlation is positive and a Savage-Dickey Bayes factor against zero correlation;
+* posterior predictive checks: replicated data sets simulated through the same
+  measurement and censoring model as the input, and plots comparing them with the
+  data.
 
 The full documentation, including the API reference, is at
 <https://pybaycor.readthedocs.io/>.
