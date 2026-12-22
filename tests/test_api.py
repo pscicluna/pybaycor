@@ -656,6 +656,104 @@ def test_null_pvalue_simulates_asymmetric_noise_on_the_quoted_sides(monkeypatch)
     assert np.mean(noise) == pytest.approx(expected_mean, abs=0.05)
 
 
+@pytest.mark.parametrize("error_scale", [True, False])
+def test_null_pvalue_simulates_with_the_error_scale_of_the_null_model(monkeypatch, error_scale):
+    """The synthetic data have the noise of the null draw they come from (issue #37).
+
+    The fits are replaced. The null posterior has two draws, told apart by their means,
+    with a negligible population scatter and different error-scale factors, so a
+    simulated value minus the mean of its draw is the measurement noise: its standard
+    deviation is the quoted uncertainty (0.5) times the factor of that draw and
+    variable. Before the fix the factors were ignored and it was 0.5 throughout.
+    """
+    n, k, n_sim, quoted = 2000, 2, 8, 0.5
+    values = np.random.default_rng(0).normal(size=(n, k))
+    bc = BayesianCorrelation(values, sigma=quoted, error_scale=error_scale)
+    dims = ("chain", "draw", "feature")
+    mu = np.array([[0.0, 0.0], [1000.0, 1000.0]])
+    factors = np.array([[3.0, 1.0], [0.5, 2.0]])
+    variables = {
+        "mu": (dims, mu[None]),
+        "chol_stds": (dims, np.full((1, 2, k), 1e-6)),
+    }
+    if error_scale:
+        variables["error_scale"] = (dims, factors[None])
+    null_posterior = xr.DataTree.from_dict({"posterior": xr.Dataset(variables)})
+    bc.trace = null_posterior  # only has to exist: the statistics are replaced below
+    simulated: list[CorrelationData] = []
+
+    def fake_build_model(data, **kwargs):
+        if kwargs.get("mutable_values"):
+            simulated.append(data)
+        return object(), bc.info
+
+    monkeypatch.setattr(correlation_module, "fit_model", lambda model, **kw: (null_posterior, None))
+    monkeypatch.setattr(correlation_module, "build_model", fake_build_model)
+    monkeypatch.setattr(
+        correlation_module, "set_model_values", lambda model, info, data: simulated.append(data)
+    )
+    monkeypatch.setattr(correlation_module, "correlation_samples", lambda *a: np.array([0.3]))
+
+    bc.null_pvalue(n_sim=n_sim, random_seed=3)
+
+    assert len(simulated) == n_sim
+    used = set()
+    for data in simulated:
+        draw = round(float(np.mean(data.values)) / 1000.0)
+        used.add(draw)
+        noise_sd = (data.values - mu[draw]).std(axis=0)
+        expected = quoted * (factors[draw] if error_scale else 1.0)
+        # The standard error of a standard deviation of 2000 values is 1.6% of it; the
+        # factors differ from each other and from 1 by a factor of two or more.
+        np.testing.assert_allclose(noise_sd, expected, rtol=0.08)
+        # The synthetic data quote the uncertainties of the input, unscaled, so that
+        # their fits infer the factors as the fit of the input did.
+        np.testing.assert_array_equal(data.sigma_lower, quoted)
+        np.testing.assert_array_equal(data.sigma_upper, quoted)
+    assert used == {0, 1}  # each draw is simulated with its own factors
+
+
+def test_null_pvalue_with_unit_error_scale_simulates_the_data_of_a_fit_without(monkeypatch):
+    """Error-scale factors of one give the data sets of a fit without factors.
+
+    This compares two paths of the present code with each other, so it shows that
+    the factors enter the simulation only as a multiplier of the uncertainties. It
+    does not show that fits without factors are unchanged from earlier versions:
+    that is pinned, deviate for deviate against a copy of the original code, by
+    ``tests/test_simulate.py::test_null_path_reproduces_the_original_random_stream``.
+    """
+    n, k = 60, 2
+    values = np.random.default_rng(1).normal(size=(n, k))
+    dims = ("chain", "draw", "feature")
+    base = {"mu": (dims, np.zeros((1, 1, k))), "chol_stds": (dims, np.ones((1, 1, k)))}
+    results = {}
+    for label, extra in (("plain", {}), ("unit", {"error_scale": (dims, np.ones((1, 1, k)))})):
+        bc = BayesianCorrelation(values, sigma=0.3, error_scale=label == "unit")
+        null_posterior = xr.DataTree.from_dict({"posterior": xr.Dataset({**base, **extra})})
+        bc.trace = null_posterior
+        simulated: list[np.ndarray] = []
+
+        def fake_build_model(data, _bc=bc, _simulated=simulated, **kwargs):
+            if kwargs.get("mutable_values"):
+                _simulated.append(data.values.copy())
+            return object(), _bc.info
+
+        monkeypatch.setattr(
+            correlation_module, "fit_model", lambda model, _p=null_posterior, **kw: (_p, None)
+        )
+        monkeypatch.setattr(correlation_module, "build_model", fake_build_model)
+        monkeypatch.setattr(
+            correlation_module,
+            "set_model_values",
+            lambda model, info, data, _simulated=simulated: _simulated.append(data.values.copy()),
+        )
+        monkeypatch.setattr(correlation_module, "correlation_samples", lambda *a: np.array([0.3]))
+        bc.null_pvalue(n_sim=3, random_seed=7)
+        results[label] = np.stack(simulated)
+    # Factors of one give the data of a fit without factors, deviate for deviate.
+    np.testing.assert_array_equal(results["plain"], results["unit"])
+
+
 # ------------------------------------------------------------- detection limits
 def test_thresholds_reach_the_data_and_leave_the_model_alone():
     data = make_gaussian_data(N, RHO, seed=2)

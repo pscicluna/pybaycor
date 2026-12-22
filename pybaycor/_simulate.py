@@ -417,6 +417,7 @@ def simulate_data(
     stds: ArrayLike | None = None,
     cov: ArrayLike | None = None,
     nu: float | None = None,
+    error_scale: ArrayLike | None = None,
 ) -> CorrelationData:
     """Simulate a data set with the uncertainties, censoring and missing pattern of ``data``.
 
@@ -441,6 +442,11 @@ def simulate_data(
     stds, cov, nu
         The population scale and, optionally, the Student-t degrees of freedom; see
         :func:`simulate_values`.
+    error_scale : array_like of shape (n_dim,), optional
+        Factors on the measurement uncertainties of each variable, as the
+        ``error_scale`` parameter of the model infers them. The noise is drawn with
+        the scaled uncertainties; the simulated data set quotes the uncertainties of
+        ``data``, unscaled, as a real data set with misjudged uncertainties does.
 
     Returns
     -------
@@ -466,7 +472,7 @@ def simulate_data(
     >>> bool(np.array_equal(sim.censoring, cd.censoring))
     True
     """
-    sim = simulate_values(data, mu, rng, stds=stds, cov=cov, nu=nu)
+    sim = simulate_values(data, mu, rng, stds=stds, cov=cov, nu=nu, error_scale=error_scale)
     # Keep the censoring pattern of the real data set...
     sim = np.where(data.is_censored, data.values, sim)
     # ...and its missing pattern.

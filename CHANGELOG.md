@@ -111,8 +111,23 @@ All notable changes to pybaycor are documented here. The format follows
   model is the same in both cases, and no result changes
   ([#42](https://github.com/pscicluna/pybaycor/issues/42)).
 
+### Fixed
+
+- `null_pvalue()` simulates its synthetic data sets with the measurement noise of the
+  null model also when the model infers error-scale factors (`error_scale=True`): the
+  quoted uncertainties are multiplied by the factors of the null posterior draw. They
+  were used unscaled before, so the synthetic data had less (or more) noise than the
+  model they were said to be drawn from
+  ([#37](https://github.com/pscicluna/pybaycor/issues/37)). **The p-values of fits
+  with `error_scale=True` change**; without it they are the same as in 0.3.2,
+  including for a given `random_seed`.
+
 ### Changed
 
+- The documentation of `null_pvalue()` says that the test is conditional on the
+  censoring pattern of the data: the synthetic data sets keep the censored entries
+  of the input and do not use `detection_limit=`/`saturation_limit=`
+  ([#37](https://github.com/pscicluna/pybaycor/issues/37)).
 - `CorrelationData.describe()`, and with it `BayesianCorrelation.describe()`, says
   more about a censored variable: how many of its measured entries have a known
   detection or saturation limit, how many of its limits lack an uncertainty that
@@ -128,8 +143,9 @@ All notable changes to pybaycor are documented here. The format follows
   fitted model but, like any additive-noise model, need not have the skewness of real
   measurements with multiplicative errors. No result changes.
 - The simulation of synthetic data sets in `null_pvalue()` moved to an internal module
-  that `sample_posterior_predictive()` shares. The results of `null_pvalue()` are
-  the same as in 0.3.2, including for a given `random_seed`. The simulator now raises
+  that `sample_posterior_predictive()` shares. Apart from the fix above, the results
+  of `null_pvalue()` are the same as in 0.3.2, including for a given `random_seed`.
+  The simulator now raises
   a `ValueError` for a non-finite mean, scale or covariance, for a `nu` that is not
   finite and positive and for error-scale factors that are not finite and positive
   (a diverged or failed fit), instead of returning `NaN` data.

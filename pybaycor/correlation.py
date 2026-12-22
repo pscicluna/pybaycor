@@ -1003,6 +1003,22 @@ class BayesianCorrelation:
         This is expensive (``n_sim`` complete fits). The Bayes factor and posterior
         probability in :meth:`correlation_summary` are cheaper alternatives.
 
+        Each synthetic data set is drawn from one draw of the null posterior: true
+        values from independent variables with its ``mu``, scales and, for a robust
+        model, ``nu``, and measurement noise from the quoted uncertainties of each
+        entry, times its ``error_scale`` factors when the model infers them
+        (``error_scale=True``). The synthetic data sets quote the uncertainties of the
+        input, so their fits infer the factors again.
+
+        The test is conditional on the censoring and missing pattern of the data:
+        every synthetic data set has the censored entries of the input, with their
+        limits, and its measured entries are never censored, whatever their
+        simulated values and whatever ``detection_limit`` or ``saturation_limit``
+        the data have. This keeps the structure of the model fixed, so one compiled
+        model serves all the fits. The p-value therefore answers how unusual the
+        observed correlation is among data sets censored in the same entries. How
+        much that matters for heavily censored data has not been measured.
+
         Parameters
         ----------
         i, j : int
@@ -1051,6 +1067,14 @@ class BayesianCorrelation:
         mu_s = post["mu"].stack(sample=sample_dims).transpose("sample", ...).to_numpy()
         sd_s = post["chol_stds"].stack(sample=sample_dims).transpose("sample", ...).to_numpy()
         nu_s = post["nu"].stack(sample=sample_dims).to_numpy() if "nu" in post else None
+        # The factors on the quoted uncertainties that the null model inferred. Without
+        # them the synthetic data would have the quoted noise, not the noise of the
+        # model they are said to be drawn from.
+        scale_s = (
+            post["error_scale"].stack(sample=sample_dims).transpose("sample", ...).to_numpy()
+            if "error_scale" in post
+            else None
+        )
         n_samp = mu_s.shape[0]
 
         stats = np.empty(n_sim)
@@ -1066,6 +1090,7 @@ class BayesianCorrelation:
                 rng,
                 stds=sd_s[idx],
                 nu=None if nu_s is None else nu_s[idx],
+                error_scale=None if scale_s is None else scale_s[idx],
             )
             if sim_model is None:
                 # The simulated data sets share the uncertainty and censoring pattern of
