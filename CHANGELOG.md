@@ -59,8 +59,10 @@ All notable changes to pybaycor are documented here. The format follows
   sample (one replaced with `pymc.set_data`). A replaced mask that marks observed
   entries does not make the fit overwrite them: the draws after the fit fail with a
   warning, and `impute_missing` follows the data and the `ModelInfo` when given.
-  A filled and an unfilled trace put together are filled also without
-  `constant_data`.
+  Their mask is matched to `vals` by its coordinate labels; data that disagree with
+  the stored mask in any other way are refused, so observed values are never
+  replaced. A filled and an unfilled trace put together are filled also without
+  `constant_data` (in the samples that are empty only).
   A trace that has a value for every integrated-out entry in every sample is left
   unchanged, with a message, so that a second call does not silently replace the
   draws (nor replace them by means with `draw=False`) and sampled values are not

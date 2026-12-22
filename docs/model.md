@@ -215,8 +215,13 @@ The mask is a record: the model does not read it, and it should not be replaced 
 `vals` that are `NaN` in every sample, and, after a fit, when it marks entries that
 hold a value (those are observed values, which must not be replaced by draws). In
 both cases the draws after the fit fail with a warning and nothing is overwritten;
-`impute_missing` then needs the data and the `ModelInfo`, which it follows where the
-mask marks entries they do not. A mask with values other than 0, 1 and 2 is refused.
+`impute_missing` then needs the data and the `ModelInfo`. Their mask is matched to
+`vals` by the labels of its coordinates, like the stored one, and followed only in
+those two cases: where the stored mask leaves empty entries unmarked, or where it also
+marks entries that hold the same value in every sample. Data and a stored mask that
+disagree in any other way are refused (`ValueError`), since following either could
+overwrite observed values or leave integrated-out ones empty. A mask with values other
+than 0, 1 and 2 is refused.
 `pybaycor.fit_model` (which `BayesianCorrelation.fit` uses) calls it after every fit of
 a model that has the mask, whichever algorithm ran; a point estimate (`method="map"`)
 gets the conditional mean $\boldsymbol m$. What the entries hold is recorded in the
@@ -232,9 +237,10 @@ NetCDF file:
 | no attribute | `NaN` if the trace has the mask (it was sampled with PyMC directly, which cannot mark it; read like `"not_imputed"`); sampled values otherwise |
 
 `impute_missing` fills a trace in which integrated-out entries are still `NaN`,
-whatever its state, including a filled and an unfilled trace put together (also
-without `constant_data`: the entries are then `NaN` in some samples only, and the
-warning of that fallback says so). One that has a value for every integrated-out entry in every
+whatever its state, including a filled and an unfilled trace put together, whose
+empty samples are drawn while the draws it already holds are kept (also
+without `constant_data`: the entries are then `NaN` in some samples only, are filled
+in those samples only, and the warning of that fallback says so). One that has a value for every integrated-out entry in every
 sample it leaves unchanged, with a message, unless it is called with `force=True`; so
 a second call does not silently replace the draws, and sampled values (a trace of
 pybaycor 0.3 passed together with the data and the `ModelInfo` of a model that

@@ -1176,9 +1176,18 @@ class TestImputeMissing:
             with pytest.raises(ValueError, match="2 of the 3 variables"):
                 impute_missing(xr.DataTree.from_dict(groups), draw=False)
         else:
-            _, cd, info, *_ = self._setup(robust=False)
-            with pytest.raises(ValueError, match="mask of integrated-out entries has shape"):
+            # The data name the variables as the posterior does, and are matched to it
+            # by these labels.
+            cd = CorrelationData(values, names=names)
+            _, info = build_model(cd)
+            with pytest.raises(ValueError, match="2 of the 3 variables of the data"):
                 impute_missing(xr.DataTree.from_dict({"posterior": both}), cd, info, draw=False)
+            # Data that name the variables otherwise cannot be matched to it at all.
+            _, other, other_info, *_ = self._setup(robust=False)
+            with pytest.raises(ValueError, match="cannot be matched one to one"):
+                impute_missing(
+                    xr.DataTree.from_dict({"posterior": both}), other, other_info, draw=False
+                )
             # Without either, such a posterior cannot be told from a complete fit of
             # two variables. It is filled in as one, as the warning and the
             # documentation say, which is not what the full model gives.
@@ -1238,6 +1247,101 @@ class TestImputeMissing:
             # The data and the description of the model settle it.
             impute_missing(tree, cd, info, random_seed=1)
             assert np.isfinite(tree["posterior"]["vals"].to_numpy()).all()
+
+    def _labelled(self, cd, mu, cov, vals, mask):
+        """A trace labelled like one from a fit: points 0, 1, ... and the data's names."""
+        tree = _with_mask(_fake_posterior(mu, cov, vals, 4), mask)
+        names = list(cd.names)
+        post = (
+            tree["posterior"]
+            .to_dataset()
+            .assign_coords(point=np.arange(vals.shape[0]), feature=names, feature2=names)
+        )
+        constant = (
+            tree["constant_data"]
+            .to_dataset()
+            .assign_coords(point=np.arange(vals.shape[0]), feature=names)
+        )
+        return post, constant
+
+    @staticmethod
+    def _check_filled(tree, values, names):
+        """No observed value replaced, no integrated-out entry left empty."""
+        got = (
+            tree["posterior"]["vals"]
+            .transpose("chain", "draw", "point", "feature")
+            .sel(point=np.arange(values.shape[0]), feature=names)
+            .to_numpy()
+        )
+        observed = ~np.isnan(values)
+        expected = np.broadcast_to(values[observed], got[..., observed].shape)
+        np.testing.assert_array_equal(got[..., observed], expected)
+        assert np.isfinite(got).all()
+
+    @pytest.mark.parametrize("force", [False, True])
+    def test_data_are_matched_to_a_reordered_posterior(self, force):
+        # The data and info say which entries were integrated out in the order of the
+        # model; a posterior whose points or variables were reordered on its own is
+        # matched by its labels, as the stored mask is, and filled at the right entries.
+        values, cd, info, mu, cov, vals, _ = self._setup(robust=False)
+        miss = np.isnan(values)
+        names = list(cd.names)
+        n = values.shape[0]
+        order = np.r_[1:n, 0]
+        for select in ({"point": order}, {"feature": [2, 0, 1]}):
+            post, constant = self._labelled(cd, mu, cov, vals, miss)
+            post = post.isel(select)
+            tree = xr.DataTree.from_dict({"posterior": post, "constant_data": constant})
+            if force:
+                impute_missing(tree, cd, info, random_seed=1)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", UserWarning)
+                impute_missing(tree, cd, info, random_seed=2, force=force)
+            self._check_filled(tree, values, names)
+            # Without the stored mask the data alone are matched the same way.
+            tree = xr.DataTree.from_dict({"posterior": post.copy(deep=True)})
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", UserWarning)
+                impute_missing(tree, cd, info, random_seed=2)
+            self._check_filled(tree, values, names)
+
+    @pytest.mark.parametrize("force", [False, True])
+    def test_data_that_disagree_with_the_mask_are_refused(self, force):
+        # Data of the same shape with another pattern of missing entries are not
+        # those of the fit: following them would replace an observed value and leave
+        # an integrated-out entry empty, following the mask would ignore them.
+        values, cd, _, mu, cov, vals, _ = self._setup(robust=False)
+        miss = np.isnan(values)
+        other = values.copy()
+        gone = tuple(np.argwhere(miss)[0])
+        other[gone] = 0.5
+        new = tuple(np.argwhere(~miss)[0])
+        other[new] = np.nan
+        wrong = CorrelationData(other)
+        _, wrong_info = build_model(wrong)
+        post, constant = self._labelled(cd, mu, cov, vals, miss)
+        tree = xr.DataTree.from_dict({"posterior": post, "constant_data": constant})
+        if force:
+            impute_missing(tree, random_seed=1)
+        before = tree["posterior"]["vals"].to_numpy().copy()
+        with pytest.raises(ValueError, match="disagree on 2 entries"):
+            impute_missing(tree, wrong, wrong_info, random_seed=2, force=force)
+        np.testing.assert_array_equal(tree["posterior"]["vals"].to_numpy(), before)
+        # Without the stored mask, data that leave an empty entry unmarked are refused
+        # too, and (without force) data that mark an entry holding a value.
+        bare = xr.DataTree.from_dict({"posterior": post.copy(deep=True)})
+        with pytest.raises(ValueError, match="1 entries of 'vals' that are NaN in every sample"):
+            impute_missing(bare, wrong, wrong_info, random_seed=2)
+        superset = values.copy()
+        superset[new] = np.nan
+        more = CorrelationData(superset)
+        _, more_info = build_model(more)
+        with pytest.raises(ValueError, match=r"1 of the entries they mark.*hold a value in every"):
+            impute_missing(bare, more, more_info, random_seed=2)
+        got = bare["posterior"]["vals"].to_numpy()
+        np.testing.assert_array_equal(
+            got[..., ~miss], np.broadcast_to(values[~miss], got[..., ~miss].shape)
+        )
 
     def test_info_must_agree_with_the_trace(self):
         values, cd, info, mu, cov, vals, nu = self._setup(robust=True)
@@ -1363,13 +1467,18 @@ class TestImputeMissing:
         got = tree["posterior"]["vals"]
         assert np.isfinite(got.to_numpy()).all()
         assert not _needs_imputation(tree["posterior"], cd, info)
+        # The draws the filled half held are kept; only the empty samples are drawn.
+        np.testing.assert_array_equal(
+            got.isel(chain=slice(0, 2)).to_numpy(), filled["posterior"]["vals"].to_numpy()
+        )
         # The same without the constant data: the entries are recognised although
         # they are NaN in half of the samples only, and the warning says how many.
         bare = xr.DataTree.from_dict({"posterior": both.copy(deep=True)})
         assert np.isnan(bare["posterior"]["vals"].to_numpy()).any()
         with pytest.warns(
             UserWarning,
-            match=rf"no constant_data.*\({int(miss.sum())} of them in some samples only\)",
+            match=rf"no constant_data.*\({int(miss.sum())} of them in some samples only, "
+            r"which are filled in those samples only\)",
         ):
             impute_missing(bare, random_seed=5)
         got = bare["posterior"]["vals"]
