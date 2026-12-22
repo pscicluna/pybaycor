@@ -1265,16 +1265,16 @@ class TestImputeMissing:
         return post, constant
 
     @staticmethod
-    def _check_filled(tree, values, names):
+    def _check_filled(tree, vals, names):
         """No observed value replaced, no integrated-out entry left empty."""
         got = (
             tree["posterior"]["vals"]
             .transpose("chain", "draw", "point", "feature")
-            .sel(point=np.arange(values.shape[0]), feature=names)
+            .sel(point=np.arange(vals.shape[0]), feature=names)
             .to_numpy()
         )
-        observed = ~np.isnan(values)
-        expected = np.broadcast_to(values[observed], got[..., observed].shape)
+        observed = ~np.isnan(vals)
+        expected = np.broadcast_to(vals[observed], got[..., observed].shape)
         np.testing.assert_array_equal(got[..., observed], expected)
         assert np.isfinite(got).all()
 
@@ -1297,13 +1297,13 @@ class TestImputeMissing:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", UserWarning)
                 impute_missing(tree, cd, info, random_seed=2, force=force)
-            self._check_filled(tree, values, names)
+            self._check_filled(tree, vals, names)
             # Without the stored mask the data alone are matched the same way.
             tree = xr.DataTree.from_dict({"posterior": post.copy(deep=True)})
             with warnings.catch_warnings():
                 warnings.simplefilter("error", UserWarning)
                 impute_missing(tree, cd, info, random_seed=2)
-            self._check_filled(tree, values, names)
+            self._check_filled(tree, vals, names)
 
     @pytest.mark.parametrize("force", [False, True])
     def test_data_that_disagree_with_the_mask_are_refused(self, force):
@@ -1340,7 +1340,7 @@ class TestImputeMissing:
             impute_missing(bare, more, more_info, random_seed=2)
         got = bare["posterior"]["vals"].to_numpy()
         np.testing.assert_array_equal(
-            got[..., ~miss], np.broadcast_to(values[~miss], got[..., ~miss].shape)
+            got[..., ~miss], np.broadcast_to(vals[~miss], got[..., ~miss].shape)
         )
 
     def test_info_must_agree_with_the_trace(self):
