@@ -6,6 +6,7 @@ backwards compatibility with pybaycor ≤ 0.2 and only pre-set its options.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import operator
 import os
@@ -66,6 +67,11 @@ class PitRefitError(RuntimeError):
         self.completed = completed
         self.reference = reference
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        # Keep the statistics when the error is pickled, for instance to be passed
+        # back from a worker process: the default reduction stores the message only.
+        return (type(self), (str(self), self.completed, self.reference))
+
 
 class RefitReference(dict):  # type: ignore[type-arg]
     """Test statistics of completed refits, with a record of what they belong to.
@@ -89,6 +95,46 @@ class RefitReference(dict):  # type: ignore[type-arg]
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (type(self), (dict(self), self.fingerprint))
+
+
+def _settings_digest(value: Any) -> str:
+    """Return a digest of model settings that depends on their values only.
+
+    Arrays enter with their dtype, shape and bytes, numbers as floats, mappings in
+    sorted order and dataclasses field by field, so that the digest does not depend
+    on NumPy's print options or on how a version of NumPy writes a scalar.
+    """
+    digest = hashlib.sha256()
+
+    def feed(item: Any) -> None:
+        if item is None or isinstance(item, (bool, np.bool_)):
+            digest.update(repr(None if item is None else bool(item)).encode())
+        elif isinstance(item, (int, float, np.integer, np.floating)):
+            digest.update(b"n" + np.float64(item).tobytes())
+        elif isinstance(item, str):
+            digest.update(b"s" + item.encode())
+        elif isinstance(item, np.ndarray):
+            digest.update(f"a{item.dtype.str}{item.shape}".encode())
+            digest.update(np.ascontiguousarray(item).tobytes())
+        elif isinstance(item, Mapping):
+            digest.update(b"{")
+            for key in sorted(item, key=str):
+                feed(str(key))
+                feed(item[key])
+            digest.update(b"}")
+        elif isinstance(item, (list, tuple)):
+            digest.update(b"[")
+            for element in item:
+                feed(element)
+            digest.update(b"]")
+        elif dataclasses.is_dataclass(item) and not isinstance(item, type):
+            digest.update(f"d{type(item).__name__}".encode())
+            feed({f.name: getattr(item, f.name) for f in dataclasses.fields(item)})
+        else:
+            digest.update(f"o{type(item).__name__}:{item!r}".encode())
+
+    feed(value)
+    return digest.hexdigest()
 
 
 def _fit_problems(idata: xr.DataTree) -> tuple[bool, float]:
@@ -1154,14 +1200,22 @@ class BayesianCorrelation:
         """Return what the statistics of refits belong to, for :class:`RefitReference`."""
         d = self.data
         digest = hashlib.sha256()
-        for array in (recorded_values(d), d.sigma, d.censoring, d.lower, d.upper):
+        arrays = (
+            recorded_values(d),
+            d.sigma_lower,
+            d.sigma_upper,
+            d.censoring,
+            d.lower,
+            d.upper,
+        )
+        for array in arrays:
             digest.update(np.ascontiguousarray(np.asarray(array, dtype=float)).tobytes())
         digest.update(repr([str(v) for v in d.names]).encode())
         return {
             "data": digest.hexdigest(),
             "number of replicated data sets": int(n_rep),
             "method": str(method),
-            "model settings": repr(sorted((key, repr(value)) for key, value in build.items())),
+            "model settings": _settings_digest(build),
             "fit method": str(settings.get("method", "nuts")),
             "random_seed": seed,
         }
@@ -1427,7 +1481,8 @@ class BayesianCorrelation:
               few seconds per variable. It needs draws from the posterior itself: a
               variational approximation (``method="advi"``, ``"fullrank_advi"`` or
               ``"pathfinder"``) is not covered by the argument, and a warning says
-              so.
+              so. The warning knows the method only from :meth:`fit`; for a trace
+              attached in another way it is not given.
             * ``"refit"`` ranks the statistic among those of ``n_calibration`` data
               sets replicated from the posterior, each fitted anew and compared with
               replicates from its own fit, so that the reference includes the effect
@@ -1481,9 +1536,12 @@ class BayesianCorrelation:
             the earlier call had still to make. The statistics are only meaningful
             for the same data, model, number of replicated data sets, ``method``
             and method of the fits; they carry a record of these, and of an integer
-            ``random_seed``, and are rejected if this call differs in any of them. A
-            plain mapping of names to statistics is accepted with a warning,
-            because it cannot be checked.
+            ``random_seed``, and are rejected if this call differs in any of them.
+            A different integer ``random_seed`` is refused; a ``random_seed`` of
+            ``None`` in either call is not compared. Settings of the sampler
+            (``draws``, ``tune``, ``chains``, ``target_accept`` and the like) may
+            change for the retry and are not compared. A plain mapping of names to
+            statistics is accepted with a warning, because it cannot be checked.
         plotfile : str, optional
             Save the figure to this file.
         show : bool, default False

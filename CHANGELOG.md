@@ -62,7 +62,8 @@ All notable changes to pybaycor are documented here. The format follows
   completed and carries their statistics for `refit_reference=`, with a record
   of the data, model, number of replicated data sets, methods and seed they were
   computed for (`pybaycor.RefitReference`), so that they are refused in a call that
-  differs in any of these; refits with
+  differs in any of these (the error can be pickled, for instance to be passed back
+  from a worker process); refits with
   divergent transitions or an R-hat above 1.05 are reported in a warning. The usage
   guide gives the measured level and power of each option, and the slow test suite
   repeats the measurement. Each panel has a p-value of its own, without a correction

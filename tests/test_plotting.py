@@ -1756,6 +1756,44 @@ def test_plot_ppc_refit_failure_keeps_the_completed_refits(monkeypatch):
     assert warning.filename == THIS_FILE and same_panel(plain["a"], whole["a"])
 
 
+def test_refit_fingerprint_depends_on_values_only():
+    from types import SimpleNamespace
+
+    from pybaycor import CorrelationData, PitRefitError, RefitReference
+    from pybaycor.correlation import _settings_digest
+
+    def fingerprint(data, **build):
+        owner = SimpleNamespace(data=data)
+        settings = {"robust": False, "priors": {"eta": 2.0}, **build}
+        return BayesianCorrelation._refit_fingerprint(owner, 100, "pot_c", settings, {}, 1)
+
+    rng = np.random.default_rng(0)
+    values = rng.normal(size=(20, 2))
+    # Asymmetric uncertainties are part of the data: the same mean uncertainty with
+    # other halves is another model.
+    symmetric = CorrelationData(values, sigma=np.full((20, 2), 2.0))
+    asymmetric = CorrelationData(
+        values, sigma_lower=np.full((20, 2), 1.0), sigma_upper=np.full((20, 2), 3.0)
+    )
+    assert fingerprint(symmetric)["data"] != fingerprint(asymmetric)["data"]
+    assert fingerprint(symmetric) == fingerprint(CorrelationData(values, sigma=2.0))
+    # Model settings enter by value, not by how NumPy prints them.
+    build = {"scale": np.array([1.0 / 3.0, 2.0 / 7.0]), "eta": np.float64(2.0)}
+    before = _settings_digest(build)
+    with np.printoptions(precision=2):
+        assert _settings_digest(build) == before
+    assert _settings_digest({"eta": 2.0, "scale": build["scale"].copy()}) == before
+    assert _settings_digest({**build, "eta": 2.5}) != before
+    assert _settings_digest({**build, "scale": build["scale"][::-1]}) != before
+    # The error keeps its statistics when it is pickled, e.g. by a worker process.
+    reference = RefitReference({"a": np.array([0.1, 0.2])}, {"data": "x", "random_seed": 1})
+    error = PitRefitError("Refit 3 of 5 failed", 2, reference)
+    copy = pickle.loads(pickle.dumps(error))
+    assert isinstance(copy, PitRefitError) and str(copy) == str(error)
+    assert copy.completed == 2 and copy.reference.fingerprint == reference.fingerprint
+    np.testing.assert_array_equal(copy.reference["a"], reference["a"])
+
+
 def test_plot_ppc_refit_calibration_reports_fits_that_did_not_converge(monkeypatch):
     import pybaycor.correlation as module
 
