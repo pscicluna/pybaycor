@@ -416,6 +416,44 @@ class TestMapFit:
             assert ("theta_free" in free) is not marginalise
         assert built[1][0]["mutable_values"]
 
+    def test_null_pvalue_passes_fit_options_to_every_fit(self, monkeypatch):
+        rng = np.random.default_rng(19)
+        bc = BayesianCorrelation(rng.normal(size=(15, 2)))
+        bc.fit(method="map", progressbar=False)
+
+        original_fit_model = correlation_module.fit_model
+        calls = []
+
+        def recording_fit_model(model, **kwargs):
+            calls.append(kwargs)
+            return original_fit_model(model, **kwargs)
+
+        monkeypatch.setattr(correlation_module, "fit_model", recording_fit_model)
+        pvalue = bc.null_pvalue(
+            n_sim=2,
+            method="map",
+            progressbar=False,
+            random_seed=3,
+            target_accept=0.95,
+            vi_iterations=123,
+            maxeval=500,  # a pymc.find_MAP option, passed through
+        )
+        assert 0.0 < pvalue <= 1.0
+        assert len(calls) == 3  # the null model and the two simulated data sets
+        for kwargs in calls:
+            assert kwargs["method"] == "map"
+            assert kwargs["target_accept"] == 0.95
+            assert kwargs["vi_iterations"] == 123
+            assert kwargs["maxeval"] == 500
+            assert kwargs["impute"] is False
+
+    def test_null_pvalue_rejects_impute(self):
+        rng = np.random.default_rng(19)
+        bc = BayesianCorrelation(rng.normal(size=(15, 2)))
+        bc.fit(method="map", progressbar=False)
+        with pytest.raises(TypeError, match="impute"):
+            bc.null_pvalue(n_sim=1, method="map", impute=True)
+
     def test_missing_entries_are_imputed_after_the_fit(self):
         rng = np.random.default_rng(29)
         data = rng.multivariate_normal([1.0, -2.0], [[1.0, 0.7], [0.7, 1.0]], size=25)

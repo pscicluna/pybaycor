@@ -169,6 +169,11 @@ All notable changes to pybaycor are documented here. The format follows
 - `BayesianCorrelation.marginalise_missing`, a read-only property that says which
   formulation the model uses (it reads `info.marginalise_missing`). Assigning to it
   raises `AttributeError`: the formulation is fixed when the object is created.
+- `null_pvalue()` takes `target_accept=`, `vi_iterations=` and further keyword
+  arguments, which it passes to the fit of the null model and to every fit of a
+  simulated data set, as `fit()` does: for example `parallel=False` for Pathfinder or
+  `cores=1` for NUTS. The defaults are those of `fit_model()`, so results for a given
+  `random_seed` do not change.
 
 ### Fixed
 
