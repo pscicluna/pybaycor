@@ -115,9 +115,8 @@ Data are standardised internally, and `fit()` dispatches to NUTS (`pymc`, `nutpi
 ## 5. Remaining work
 
 Every open issue is listed here, under the release it is planned for. The GitHub
-milestones `0.4.0` and `0.5.0` hold the same issues, with one exception: #12 spans
-both releases and is in the `0.5.0` milestone, where it will be closed. The `0.3.2`
-milestone is closed; `0.3.1` stays open only for #23, which is waiting to be closed.
+milestone `0.5.0` holds the same issues as the 0.5.0 section, including #12, whose
+first step shipped in 0.4.0. The `0.4.0` and `0.3.2` milestones are closed; `0.3.1` stays open only for #23, which is waiting to be closed.
 The items under "Later" and "Waiting on upstream" have no milestone. Issues
 opened before this document was reorganised refer to "section 6, item N" and to
 "section 3.1" of the earlier version: those items are the entries below, and the old
