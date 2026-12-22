@@ -1238,6 +1238,41 @@ def _ppc_censoring_warnings(
     # Attribute the warnings to the caller's code, also when the call comes through
     # BayesianCorrelation.plot_ppc.
     skip = (os.path.dirname(__file__) + os.sep,)
+    bare: list[str] = []
+    if "limits_without_uncertainty" in flags.data_vars:
+        bare = [
+            name
+            for name, column in plotted
+            if name in affected
+            and bool(_flags_of_variable(flags["limits_without_uncertainty"], name, column))
+        ]
+        if bare:
+            # This concerns the PIT check as much as the distribution panels.
+            warnings.warn(
+                f"{bare} have limits without a measurement uncertainty, although their "
+                "other entries have one. The limit of such an entry is applied to its true "
+                "value, in the model and in the replicated data. If the entries were in "
+                "fact censored on noisy measurements, the replicated data hold a "
+                "different number of censored entries than such measurements would "
+                "give (fewer or more, depending on where the limits lie), and neither "
+                "the distribution panels nor the PIT check of these variables is a "
+                "valid check: give the limits the uncertainty that applied to them. If "
+                "they are limits on the true values, say so for these variables with "
+                "limits_apply_to_true_value (one flag per variable, or True for all) "
+                "when making the data, and the checks are valid as they are "
+                "(https://github.com/pscicluna/pybaycor/issues/42).",
+                UserWarning,
+                skip_file_prefixes=skip,
+            )
+    if "thresholds_known" in flags.data_vars:
+        known = np.array(
+            [
+                bool(_flags_of_variable(flags["thresholds_known"], name, column))
+                for name, column in plotted
+            ]
+        )
+    else:  # a tree without the information: assume nothing
+        known = np.zeros(len(names), dtype=bool)
     recensor = flags.attrs.get("recensor")
     if recensor is not None and not recensor:
         warnings.warn(
@@ -1273,14 +1308,26 @@ def _ppc_censoring_warnings(
             )
     if pit:
         return
+    # A variable with bare limits has its own warning above, which says that no check
+    # of it is valid; the thresholds are not what is wrong with it.
+    affected = [
+        name
+        for name, ok in zip(names, known, strict=True)
+        if name in affected and not ok and name not in bare
+    ]
+    if not affected:
+        return
     warnings.warn(
-        f"{affected} have censored entries. Only the entries that are censored in the "
-        "input can be censored in a replicated data set; the measured ones are replicated "
-        "freely, also beyond the limits. For a correct model the input therefore shows a "
-        "peak at the limits that the replicated data sets lack, and they show a tail "
-        "beyond the limits that the input cannot have: the distribution panels of these "
-        "variables are not a valid check. kind='pit' compares each entry with its own "
-        "replicates and is not affected.",
+        f"{affected} have censored entries, and the detection limits (or saturation "
+        "limits) of their measured entries are not all known. Only the entries that are "
+        "censored in the input can then be censored in a replicated data set; the "
+        "measured ones are replicated freely, also beyond the limits. For a correct model "
+        "the input therefore shows a peak at the limits that the replicated data sets "
+        "lack, and they show a tail beyond the limits that the input cannot have: the "
+        "distribution panels of these variables are not a valid check. kind='pit' "
+        "compares each entry with its own replicates and is not affected, and neither "
+        "are the panels once the data are given detection_limit= (or saturation_limit=) "
+        "for the measured entries.",
         UserWarning,
         skip_file_prefixes=skip,
     )
@@ -1369,8 +1416,8 @@ def plot_ppc(
 
     * the distribution of each variable over the data points, for a number of
       replicated data sets and for the input (:func:`arviz.plot_ppc_dist`). For a
-      variable without censored entries, the input should look like one more
-      replicated data set;
+      variable without censored entries, or with known detection limits for its
+      measured entries, the input should look like one more replicated data set;
     * ``kind="pit"``: for every entry, the position of the observed value among its
       replicated values (the probability integral transform, PIT). If the input and
       the replicated data sets come from the same distribution, the PIT values are
@@ -1483,12 +1530,21 @@ def plot_ppc(
     Warns
     -----
     UserWarning
-        * A distribution kind is used for a variable with censored entries. Only the
-          entries that are censored in the input can be censored in a replicated data
-          set, so the input has a peak at the limits that the replicates lack, also for
-          a correct model. The PIT check is not affected: it compares each entry with
-          its own replicates, and a censored entry is tied with the replicates that
-          are censored again.
+        * A distribution kind is used for a variable with censored entries whose
+          measured entries do not all have a known ``detection_limit`` (or
+          ``saturation_limit``); see :class:`~pybaycor.data.CorrelationData`. Only
+          the entries that are censored in the input can then be censored in a
+          replicated data set, so the input has a peak at the limits that the
+          replicates lack, also for a correct model. The PIT check is not affected:
+          it compares each entry with its own replicates, and a censored entry is
+          tied with the replicates that are censored again.
+        * A plotted variable has limits without a measurement uncertainty although its
+          other entries have one
+          (:attr:`CorrelationData.limits_without_uncertainty
+          <pybaycor.data.CorrelationData.limits_without_uncertainty>`), and they
+          were not declared to be limits on the true values. If the entries were
+          censored on noisy measurements, neither kind
+          of check is valid for it.
         * ``ppc`` was made with ``recensor=False`` and the input has censored entries.
           For a tree that does not record how it was made, the warning says that it may
           have been, when no replicated entry of a variable with censored input entries

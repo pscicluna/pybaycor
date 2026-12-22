@@ -21,7 +21,7 @@ import warnings
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from .data import CorrelationData
+from .data import INTERVAL, LOWER_LIMIT, UPPER_LIMIT, CorrelationData
 
 __all__ = [
     "apply_pattern",
@@ -198,8 +198,11 @@ def simulate_values(
 def recorded_values(data: CorrelationData) -> NDArray[np.float64]:
     """Return the values of ``data`` as a posterior predictive check records them.
 
-    A measured entry has its value and a missing entry is ``NaN``. A censored entry is
-    recorded by one number, the same in the input and in a replicated data set:
+    A measured entry has its value and a missing entry is ``NaN``. A measured value
+    that equals its ``detection_limit`` or ``saturation_limit`` up to rounding (see
+    :class:`~pybaycor.data.CorrelationData`) is recorded as that threshold, while
+    ``data.values`` keeps the number that was given. A censored entry is recorded by
+    one number, the same in the input and in a replicated data set:
 
     * an upper limit by its limit ``data.upper`` and a lower limit by its limit
       ``data.lower``. This is not always the stored value ``data.values``: an entry
@@ -222,6 +225,11 @@ def recorded_values(data: CorrelationData) -> NDArray[np.float64]:
     array([ 3. ,  0. , -0.1,  1. ])
     """
     out = data.values.copy()
+    # A measurement that equals one of its thresholds up to rounding is recorded at
+    # the threshold, where the replicates that are censored at it are recorded.
+    at_detection, at_saturation = data._at_threshold == -1, data._at_threshold == 1
+    out[at_detection] = data.detection_limit[at_detection]
+    out[at_saturation] = data.saturation_limit[at_saturation]
     up, lo, iv = data.is_upper_limit, data.is_lower_limit, data.is_interval
     out[up] = data.upper[up]
     out[lo] = data.lower[lo]
@@ -243,9 +251,15 @@ def apply_pattern(
     it would again have been reported as censored, and it is recorded as
     :func:`recorded_values` records the censored entries of ``data``: an upper or a
     lower limit by its limit, an interval by the midpoint of its bounds. Otherwise it
-    would have been reported as a measurement and keeps its simulated value. Entries
-    that are observed in ``data`` have no known limit and always keep their simulated
-    value. Missing entries become ``NaN``.
+    would have been reported as a measurement and keeps its simulated value.
+
+    An entry that is measured in ``data`` is treated in the same way where its
+    thresholds are known: a simulated measurement below ``data.detection_limit`` becomes
+    an upper limit and one above ``data.saturation_limit`` a lower limit, each recorded
+    at the threshold. (For the censored entries of ``data`` these thresholds are their
+    own limits, so this is one rule.) Where a threshold is unknown (``NaN``) the entry
+    cannot be censored on that side and keeps its simulated value. Missing entries
+    become ``NaN``.
 
     Parameters
     ----------
@@ -254,9 +268,9 @@ def apply_pattern(
     sim : array_like of shape (n_points, n_dim)
         Simulated measurements, e.g. from :func:`simulate_values`.
     recensor : bool, default True
-        Compare the entries that are censored in ``data`` with their limits. With
-        ``False`` they keep their simulated values and only the missing pattern is
-        applied.
+        Compare the simulated measurements with the limits and thresholds of ``data``.
+        With ``False`` every entry keeps its simulated value and only the missing
+        pattern is applied.
     return_kind : bool, default False
         Also return the kind of censoring of every entry.
 
@@ -269,8 +283,11 @@ def apply_pattern(
     kind : ndarray of int8, shape (n_points, n_dim)
         Only with ``return_kind``: the kind of censoring of each entry, in the codes of
         :attr:`CorrelationData.censoring <pybaycor.data.CorrelationData>` (0 not
-        censored, -1 upper limit, 1 lower limit, 2 interval). A censored entry of the
-        simulated data set has the kind it has in ``data``.
+        censored, -1 upper limit, 1 lower limit, 2 interval). This need not be the
+        kind the entry has in ``data``: with both thresholds known, an upper limit of
+        ``data`` whose simulated measurement lies above its saturation limit is a
+        lower limit in the simulated data set, and a measured entry can be censored
+        on either side.
 
     Examples
     --------
@@ -292,18 +309,44 @@ def apply_pattern(
            [3.1, 1.7]])
     >>> censored[:, 1]
     array([False, False,  True, False])
+
+    With a detection limit of 0.5 for the measured entries of the second variable, any
+    of its entries can be censored:
+
+    >>> limit = np.where(np.array(censoring) == -1, np.nan, [np.nan, 0.5])
+    >>> cd = CorrelationData(values, censoring=censoring, detection_limit=limit)
+    >>> cd.detection_limit[:, 1]  # an upper limit is its own detection limit
+    array([0.5, 0.5, 1. , 1. ])
+    >>> sim = np.array([[0.1, 0.3], [1.1, 0.9], [2.1, 0.4], [3.1, 1.7]])
+    >>> rep, censored = apply_pattern(cd, sim)
+    >>> rep[:, 1]
+    array([0.5, nan, 1. , 1.7])
+    >>> censored[:, 1]
+    array([ True, False,  True, False])
     """
     sim = np.asarray(sim, dtype=float)
     if sim.shape != data.shape:
         raise ValueError(f"sim must have shape {data.shape}; got {sim.shape}")
     if recensor:
-        censored = data.is_censored & (sim > data.lower) & (sim < data.upper)
-        sim = np.where(censored, recorded_values(data), sim)
+        interval = data.is_interval & (sim > data.lower) & (sim < data.upper)
+        # The thresholds of upper and lower limits are their own limits, those of
+        # intervals are NaN, and a comparison with an unknown (NaN) threshold is False.
+        low = sim < data.detection_limit
+        high = sim > data.saturation_limit
+        censored = (interval | low | high) & ~data.is_missing
+        sim = np.where(interval, recorded_values(data), sim)
+        sim = np.where(low, data.detection_limit, sim)
+        sim = np.where(high, data.saturation_limit, sim)
+        # At most one of the three holds for an entry: the thresholds of an interval
+        # are NaN, and a detection limit lies below the saturation limit.
+        kind = np.select([interval, low, high], [INTERVAL, UPPER_LIMIT, LOWER_LIMIT], 0)
+        kind = np.where(censored, kind, 0).astype(np.int8)
     else:
         censored = np.zeros(data.shape, dtype=bool)
+        kind = np.zeros(data.shape, dtype=np.int8)
     values = np.where(data.is_missing, np.nan, sim)
     if return_kind:
-        return values, censored, np.where(censored, data.censoring, 0).astype(np.int8)
+        return values, censored, kind
     return values, censored
 
 
@@ -311,12 +354,14 @@ def replicated_data(data: CorrelationData, values: ArrayLike, kind: ArrayLike) -
     """Return a replicated data set from :func:`apply_pattern` as a data set to fit.
 
     ``values`` and ``kind`` are a replicated data set and the kind of censoring of its
-    entries, as :func:`apply_pattern` returns them with ``recensor=True``. An entry
-    that is censored in the replicated data set has the limits of that entry in
-    ``data``; an entry of ``data`` that is censored there but not in the replicated
-    data set is a measurement, with the quoted uncertainties of the entry. Missing
-    entries stay missing. Unlike :func:`simulate_data`, the result need not have the
-    censoring pattern of ``data``.
+    entries, as :func:`apply_pattern` returns them with ``recensor=True``. An upper or
+    a lower limit of the replicated data set has the limit it is recorded at (the
+    limit of that entry in ``data``, or its threshold if the entry is measured there),
+    and an interval the bounds of that entry in ``data``; any other entry is a
+    measurement, with the quoted uncertainties of the entry. Missing entries stay
+    missing, and the thresholds of ``data`` are kept, so that replicates of the
+    result are censored by the same rule. Unlike :func:`simulate_data`, the result
+    need not have the censoring pattern of ``data``.
 
     Examples
     --------
@@ -334,23 +379,33 @@ def replicated_data(data: CorrelationData, values: ArrayLike, kind: ArrayLike) -
     array([1. , 1.7, 0.6])
     """
     values = np.asarray(values, dtype=float)
-    censored = np.asarray(kind) != 0
-    if values.shape != data.shape or censored.shape != data.shape:
+    kind = np.asarray(kind)
+    if values.shape != data.shape or kind.shape != data.shape:
         raise ValueError(f"values and kind must have shape {data.shape}")
+    interval = kind == 2
+    lower = np.where(kind == 1, values, np.where(interval, data.lower, np.nan))
+    upper = np.where(kind == -1, values, np.where(interval, data.upper, np.nan))
     with warnings.catch_warnings():
         for pattern in (
             ".*weakly identified",
             ".*every variable missing",
             ".*outside its bounds",
+            # The input raised this already where it applies: a replicated data set
+            # has the uncertainties of the input, and its censored entries are among
+            # those that can be censored in the input.
+            "Limits without a measurement uncertainty",
         ):
             warnings.filterwarnings("ignore", message=pattern, category=UserWarning)
         return CorrelationData(
-            np.where(censored, np.nan, values),
+            np.where(kind != 0, np.nan, values),
             sigma_lower=data.sigma_lower,
             sigma_upper=data.sigma_upper,
-            lower=np.where(censored & np.isfinite(data.lower), data.lower, np.nan),
-            upper=np.where(censored & np.isfinite(data.upper), data.upper, np.nan),
+            lower=lower,
+            upper=upper,
             names=data.names,
+            detection_limit=data.detection_limit,
+            saturation_limit=data.saturation_limit,
+            limits_apply_to_true_value=data.limits_apply_to_true_value,
         )
 
 
@@ -370,6 +425,10 @@ def simulate_data(
     Missing entries stay missing (``NaN``). The result therefore differs from ``data``
     only in the values of its observed entries, which is what
     :func:`~pybaycor.model.set_model_values` requires.
+
+    The thresholds ``data.detection_limit`` and ``data.saturation_limit`` are not used
+    and not passed on: the simulated measurements are not compared with them, so they
+    may lie beyond them.
 
     Parameters
     ----------
@@ -419,6 +478,7 @@ def simulate_data(
             ".*weakly identified",
             ".*every variable missing",
             ".*outside its bounds",
+            "Limits without a measurement uncertainty",
         ):
             warnings.filterwarnings("ignore", message=pattern, category=UserWarning)
         return CorrelationData(
@@ -428,4 +488,5 @@ def simulate_data(
             lower=np.where(np.isfinite(data.lower), data.lower, np.nan),
             upper=np.where(np.isfinite(data.upper), data.upper, np.nan),
             names=data.names,
+            limits_apply_to_true_value=data.limits_apply_to_true_value,
         )

@@ -56,6 +56,25 @@ point-dependent (heteroscedastic) uncertainties, missing entries, and arbitrary
 censoring: upper limits, lower limits or intervals, with different limits for every
 point and every variable.
 
+The optional inputs `detection_limit` and `saturation_limit` (the thresholds beyond
+which a measurement of an entry would have been reported as a limit) are not part of
+the model. With a known limit for every censored entry, the likelihood of censored
+data is the product of the densities of the measurements and of the probabilities
+that the censored entries lie beyond their limits, which is the table above; the
+thresholds of the measured entries do not enter it. They are used only to simulate
+replicated data sets for
+[posterior predictive checks](usage.md#detection-limits).
+
+The last row of the table means that a limit without an uncertainty constrains the
+true value itself. That is the right model for a limit on the true value, and the
+wrong one for a limit that was set on a noisy measurement, whose true value may lie
+on either side of the limit; such an entry needs its uncertainty (the row above).
+The data do not say which case applies, so pybaycor warns when a variable has
+uncertainties for some entries and limits without one, until the limits are given
+their uncertainty or declared with `limits_apply_to_true_value=True`
+([#42](https://github.com/pscicluna/pybaycor/issues/42)). The argument is a
+statement about the data and does not change the model.
+
 Asymmetric uncertainties are read as a quoted value is. For $x^{+\sigma^+}_{-\sigma^-}$,
 for example $10^{+3}_{-1}$, the true value plausibly lies between about $x - \sigma^-$
 and $x + \sigma^+$: as a function of $\theta$ the likelihood is a Normal with scale

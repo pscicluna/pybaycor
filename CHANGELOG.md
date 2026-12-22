@@ -67,10 +67,59 @@ All notable changes to pybaycor are documented here. The format follows
   divergent transitions or an R-hat above 1.05 are reported in a warning. The usage
   guide gives the measured level and power of each option, and the slow test suite
   repeats the measurement. Each panel has a p-value of its own, without a correction
-  for the number of variables.
+  for the number of variables. Detection limits (next item) make the distribution
+  panels a valid check as well.
+- Optional `detection_limit=` and `saturation_limit=` arguments of `CorrelationData`
+  and `BayesianCorrelation`: per entry, the value below (above) which a measurement
+  would have been reported as an upper (lower) limit; a scalar, one value per
+  variable or a full array, `NaN` where unknown. They do not enter the likelihood and
+  do not change any fit: the values, uncertainties, bounds and flags that the model
+  is built from are the same with and without them. `sample_posterior_predictive()`
+  uses them to censor any entry of a replicated data set whose simulated measurement
+  falls beyond its threshold, so that the censoring pattern is drawn from the model:
+  the number of censored entries and the distribution panels of `plot_ppc()` then
+  become valid checks for censored variables. `CorrelationData.thresholds_known`
+  reports the variables for which this holds (every measured entry has its
+  threshold, no entry is interval-censored, no limit lacks an uncertainty that
+  other entries have unless it was declared a limit on the true value). A measured
+  value that equals its threshold up to rounding is accepted: `values` keeps the
+  number that was given, and a predictive check records the entry at the
+  threshold, where it is tied with the replicates censored there. "Up to rounding"
+  is a relative 1e-9, or both numbers within a few units of rounding of 0 at the
+  typical magnitude of the variable (the median of its absolute measured values),
+  which is what applies at and next to 0; for a variable given as `float32` (or
+  `float16`) it is a relative 1e-6, and a variable whose values are all `float32` numbers after
+  a conversion to double precision equals a threshold that is the same number in
+  single precision. The precision is taken per variable, and a large number in a
+  variable does not widen the allowance. The threshold of a censored entry is its quoted limit, so a survey that
+  detects at one threshold and quotes limits at another cannot be expressed
+  ([#44](https://github.com/pscicluna/pybaycor/issues/44)). `null_pvalue()` does not
+  use the thresholds ([#37](https://github.com/pscicluna/pybaycor/issues/37)).
+- `CorrelationData` warns when a variable has limits without a measurement
+  uncertainty although other entries of the variable have one, and
+  `CorrelationData.limits_without_uncertainty` reports such variables. The limit of
+  such an entry is applied to its true value rather than to its measurement, as it
+  has been since 0.3.0: the true value is taken to lie beyond the limit, whereas a
+  limit set on a noisy measurement leaves room for true values on either side. The
+  data cannot say which is meant, so the warning asks: give the censored entries
+  the uncertainty that applied to them, or state with the new argument
+  `limits_apply_to_true_value` (of `CorrelationData` and `BayesianCorrelation`;
+  one flag per variable, or `True` for all) that the limits are limits on the true
+  values. With the statement there is no warning and the posterior
+  predictive checks of the variable are treated like those of any other; without
+  it `thresholds_known` is `False` for the variable and `plot_ppc()` warns. The
+  model is the same in both cases, and no result changes
+  ([#42](https://github.com/pscicluna/pybaycor/issues/42)).
 
 ### Changed
 
+- `CorrelationData.describe()`, and with it `BayesianCorrelation.describe()`, says
+  more about a censored variable: how many of its measured entries have a known
+  detection or saturation limit, how many of its limits lack an uncertainty that
+  other entries have ("limits without uncertainty", or "limits on the true value"
+  where that was declared), and whether its censoring can be reproduced in
+  replicated data. The lines of variables without censored entries are unchanged,
+  unless thresholds were given for them.
 - The model page says that the reading of asymmetric uncertainties (0.3.2) is a
   convention: the quoted value is the mode of the likelihood of the true value, and
   `sigma_lower` and `sigma_upper` are its widths below and above the quoted value.

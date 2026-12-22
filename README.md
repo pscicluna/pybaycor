@@ -140,8 +140,18 @@ bc = pbc.BayesianCorrelation(data, lower=lower, upper=upper)
 A censored entry with `sigma > 0` is modelled through the probability that a noisy
 measurement would fall below (above, between) the limit(s); a censored entry with
 `sigma == 0` is treated as an unknown true value constrained to the allowed range.
+A limit that was set on a noisy measurement therefore needs its uncertainty. If a
+variable has uncertainties for some entries and limits without one, pybaycor warns;
+give those limits their uncertainty, or pass `limits_apply_to_true_value=True` to
+state that they are limits on the true values.
 The inferred true values of all latent entries are available as `bc.inferred_values()`
 and as the trace variable `vals`.
+
+If the limit that applied to the measured entries is known as well (the value below
+which a measurement would have been reported as an upper limit), it can be given with
+`detection_limit=` (and `saturation_limit=` for lower limits). This does not change
+the fit; it makes the posterior predictive checks of censored variables valid, because
+replicated data sets can then be censored like the real one.
 
 ### Missing data
 
