@@ -155,7 +155,7 @@ No change to the model or to the results of default fits.
   `RELEASING.md`). The conda-forge feedstock that remains is listed under "Waiting on
   upstream".
 
-### 0.4.0: model checking and performance
+### 0.4.0: model checking and performance (released 2026-12-22)
 
 * **Posterior predictive checks** ([#10](https://github.com/pscicluna/pybaycor/issues/10)):
   `sample_posterior_predictive()` and `plot_ppc()`. Replicated data are simulated
@@ -164,9 +164,14 @@ No change to the model or to the results of default fits.
   detection and saturation limits let that follow what the real survey would have
   done. (`null_pvalue()` itself keeps the censored entries of the input fixed.) The
   PIT values are computed by pybaycor, with ties from censored entries broken at
-  random, and the uniformity result is calibrated by simulation by default, with a
-  slower exact option and a faster uncalibrated one. The pairwise overlay in
-  `plot_data` that the issue also asks for is not part of this work.
+  random. `calibration=` says how the p-value of the uniformity check is obtained:
+  uncalibrated by default (`"none"`, too large with a fitted posterior and without a
+  stated level), from replicated data sets of single posterior draws
+  (`"single_draw"`, a stated level without a further fit, valid when the parameters
+  come from the prior and approximately so for weak priors), or from replicated data
+  sets fitted anew (`"refit"`, slow, and accounting for the fit). The pairwise overlay
+  in `plot_data` that the issue also asks for is not part of this work: it is
+  [#54](https://github.com/pscicluna/pybaycor/issues/54), planned for 0.5.0.
 * **Measures of the evidence for a correlation**
   ([#25](https://github.com/pscicluna/pybaycor/issues/25), raised in [#23](https://github.com/pscicluna/pybaycor/issues/23)): the Savage-Dickey Bayes factor is noisy when zero is
   far in the tail of the posterior, and it depends directly on the prior density at
@@ -184,8 +189,9 @@ No change to the model or to the results of default fits.
   their number, so the formulation is chosen automatically from the number of
   patterns; the trace records which entries were integrated out.
 * **`null_pvalue()`** ([#37](https://github.com/pscicluna/pybaycor/issues/37)): the simulated data use the error scale inferred by
-  the null fit. The method remains conditional on the observed censoring pattern,
-  which is documented.
+  the null fit, and the method passes fit options (`target_accept=`, `vi_iterations=`
+  and the options of the PyMC functions) to all its fits. It remains conditional on
+  the observed censoring pattern, which is documented.
 
 ### 0.5.0: marginal likelihood
 
@@ -198,6 +204,10 @@ No change to the model or to the results of default fits.
   per-entry parameters for large `n_points`. It needs a covariance per row, the same
   machinery as the batched term. The robust model keeps its latent values, because a
   Student-t population with Normal noise has no closed form.
+* **Pairwise overlay of replicated data** ([#54](https://github.com/pscicluna/pybaycor/issues/54)): an option of `plot_data()`
+  that draws replicated data sets from `sample_posterior_predictive()` on each
+  pairwise panel, to check the joint structure that the per-variable checks of
+  `plot_ppc()` do not see. Left over from #10.
 
 ### Later
 
