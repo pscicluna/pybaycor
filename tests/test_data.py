@@ -1106,6 +1106,25 @@ class TestThresholds:
         cd = CorrelationData(near, detection_limit=[1.5e-6, np.nan], saturation_limit=both)
         assert cd._at_threshold[0, 0] == -1
 
+    def test_half_precision_counts_as_single(self):
+        # float16 rounds to a relative 1e-3, too coarse to tell a value from a
+        # threshold: it gets the allowance of single precision.
+        data = np.array([[1.0, 0.2], [2.0, 0.4], [3.0, 0.6], [4.0, 0.8]], dtype=np.float16)
+        with pytest.raises(ValueError, match=r"1 measured value\(s\) lie below"):
+            CorrelationData(data, detection_limit=[1.0078, np.nan])
+        cd = CorrelationData(data, detection_limit=[1.0, np.nan])
+        assert cd._at_threshold[0, 0] == -1
+
+    def test_single_precision_numbers_equal_a_threshold_within_one_unit(self):
+        # Integers are float32 numbers, so the variable counts as single precision:
+        # a threshold within about one unit of float32 rounding equals the value,
+        # one further away does not.
+        data = np.array([[100.0, 1.0], [200.0, 2.0], [300.0, 3.0], [400.0, 4.0]])
+        cd = CorrelationData(data, detection_limit=[100.000003, np.nan])
+        assert cd._at_threshold[0, 0] == -1
+        with pytest.raises(ValueError, match=r"1 measured value\(s\) lie below"):
+            CorrelationData(data, detection_limit=[100.0001, np.nan])
+
     def test_a_large_number_does_not_widen_the_tolerance(self):
         # The allowance next to 0 follows the typical magnitude of the measured
         # values, not the largest number in the variable, and never the thresholds.

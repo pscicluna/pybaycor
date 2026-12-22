@@ -304,12 +304,15 @@ median of its absolute measured values, in double precision). The second allowan
 is the one that applies at and next to 0, where a relative one is void: a logarithm
 computed as `9.6e-17` equals a limit of 0 in a variable whose values are of order
 one. For a variable whose data, limits or thresholds are `float32` arrays or
-columns, both allowances are those of single precision (a relative 1e-6).
+columns, both allowances are those of single precision (a relative 1e-6); `float16`
+counts as `float32`, and a threshold given as one `float32` number applies to every
+variable, its precision with it.
 Single-precision data that were converted on the way (`np.column_stack` with a
 double-precision array, `x=` and `y=`) are recognised by their values, which are
 all exactly `float32` numbers: such a value also equals a threshold if the two are
-the same number in single precision, so `0.7` read from a `float32` file equals a
-threshold typed as `0.7`. The precision is that of the variable, so single-precision
+the same number in single precision (within about one unit of its rounding, a
+relative 6e-8, which also holds for integers and halves), so `0.7` read from a
+`float32` file equals a threshold typed as `0.7`. The precision is that of the variable, so single-precision
 numbers in one variable do not widen the allowance of another, and neither does a
 large number in the variable, such as a placeholder for "no limit". A value that differs from its threshold by more is not rounding: below
 its detection limit or above its saturation limit it is an error, and on the other

@@ -2043,6 +2043,25 @@ def test_refit_fingerprint_depends_on_values_only():
     )
     assert fingerprint(symmetric)["data"] != fingerprint(asymmetric)["data"]
     assert fingerprint(symmetric) == fingerprint(CorrelationData(values, sigma=2.0))
+    # So are the thresholds, which decide how the replicated data are censored, and
+    # the declaration of limits on the true value.
+    limited = {"sigma": np.full((20, 2), 0.5)}
+    assert values.min() > -3.0 and values.max() < 4.0
+    prints = {
+        fingerprint(CorrelationData(values, **limited))["data"],
+        fingerprint(CorrelationData(values, detection_limit=[np.nan, -3.0], **limited))["data"],
+        fingerprint(CorrelationData(values, detection_limit=[np.nan, -4.0], **limited))["data"],
+        fingerprint(CorrelationData(values, saturation_limit=[np.nan, 4.0], **limited))["data"],
+    }
+    assert len(prints) == 4
+    censoring = np.zeros((20, 2), dtype=int)
+    censoring[0, 1] = -1
+    bare = {"censoring": censoring, "sigma": np.where(censoring != 0, 0.0, 0.5)}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        undeclared = CorrelationData(values, **bare)
+    declared = CorrelationData(values, limits_apply_to_true_value=[False, True], **bare)
+    assert fingerprint(undeclared)["data"] != fingerprint(declared)["data"]
     # Model settings enter by value, not by how NumPy prints them.
     build = {"scale": np.array([1.0 / 3.0, 2.0 / 7.0]), "eta": np.float64(2.0)}
     before = _settings_digest(build)

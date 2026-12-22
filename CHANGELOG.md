@@ -87,8 +87,8 @@ All notable changes to pybaycor are documented here. The format follows
   threshold, where it is tied with the replicates censored there. "Up to rounding"
   is a relative 1e-9, or both numbers within a few units of rounding of 0 at the
   typical magnitude of the variable (the median of its absolute measured values),
-  which is what applies at and next to 0; for a variable given as `float32` it
-  is a relative 1e-6, and a variable whose values are all `float32` numbers after
+  which is what applies at and next to 0; for a variable given as `float32` (or
+  `float16`) it is a relative 1e-6, and a variable whose values are all `float32` numbers after
   a conversion to double precision equals a threshold that is the same number in
   single precision. The precision is taken per variable, and a large number in a
   variable does not widen the allowance. The threshold of a censored entry is its quoted limit, so a survey that

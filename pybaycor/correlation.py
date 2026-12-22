@@ -82,7 +82,8 @@ class RefitReference(dict):  # type: ignore[type-arg]
     Attributes
     ----------
     fingerprint : dict of str to object
-        What the statistics were computed for: a digest of the data, the number of
+        What the statistics were computed for: a digest of the data (with their
+        detection and saturation thresholds and ``limits_apply_to_true_value``), the number of
         replicated data sets, the ``method`` of the test, the settings of the model,
         the method of the fits, and the ``random_seed`` if it was an integer
         (``None`` otherwise). :meth:`BayesianCorrelation.plot_ppc` compares it with
@@ -1290,6 +1291,12 @@ class BayesianCorrelation:
             d.censoring,
             d.lower,
             d.upper,
+            # The thresholds decide how the replicated data sets of the refits are
+            # censored, and the declaration of bare limits how they are simulated.
+            # Data pickled before these existed have none.
+            getattr(d, "detection_limit", np.full(d.shape, np.nan)),
+            getattr(d, "saturation_limit", np.full(d.shape, np.nan)),
+            getattr(d, "limits_apply_to_true_value", np.zeros(d.shape[1], dtype=bool)),
         )
         for array in arrays:
             digest.update(np.ascontiguousarray(np.asarray(array, dtype=float)).tobytes())

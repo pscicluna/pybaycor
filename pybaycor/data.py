@@ -102,9 +102,13 @@ def _coarse_eps(n_dim: int, *arrays: Any) -> NDArray[np.float64]:
     That of double precision unless an input is an array of a coarser floating-point
     type (``float32``, ``float16``) with a finite entry for the variable, or a pandas
     ``DataFrame`` with such a column; inputs that are not such arrays do not count,
-    and an array does not count for the variables in which it holds no number.
+    and an array does not count for the variables in which it holds no number. A
+    scalar or a one-dimensional array that is not one number per variable counts for
+    every variable. Half precision is taken as single precision: its rounding (a
+    relative 1e-3) is too coarse to tell a value from a threshold.
     """
     double = float(np.finfo(np.float64).eps)
+    single = float(np.finfo(np.float32).eps)
     eps = np.full(n_dim, double)
     for arr in arrays:
         if arr is None:
@@ -117,12 +121,12 @@ def _coarse_eps(n_dim: int, *arrays: Any) -> NDArray[np.float64]:
             if len(columns) == n_dim:
                 for j, dtype in enumerate(columns):
                     if dtype.kind == "f":
-                        eps[j] = max(eps[j], float(np.finfo(dtype).eps))
+                        eps[j] = max(eps[j], min(float(np.finfo(dtype).eps), single))
             continue
         dtype = getattr(arr, "dtype", None)
         if not isinstance(dtype, np.dtype) or dtype.kind != "f":
             continue
-        coarse = float(np.finfo(dtype).eps)
+        coarse = min(float(np.finfo(dtype).eps), single)
         if coarse <= double:
             continue
         finite = np.isfinite(np.asarray(arr, dtype=float))
@@ -145,10 +149,13 @@ def _single_precision(values: NDArray[np.float64]) -> NDArray[np.bool_]:
     file), and their type then no longer says so. Their values do: every one of
     them is exactly a ``float32`` number, which for numbers that were computed in
     double precision does not happen by chance. Numbers with a short binary
-    expansion (integers, halves) are single-precision numbers too. What follows
-    from the answer is therefore narrow: a value of such a variable equals a
-    threshold if the two are the same ``float32`` number, which for integers and
-    halves means that they are the same number.
+    expansion (integers, halves) are single-precision numbers too, so a variable of
+    such numbers counts as single precision as well. What follows from the answer
+    is narrow: a value of such a variable equals a threshold if the two round to the
+    same ``float32`` number, that is, if the threshold is within about one unit of
+    single-precision rounding of the value (a relative ``6e-8``). For integers and
+    halves that is a threshold such as ``100.000003`` for ``100``; anything further
+    away is a different number.
     """
     finite = np.isfinite(values)
     with np.errstate(over="ignore", invalid="ignore"):
@@ -408,7 +415,9 @@ class CorrelationData:
     value and its threshold as the same number. Both allowances are those of single
     precision (a relative ``1e-6``, and ``1e-6`` times the typical magnitude) for a
     variable whose data, limits or thresholds were given as a ``float32`` array or
-    column. Single-precision data that were converted to double precision on the
+    column (``float16`` counts as ``float32``). A threshold given as a single
+    ``float32`` number applies to every variable, and so does its precision.
+    Single-precision data that were converted to double precision on the
     way (``np.column_stack`` with another array, the ``x=`` and ``y=`` of
     :class:`~pybaycor.BayesianCorrelation`) are recognised by their values, which
     are all exactly ``float32`` numbers: a value of such a variable also equals a
