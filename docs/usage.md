@@ -8,7 +8,7 @@ which parts of the model are switched on:
 | Input | Effect |
 | --- | --- |
 | `data` only | classic correlation on exact data |
-| `NaN` in `data` without a censoring bound | missing at random; inferred as a latent value (not appropriate for non-detections) |
+| `NaN` in `data` without a censoring bound | missing at random; imputed from the other variables of the point (not appropriate for non-detections) |
 | `sigma=` | measurement uncertainties; `0`/`NaN` entries stay exact |
 | `sigma_lower=`, `sigma_upper=` | asymmetric (two-piece Normal) uncertainties, as in a quoted `x (+sigma_upper, -sigma_lower)`: the true value is taken to lie about `sigma_lower` below to `sigma_upper` above the measurement; exclusive with `sigma` |
 | `censoring=` or `lower=`/`upper=` | per-entry censoring (upper limit, lower limit, interval) |
@@ -17,6 +17,7 @@ which parts of the model are switched on:
 | `robust=True` | multivariate Student-t instead of Normal |
 | `error_scale=True` | per-variable rescaling of the quoted uncertainties |
 | `priors=` | override hyper-parameters (`pybaycor.DEFAULT_PRIORS`) |
+| `marginalise_missing=` | how the missing entries of otherwise exact rows are handled: `True` integrates them out, `False` samples them as latent values (same posterior, more parameters), and `"auto"` (the default) integrates them out when those rows have at most 10 distinct missingness patterns |
 
 ```python
 import pybaycor as pbc
@@ -56,9 +57,44 @@ The posterior also holds the internal parameters the sampler works with (`mu_z`,
 `chol_z`, `nu_minus_one`, `theta_z`, `theta_free`, ...), in standardised units; use the
 variables above instead.
 
+Missing entries of rows whose other entries are exact and not censored are by
+default not sampled when those rows have at most 10 distinct patterns of missing
+entries: they are integrated out of the model, and `fit()` fills them into `vals`
+afterwards with one draw per posterior sample from their conditional distribution
+given the observed entries of the row (the conditional mean for `method="map"`).
+With more patterns the model would take long to compile, so the missing entries are
+sampled as latent values, as in pybaycor 0.3, and a message says so;
+`marginalise_missing=True` or `False` chooses either way without regard to the number
+of patterns, and `bc.marginalise_missing` (read-only) says which was used. The
+posterior is the same, so NUTS and SMC give the same results either way; the MAP
+estimate and the variational approximations (`"advi"`, `"fullrank_advi"`,
+`"pathfinder"`) are not the same in the two formulations, so pass `True` or `False`
+if those numbers must not depend on the number of patterns (see
+[the model page](model.md#missing-data-and-non-detections)).
+
+The functional interface fills the values in too: `pybaycor.fit_model(model)` draws
+them for any model from `pybaycor.build_model`, including a copy of it. If you sample
+such a model with PyMC directly, the integrated-out entries of `vals` are `NaN`; call
+`pybaycor.impute_missing(idata)` afterwards. It needs only the trace, which carries the
+mask of those entries as `idata["constant_data"]["integrated_out"]`, so it also works
+on a trace read from a file. The attribute
+`idata["posterior"]["vals"].attrs["integrated_out_values"]` says what those entries
+hold: `"conditional_draw"`, `"conditional_mean"`, or, while they are still `NaN`,
+`"not_imputed"` (after `impute=False`) or `"failed"` (the draws were attempted after
+the fit and failed; a warning said why). A trace sampled with PyMC directly has no
+such attribute and is treated as `"not_imputed"`. `impute_missing` leaves a trace that
+is already filled as it is unless called with `force=True`. Fill a trace before
+selecting variables from its posterior: the conditional distribution of a missing
+entry needs every observed variable of the row, so a posterior with only some of the
+variables is refused. See
+[the model page](model.md#missing-data-and-non-detections).
+
 Other algorithms: `method="smc"`, `"fullrank_advi"`, `"advi"` (mean-field; it
 under-estimates correlations, so use it only for exploration), `"pathfinder"` (needs
-`pybaycor[extras]`) and `"map"`. The NUTS back-end `"numpyro"` runs through JAX and
+`pybaycor[extras]`) and `"map"`. Sequential Monte Carlo fails for the Normal model on
+data that mix exact and uncertain entries
+([#40](https://github.com/pscicluna/pybaycor/issues/40)); use `robust=True` or NUTS
+there. The NUTS back-end `"numpyro"` runs through JAX and
 uses a GPU or TPU when the installed `jaxlib` supports one. `"blackjax"` is wired up
 but currently fails because of an upstream PyMC incompatibility
 ([#13](https://github.com/pscicluna/pybaycor/issues/13)); pybaycor then raises an

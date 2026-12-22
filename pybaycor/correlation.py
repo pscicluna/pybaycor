@@ -28,7 +28,13 @@ from ._simulate import (
 )
 from .data import CorrelationData, Standardisation
 from .inference import Method, NutsSampler, fit_model
-from .model import ModelInfo, build_model, set_model_values
+from .model import (
+    ModelInfo,
+    _needs_imputation,
+    _reported_vals,
+    build_model,
+    set_model_values,
+)
 from .stats import (
     BayesFactorDetails,
     _effective_draws,
@@ -356,6 +362,19 @@ class BayesianCorrelation:
         Infer a per-variable multiplicative correction to the quoted uncertainties.
     standardize : bool, default True
         Fit in standardised coordinates (recommended).
+    marginalise_missing : bool or "auto", default "auto"
+        Whether to integrate out the missing entries of rows whose other entries are
+        all exact and uncensored, instead of sampling one latent value for each. The
+        posterior is the same; the imputed values in ``vals`` are then drawn after the
+        fit (see :func:`~pybaycor.model.impute_missing`). ``False`` gives the latent
+        formulation of pybaycor 0.3. ``"auto"`` integrates out when those rows have at
+        most :data:`~pybaycor.model.MAX_AUTO_PATTERNS` distinct missingness patterns,
+        because the time to compile the model grows with their number, and uses the
+        latent formulation, with a message, otherwise; the read-only attribute
+        ``marginalise_missing`` of the object (``info.marginalise_missing``) says which
+        was chosen. "The same posterior" means the same results from NUTS and SMC; the
+        MAP estimate and the variational approximations differ between the two
+        formulations. Data without any exact entry are not affected.
     ndim : int, optional
         Deprecated; the number of variables is taken from the data.
     mu_prior, sigma_prior : optional
@@ -419,6 +438,7 @@ class BayesianCorrelation:
         priors: dict[str, Any] | None = None,
         error_scale: bool = False,
         standardize: bool = True,
+        marginalise_missing: bool | str = "auto",
         ndim: int | None = None,
         mu_prior: ArrayLike | None = None,
         sigma_prior: float | ArrayLike | None = None,
@@ -543,8 +563,11 @@ class BayesianCorrelation:
             priors=priors,
             error_scale=self.error_scale,
             standardize=self.standardize,
+            marginalise_missing=marginalise_missing,
         )
-        # build_model drops the error-scale factors when there are no uncertainties.
+        # build_model drops the error-scale factors when there are no uncertainties,
+        # and settles marginalise_missing="auto"; later models of the same data (in
+        # null_pvalue) follow that choice.
         self.error_scale = self.info.error_scale
         self.trace: xr.DataTree | None = None
         self.summary: pd.DataFrame | None = None
@@ -578,6 +601,24 @@ class BayesianCorrelation:
         """The standardisation applied before fitting."""
         return self.info.transform
 
+    @property
+    def marginalise_missing(self) -> bool:
+        """Whether the model integrates the missing entries of exact rows out.
+
+        This is the formulation the model was built with (``info.marginalise_missing``):
+        with ``marginalise_missing="auto"`` it is the choice that was made for the data.
+        It cannot be assigned.
+        """
+        return bool(self.info.marginalise_missing)
+
+    @marginalise_missing.setter
+    def marginalise_missing(self, value: Any) -> None:
+        raise AttributeError(
+            "marginalise_missing is read-only: it describes the model this object was "
+            "built with. Create a new BayesianCorrelation(..., marginalise_missing=...) "
+            "to use the other formulation"
+        )
+
     def __repr__(self) -> str:
         kind = "robust Student-t" if self.robust else "Gaussian"
         state = "fitted" if self.fitted else "not fitted"
@@ -595,9 +636,12 @@ class BayesianCorrelation:
             extras.append("error-scale factors")
         if self.standardize:
             extras.append("standardised")
+        n_marginalised = self.info.n_marginalised
+        if n_marginalised:
+            extras.insert(0, f"{n_marginalised} missing values integrated out")
         return (
             self.data.describe()
-            + f"\nModel: {self.info.case}, {self.data.n_latent} latent values"
+            + f"\nModel: {self.info.case}, {self.data.n_latent - n_marginalised} latent values"
             + (", " + ", ".join(extras) if extras else "")
         )
 
@@ -622,7 +666,8 @@ class BayesianCorrelation:
         Parameters
         ----------
         draws : int, default 1000
-            Posterior draws per chain.
+            Posterior draws per chain. Missing values that the model integrates out are
+            drawn after the fit, one per posterior draw, and stored in ``vals``.
         tune : int, default 1000
             Warm-up iterations per chain (NUTS).
         chains : int, default 4
@@ -635,7 +680,9 @@ class BayesianCorrelation:
         target_accept : float, default 0.9
             NUTS acceptance target.
         random_seed : int or Generator, optional
-            Seed.
+            Seed. The same integer gives the same posterior, including the values drawn
+            for integrated-out missing entries, which use a random stream of their own
+            derived from the seed.
         progressbar : bool, default True
             Show progress.
         summarise : bool, default False
@@ -652,7 +699,10 @@ class BayesianCorrelation:
         if steps is not None:
             warnings.warn("steps= is deprecated, use draws=", DeprecationWarning, stacklevel=2)
             draws = int(steps)
-        self.trace, self.approx = fit_model(
+        # fit_model also draws the missing values that were integrated out (the
+        # conditional mean for a point estimate). If that fails in a handled way it warns
+        # and returns the fit, so a sampling run is not lost to the imputation.
+        trace, approx = fit_model(
             self.model,
             method=method,
             draws=draws,
@@ -664,6 +714,7 @@ class BayesianCorrelation:
             progressbar=progressbar,
             **kwargs,
         )
+        self.trace, self.approx = trace, approx
         self.fit_kwargs = {
             "draws": draws,
             "tune": tune,
@@ -727,12 +778,25 @@ class BayesianCorrelation:
     summarize = summarise
 
     def data_summary(self, printout: bool = True, **kwargs: Any) -> pd.DataFrame:
-        """Tabulate the inferred true values ``vals`` (latent models only)."""
+        """Tabulate the inferred true values ``vals`` (latent models only).
+
+        If the trace lacks posterior draws of missing values that were integrated out
+        (it was not sampled with :func:`pybaycor.fit_model`, or the draws failed, so
+        that they are ``NaN``), their values are drawn from the conditional distribution
+        for this call, with a warning. These draws use a seed that is fixed for the
+        trace, so repeated calls give the same table; the trace is not modified
+        (:func:`pybaycor.impute_missing` stores draws in it).
+        """
         import arviz as az
 
         idata = self._require_fit()
         if not self.info.has_latent:
             raise ValueError("This model has no latent values: every entry is exact and observed")
+        if _needs_imputation(idata["posterior"], self.data, self.info):
+            # A trace without draws of the integrated-out values (see
+            # _reported_vals): summarise draws of them instead.
+            vals = _reported_vals(idata["posterior"], self.data, self.info)
+            idata = xr.DataTree.from_dict({"posterior": vals.to_dataset(name="vals")})
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             summary = az.summary(idata, var_names=["vals"], **kwargs)
@@ -818,6 +882,19 @@ class BayesianCorrelation:
     def inferred_values(self) -> tuple[np.ndarray, np.ndarray]:
         """Posterior mean and standard deviation of the true values (latent models).
 
+        If the trace lacks posterior draws of missing values that were integrated out
+        (it was not sampled with :func:`pybaycor.fit_model`, or the draws failed, so
+        that they are ``NaN``), their values are drawn from the conditional distribution
+        for this call, with a warning. These draws use a seed that is fixed for the
+        trace, so repeated calls return the same numbers; the trace is not modified
+        (:func:`pybaycor.impute_missing` stores draws in it). A trace with a single
+        sample (a point estimate) gets their conditional means instead of one draw.
+
+        A trace whose integrated-out values were filled with
+        ``impute_missing(idata, draw=False)`` holds conditional means, not draws. It is
+        read as it is, without a message, and the standard deviation returned for
+        those values is zero: it does not measure their uncertainty.
+
         Returns
         -------
         mean, sd : ndarray of shape (n_points, n_dim)
@@ -825,7 +902,7 @@ class BayesianCorrelation:
         idata = self._require_fit()
         if not self.info.has_latent:
             return self.data.values.copy(), np.zeros(self.data.shape)
-        vals = idata["posterior"]["vals"]
+        vals = _reported_vals(idata["posterior"], self.data, self.info)
         dims = [dd for dd in ("chain", "draw") if dd in vals.dims]
         return vals.mean(dims).to_numpy(), vals.std(dims).to_numpy()
 
@@ -1101,15 +1178,19 @@ class BayesianCorrelation:
         stat_fn = {"mean": np.mean, "median": np.median}[statistic]
         observed = float(stat_fn(np.abs(self.correlation(i, j))))
 
-        null_model, _ = build_model(
-            self.data,
-            robust=self.robust,
-            priors=self.priors,
-            error_scale=self.error_scale,
-            standardize=self.standardize,
-            transform=self.info.transform,
-            independent=True,
-        )
+        with warnings.catch_warnings():
+            # Already raised when the model of this object was built.
+            warnings.filterwarnings("ignore", message=".*distinct patterns", category=UserWarning)
+            null_model, _ = build_model(
+                self.data,
+                robust=self.robust,
+                priors=self.priors,
+                error_scale=self.error_scale,
+                standardize=self.standardize,
+                transform=self.info.transform,
+                independent=True,
+                marginalise_missing=self.info.marginalise_missing,
+            )
         null_idata, _ = fit_model(
             null_model,
             method=method,
@@ -1119,6 +1200,7 @@ class BayesianCorrelation:
             nuts_sampler=nuts_sampler,
             random_seed=int(rng.integers(2**31)),
             progressbar=progressbar,
+            impute=False,  # only the population parameters are used
         )
         post = null_idata["posterior"]
         sample_dims = [dd for dd in ("chain", "draw") if dd in post["mu"].dims]
@@ -1153,15 +1235,21 @@ class BayesianCorrelation:
             if sim_model is None:
                 # The simulated data sets share the uncertainty and censoring pattern of
                 # the real data, so one model with mutable values serves all of them.
-                sim_model, sim_info = build_model(
-                    sim_data,
-                    robust=self.robust,
-                    priors=self.priors,
-                    error_scale=self.error_scale,
-                    standardize=self.standardize,
-                    transform=self.info.transform,
-                    mutable_values=True,
-                )
+                with warnings.catch_warnings():
+                    # Already raised when the model of this object was built.
+                    warnings.filterwarnings(
+                        "ignore", message=".*distinct patterns", category=UserWarning
+                    )
+                    sim_model, sim_info = build_model(
+                        sim_data,
+                        robust=self.robust,
+                        priors=self.priors,
+                        error_scale=self.error_scale,
+                        standardize=self.standardize,
+                        transform=self.info.transform,
+                        mutable_values=True,
+                        marginalise_missing=self.info.marginalise_missing,
+                    )
             else:
                 set_model_values(sim_model, sim_info, sim_data)
             sim_idata, _ = fit_model(
@@ -1173,6 +1261,7 @@ class BayesianCorrelation:
                 nuts_sampler=nuts_sampler,
                 random_seed=int(rng.integers(2**31)),
                 progressbar=progressbar,
+                impute=False,
             )
             stats[s] = stat_fn(np.abs(correlation_samples(sim_idata, i, j)))
         pvalue = float((np.sum(stats >= observed) + 1) / (n_sim + 1))
