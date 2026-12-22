@@ -25,7 +25,91 @@ All notable changes to pybaycor are documented here. The format follows
   posterior draw each replicated data set was simulated from, which with `draws=`
   cannot be read from its labels. It is not meant to be passed to the
   `arviz.plot_ppc_*` functions as it is, because they would pool the variables into
-  one distribution.
+  one distribution; `plot_ppc()` does the splitting.
+- `BayesianCorrelation.plot_ppc()` (and `pybaycor.plotting.plot_ppc`) draws posterior
+  predictive checks, one panel per variable: the distribution of each variable in the
+  replicated data sets and in the input (ArviZ `plot_ppc_dist`), or, with
+  `kind="pit"`, the probability integral transform
+  ([#10](https://github.com/pscicluna/pybaycor/issues/10)). The distribution panels
+  are not a valid check for variables with censored entries, because entries that
+  were measured in the input are replicated freely beyond the limits; `plot_ppc()`
+  warns in that case. The PIT check is not affected by this: pybaycor computes the
+  PIT values itself, as the rank of each observed value among its replicated values
+  with ties broken at random (`random_seed=`), so that a censored entry, which is
+  tied with the replicates that are censored again, gets a random position among
+  them. ArviZ draws the values (`plot_ecdf_pit`); its own `plot_ppc_pit` is not used,
+  because it smooths the PIT values in the tails and then rejects a correct model
+  when a few per cent of a variable's entries are censored. The PIT values are
+  exactly uniform only for replicated data sets that are exchangeable with the data;
+  those of a fitted posterior are not, so `calibration=` says how the p-value in
+  each panel is obtained, and the panel says which was used. `"none"` (the default)
+  shows ArviZ's p-value uncalibrated, as the median over tie-breaking draws; with a
+  fitted posterior it is too large and has no stated level. `"single_draw"`
+  simulates all replicated data sets from one draw of the posterior, with which the
+  data are exchangeable if the model is correct and its parameters come from the
+  prior (approximately so for priors that are weak next to the data), ranks the
+  test statistic of the input among those of the replicated data sets, and combines
+  9 posterior draws by 1.8 times the median of their p-values (`n / k` for the
+  `k`-th smallest of `n`): a p-value with a stated level under that condition,
+  without a further fit, with somewhat less power than `"none"` in the simulations
+  of the usage guide, which is why it is not the default. It warns for a fit by a
+  variational approximation, whose draws are not draws from the posterior, and
+  either calibration warns when it has too few reference data sets to reject at
+  0.05. `"refit"` ranks the statistic among those of data sets
+  replicated from the posterior and fitted anew (49 fits by default), which accounts
+  for the fit and is the only option with much power against mildly heavy tails. A
+  failed refit raises `pybaycor.PitRefitError`, which says how many refits were
+  completed and carries their statistics for `refit_reference=`, with a record
+  of the data, model, number of replicated data sets, methods and seed they were
+  computed for (`pybaycor.RefitReference`), so that they are refused in a call that
+  differs in any of these (the error can be pickled, for instance to be passed back
+  from a worker process); refits with
+  divergent transitions or an R-hat above 1.05 are reported in a warning. The usage
+  guide gives the measured level and power of each option, and the slow test suite
+  repeats the measurement. Each panel has a p-value of its own, without a correction
+  for the number of variables. Detection limits (next item) make the distribution
+  panels a valid check as well.
+- Optional `detection_limit=` and `saturation_limit=` arguments of `CorrelationData`
+  and `BayesianCorrelation`: per entry, the value below (above) which a measurement
+  would have been reported as an upper (lower) limit; a scalar, one value per
+  variable or a full array, `NaN` where unknown. They do not enter the likelihood and
+  do not change any fit: the values, uncertainties, bounds and flags that the model
+  is built from are the same with and without them. `sample_posterior_predictive()`
+  uses them to censor any entry of a replicated data set whose simulated measurement
+  falls beyond its threshold, so that the censoring pattern is drawn from the model:
+  the number of censored entries and the distribution panels of `plot_ppc()` then
+  become valid checks for censored variables. `CorrelationData.thresholds_known`
+  reports the variables for which this holds (every measured entry has its
+  threshold, no entry is interval-censored, no limit lacks an uncertainty that
+  other entries have unless it was declared a limit on the true value). A measured
+  value that equals its threshold up to rounding is accepted: `values` keeps the
+  number that was given, and a predictive check records the entry at the
+  threshold, where it is tied with the replicates censored there. "Up to rounding"
+  is a relative 1e-9, or both numbers within a few units of rounding of 0 at the
+  typical magnitude of the variable (the median of its absolute measured values),
+  which is what applies at and next to 0; for a variable given as `float32` (or
+  `float16`) it is a relative 1e-6, and a variable whose values are all `float32` numbers after
+  a conversion to double precision equals a threshold that is the same number in
+  single precision. The precision is taken per variable, and a large number in a
+  variable does not widen the allowance. The threshold of a censored entry is its quoted limit, so a survey that
+  detects at one threshold and quotes limits at another cannot be expressed
+  ([#44](https://github.com/pscicluna/pybaycor/issues/44)). `null_pvalue()` does not
+  use the thresholds ([#37](https://github.com/pscicluna/pybaycor/issues/37)).
+- `CorrelationData` warns when a variable has limits without a measurement
+  uncertainty although other entries of the variable have one, and
+  `CorrelationData.limits_without_uncertainty` reports such variables. The limit of
+  such an entry is applied to its true value rather than to its measurement, as it
+  has been since 0.3.0: the true value is taken to lie beyond the limit, whereas a
+  limit set on a noisy measurement leaves room for true values on either side. The
+  data cannot say which is meant, so the warning asks: give the censored entries
+  the uncertainty that applied to them, or state with the new argument
+  `limits_apply_to_true_value` (of `CorrelationData` and `BayesianCorrelation`;
+  one flag per variable, or `True` for all) that the limits are limits on the true
+  values. With the statement there is no warning and the posterior
+  predictive checks of the variable are treated like those of any other; without
+  it `thresholds_known` is `False` for the variable and `plot_ppc()` warns. The
+  model is the same in both cases, and no result changes
+  ([#42](https://github.com/pscicluna/pybaycor/issues/42)).
 - `prob_outside_rope`, the posterior probability `P(|rho - ref_val| > rope)` that a
   correlation is larger in size than a threshold: as a function, as
   `BayesianCorrelation.prob_outside_rope(i, j, rope=...)`, and as the column
@@ -36,11 +120,41 @@ All notable changes to pybaycor are documented here. The format follows
 - The model page describes the four measures of significance side by side, and what
   each depends on.
 
+### Fixed
+
+- `null_pvalue()` simulates its synthetic data sets with the measurement noise of the
+  null model also when the model infers error-scale factors (`error_scale=True`): the
+  quoted uncertainties are multiplied by the factors of the null posterior draw. They
+  were used unscaled before, so the synthetic data had less (or more) noise than the
+  model they were said to be drawn from
+  ([#37](https://github.com/pscicluna/pybaycor/issues/37)). **The p-values of fits
+  with `error_scale=True` change**; without it they are the same as in 0.3.2,
+  including for a given `random_seed`.
+
 ### Changed
 
+- The documentation of `null_pvalue()` says that the test is conditional on the
+  censoring pattern of the data: the synthetic data sets keep the censored entries
+  of the input and do not use `detection_limit=`/`saturation_limit=`
+  ([#37](https://github.com/pscicluna/pybaycor/issues/37)).
+- `CorrelationData.describe()`, and with it `BayesianCorrelation.describe()`, says
+  more about a censored variable: how many of its measured entries have a known
+  detection or saturation limit, how many of its limits lack an uncertainty that
+  other entries have ("limits without uncertainty", or "limits on the true value"
+  where that was declared), and whether its censoring can be reproduced in
+  replicated data. The lines of variables without censored entries are unchanged,
+  unless thresholds were given for them.
+- The model page says that the reading of asymmetric uncertainties (0.3.2) is a
+  convention: the quoted value is the mode of the likelihood of the true value, and
+  `sigma_lower` and `sigma_upper` are its widths below and above the quoted value.
+  Uncertainties that describe the scatter of the measurement about the true value
+  should be passed swapped. It also notes that simulated data are consistent with the
+  fitted model but, like any additive-noise model, need not have the skewness of real
+  measurements with multiplicative errors. No result changes.
 - The simulation of synthetic data sets in `null_pvalue()` moved to an internal module
-  that `sample_posterior_predictive()` shares. The results of `null_pvalue()` are
-  the same as in 0.3.2, including for a given `random_seed`. The simulator now raises
+  that `sample_posterior_predictive()` shares. Apart from the fix above, the results
+  of `null_pvalue()` are the same as in 0.3.2, including for a given `random_seed`.
+  The simulator now raises
   a `ValueError` for a non-finite mean, scale or covariance, for a `nu` that is not
   finite and positive and for error-scale factors that are not finite and positive
   (a diverged or failed fit), instead of returning `NaN` data.

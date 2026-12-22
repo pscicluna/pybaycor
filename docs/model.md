@@ -56,6 +56,25 @@ point-dependent (heteroscedastic) uncertainties, missing entries, and arbitrary
 censoring: upper limits, lower limits or intervals, with different limits for every
 point and every variable.
 
+The optional inputs `detection_limit` and `saturation_limit` (the thresholds beyond
+which a measurement of an entry would have been reported as a limit) are not part of
+the model. With a known limit for every censored entry, the likelihood of censored
+data is the product of the densities of the measurements and of the probabilities
+that the censored entries lie beyond their limits, which is the table above; the
+thresholds of the measured entries do not enter it. They are used only to simulate
+replicated data sets for
+[posterior predictive checks](usage.md#detection-limits).
+
+The last row of the table means that a limit without an uncertainty constrains the
+true value itself. That is the right model for a limit on the true value, and the
+wrong one for a limit that was set on a noisy measurement, whose true value may lie
+on either side of the limit; such an entry needs its uncertainty (the row above).
+The data do not say which case applies, so pybaycor warns when a variable has
+uncertainties for some entries and limits without one, until the limits are given
+their uncertainty or declared with `limits_apply_to_true_value=True`
+([#42](https://github.com/pscicluna/pybaycor/issues/42)). The argument is a
+statement about the data and does not change the model.
+
 Asymmetric uncertainties are read as a quoted value is. For $x^{+\sigma^+}_{-\sigma^-}$,
 for example $10^{+3}_{-1}$, the true value plausibly lies between about $x - \sigma^-$
 and $x + \sigma^+$: as a function of $\theta$ the likelihood is a Normal with scale
@@ -73,6 +92,27 @@ As a function of $\theta$ the piecewise form is continuous and so is its first
 derivative, but the second derivative of its logarithm jumps at $\theta = x$, from
 $-1/(\sigma^-)^2$ to $-1/(\sigma^+)^2$. The same distribution gives the probabilities
 of censored entries with asymmetric uncertainties.
+
+This reading is a convention: pybaycor takes the quoted value $x$ as the mode of the
+likelihood in $\theta$, with $\sigma^-$ and $\sigma^+$ its widths below and above $x$.
+Asymmetric uncertainties can also be meant the other way round, as the scatter of the
+measurement about the true value ($\sigma^-$ for measurements that fall below
+$\theta$, $\sigma^+$ for those above). If yours are of that kind, pass them swapped:
+`sigma_lower=` the scatter above the true value and `sigma_upper=` the scatter below it.
+
+Simulated data, in posterior predictive checks and in `null_pvalue()`, are drawn from
+$p(x \mid \theta)$ as written above, so they are consistent with the model that was
+fitted. In that distribution, as in any model that adds the noise to the true value,
+the measurements are skewed the opposite way to the likelihood in $\theta$: for
+$\sigma^+ > \sigma^-$ they scatter further below the true value than above it. Real
+measurements whose errors are multiplicative (roughly lognormal), quoted in linear
+units with the longer error bar upwards, are skewed towards high values instead, the
+same way as their likelihood. For a measured entry the inference does not depend on this, because it uses the
+likelihood only as a function of $\theta$. For a censored entry with asymmetric
+uncertainties it does: the probability that the measurement falls beyond the limit
+is computed from $p(x \mid \theta)$, so the direction of its skew enters the fit. A posterior predictive check of such a
+variable can, however, show a difference in skewness between the input and the
+replicated data that says nothing against the population model.
 
 Exact and uncensored entries are compiled into the model as constants. The classical
 case without uncertainties therefore has no per-point parameters, and the case where
@@ -405,6 +445,16 @@ censoring and missing pattern are drawn from that fit, and each is refitted with
 full model. With $k$ of the $n_\mathrm{sim}$ simulated data sets giving a posterior
 mean (or median) of $|\rho|$ at least as large as the observed one, the p-value is
 $(k + 1)/(n_\mathrm{sim} + 1)$. It costs `n_sim` complete fits.
+
+Each synthetic data set is drawn from one draw of the null posterior, with the
+measurement noise of that draw: the quoted uncertainties, multiplied by the
+error-scale factors where the model infers them. The test is conditional on the
+censoring pattern. Every synthetic data set keeps the censored entries of the input
+with their limits, and its measured entries stay measurements whatever their simulated
+values; `detection_limit=` and `saturation_limit=` are not used. This keeps the model
+structure fixed, so that one compiled model serves all the fits. The p-value thus
+says how unusual the observed correlation is among data sets that are censored in the
+same entries. The effect of this on heavily censored data has not been measured.
 
 Two points to keep in mind when comparing it with the Bayes factor:
 
